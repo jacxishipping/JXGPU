@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-14
+
 ### Added — Phase 0 (Research & Architecture)
 - System architecture specification (`ARCHITECTURE.md`) and ADR-001 (`docs/architecture/adr-001-workspace-and-abi.md`).
 - CPU ISA capability matrix and runtime dispatch safety specification (`docs/architecture/cpu-capability-matrix.md`).
