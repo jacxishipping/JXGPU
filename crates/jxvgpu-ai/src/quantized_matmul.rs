@@ -33,6 +33,8 @@ pub struct BlockQ8_0 {
     pub qs: [i8; QK8_0],
 }
 
+const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
+
 impl BlockQ8_0 {
     pub fn quantize_block(src: &[f32; QK8_0]) -> Self {
         let mut amax = 0.0f32;
@@ -67,6 +69,8 @@ pub struct BlockQ4_0 {
     pub d_f16: u16,
     pub qs: [u8; QK4_0 / 2],
 }
+
+const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 
 impl BlockQ4_0 {
     pub fn quantize_block(src: &[f32; QK4_0]) -> Self {
@@ -293,11 +297,13 @@ impl QuantizedWeightMatrix {
             }
             WeightStorage::Q8_0(blocks) => {
                 let blocks_per_row = in_f / QK8_0;
+                let row_bytes = blocks_per_row * 34;
                 if let (true, Some(exec)) = (use_parallel, executor) {
                     let chunk = out_f.div_ceil(exec.num_workers()).max(8);
                     let pin = SendConstPtr(input.as_ptr());
-                    let pb = SendConstPtr(blocks.as_ptr());
+                    let pb = SendConstPtr(blocks.as_ptr() as *const u8);
                     let pout = SendMutPtr(out.as_mut_ptr());
+                    let disp = dispatcher.clone();
 
                     exec.parallel_for(out_f, chunk, move |o_start, o_end| {
                         for s in 0..seq_len {
@@ -305,19 +311,10 @@ impl QuantizedWeightMatrix {
                             let x_row =
                                 unsafe { std::slice::from_raw_parts(pin.get().add(s * in_f), in_f) };
                             for o in o_start..o_end {
-                                let row_blocks = unsafe {
-                                    std::slice::from_raw_parts(
-                                        pb.get().add(o * blocks_per_row),
-                                        blocks_per_row,
-                                    )
+                                let row_slice = unsafe {
+                                    std::slice::from_raw_parts(pb.get().add(o * row_bytes), row_bytes)
                                 };
-                                let mut acc = 0.0f32;
-                                for (bi, blk) in row_blocks.iter().enumerate() {
-                                    let xb: &[f32; QK8_0] = x_row[bi * QK8_0..(bi + 1) * QK8_0]
-                                        .try_into()
-                                        .expect("block slice");
-                                    acc += blk.dot_f32(xb);
-                                }
+                                let acc = disp.dispatch_dot_q8_0_f32(row_slice, x_row)?;
                                 unsafe {
                                     *pout.get().add(s * out_f + o) = acc;
                                 }
@@ -326,19 +323,16 @@ impl QuantizedWeightMatrix {
                         Ok(())
                     })
                 } else {
+                    // SAFETY: `BlockQ8_0` is compile-time asserted to be 34 packed bytes with no padding.
+                    let all_bytes = unsafe {
+                        std::slice::from_raw_parts(blocks.as_ptr() as *const u8, blocks.len() * 34)
+                    };
                     for s in 0..seq_len {
                         let x_row = &input[s * in_f..(s + 1) * in_f];
                         let out_row = &mut out[s * out_f..(s + 1) * out_f];
                         for (o, dst) in out_row.iter_mut().enumerate() {
-                            let row_blocks = &blocks[o * blocks_per_row..(o + 1) * blocks_per_row];
-                            let mut acc = 0.0f32;
-                            for (bi, blk) in row_blocks.iter().enumerate() {
-                                let xb: &[f32; QK8_0] = x_row[bi * QK8_0..(bi + 1) * QK8_0]
-                                    .try_into()
-                                    .expect("block slice");
-                                acc += blk.dot_f32(xb);
-                            }
-                            *dst = acc;
+                            let row_slice = &all_bytes[o * row_bytes..(o + 1) * row_bytes];
+                            *dst = dispatcher.dispatch_dot_q8_0_f32(row_slice, x_row)?;
                         }
                     }
                     Ok(())
@@ -346,11 +340,13 @@ impl QuantizedWeightMatrix {
             }
             WeightStorage::Q4_0(blocks) => {
                 let blocks_per_row = in_f / QK4_0;
+                let row_bytes = blocks_per_row * 18;
                 if let (true, Some(exec)) = (use_parallel, executor) {
                     let chunk = out_f.div_ceil(exec.num_workers()).max(8);
                     let pin = SendConstPtr(input.as_ptr());
-                    let pb = SendConstPtr(blocks.as_ptr());
+                    let pb = SendConstPtr(blocks.as_ptr() as *const u8);
                     let pout = SendMutPtr(out.as_mut_ptr());
+                    let disp = dispatcher.clone();
 
                     exec.parallel_for(out_f, chunk, move |o_start, o_end| {
                         for s in 0..seq_len {
@@ -358,19 +354,10 @@ impl QuantizedWeightMatrix {
                             let x_row =
                                 unsafe { std::slice::from_raw_parts(pin.get().add(s * in_f), in_f) };
                             for o in o_start..o_end {
-                                let row_blocks = unsafe {
-                                    std::slice::from_raw_parts(
-                                        pb.get().add(o * blocks_per_row),
-                                        blocks_per_row,
-                                    )
+                                let row_slice = unsafe {
+                                    std::slice::from_raw_parts(pb.get().add(o * row_bytes), row_bytes)
                                 };
-                                let mut acc = 0.0f32;
-                                for (bi, blk) in row_blocks.iter().enumerate() {
-                                    let xb: &[f32; QK4_0] = x_row[bi * QK4_0..(bi + 1) * QK4_0]
-                                        .try_into()
-                                        .expect("block slice");
-                                    acc += blk.dot_f32(xb);
-                                }
+                                let acc = disp.dispatch_dot_q4_0_f32(row_slice, x_row)?;
                                 unsafe {
                                     *pout.get().add(s * out_f + o) = acc;
                                 }
@@ -379,19 +366,16 @@ impl QuantizedWeightMatrix {
                         Ok(())
                     })
                 } else {
+                    // SAFETY: `BlockQ4_0` is compile-time asserted to be 18 packed bytes with no padding.
+                    let all_bytes = unsafe {
+                        std::slice::from_raw_parts(blocks.as_ptr() as *const u8, blocks.len() * 18)
+                    };
                     for s in 0..seq_len {
                         let x_row = &input[s * in_f..(s + 1) * in_f];
                         let out_row = &mut out[s * out_f..(s + 1) * out_f];
                         for (o, dst) in out_row.iter_mut().enumerate() {
-                            let row_blocks = &blocks[o * blocks_per_row..(o + 1) * blocks_per_row];
-                            let mut acc = 0.0f32;
-                            for (bi, blk) in row_blocks.iter().enumerate() {
-                                let xb: &[f32; QK4_0] = x_row[bi * QK4_0..(bi + 1) * QK4_0]
-                                    .try_into()
-                                    .expect("block slice");
-                                acc += blk.dot_f32(xb);
-                            }
-                            *dst = acc;
+                            let row_slice = &all_bytes[o * row_bytes..(o + 1) * row_bytes];
+                            *dst = dispatcher.dispatch_dot_q4_0_f32(row_slice, x_row)?;
                         }
                     }
                     Ok(())

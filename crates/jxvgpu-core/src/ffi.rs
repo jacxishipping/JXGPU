@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{JxError, JxResult};
 
 pub const EXPECTED_ABI_MAJOR: u32 = 0;
-pub const EXPECTED_ABI_MINOR: u32 = 2;
+pub const EXPECTED_ABI_MINOR: u32 = 3;
 
 const STATUS_OK: i32 = 0;
 const STATUS_INVALID_ARG: i32 = 1;
@@ -120,6 +120,45 @@ extern "C" {
         n: usize,
         row_start: usize,
         row_end: usize,
+    ) -> i32;
+
+    // Quantized block dot products (Q8_0: 34B/32 weights, Q4_0: 18B/32 weights)
+    fn jxvgpu_kernel_dot_q8_0_f32_scalar(
+        q8_blocks: *const core::ffi::c_void,
+        x: *const f32,
+        num_blocks: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_q8_0_f32_avx2(
+        q8_blocks: *const core::ffi::c_void,
+        x: *const f32,
+        num_blocks: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_q8_0_f32_avx512(
+        q8_blocks: *const core::ffi::c_void,
+        x: *const f32,
+        num_blocks: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+
+    fn jxvgpu_kernel_dot_q4_0_f32_scalar(
+        q4_blocks: *const core::ffi::c_void,
+        x: *const f32,
+        num_blocks: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_q4_0_f32_avx2(
+        q4_blocks: *const core::ffi::c_void,
+        x: *const f32,
+        num_blocks: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_q4_0_f32_avx512(
+        q4_blocks: *const core::ffi::c_void,
+        x: *const f32,
+        num_blocks: usize,
+        out_sum: *mut f32,
     ) -> i32;
 }
 
@@ -459,6 +498,129 @@ impl CppKernelBridge {
         map_status(status, "jxvgpu_kernel_matmul_f32_avx512_rows")
     }
 
+    // --- Quantized Q8_0 & Q4_0 block dot-product wrappers ---
+
+    pub fn dot_q8_0_f32_scalar(q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        let num_blocks = Self::check_quant_dot(q8_bytes.len(), x.len(), 34, "dot_q8_0_f32_scalar")?;
+        let mut out_sum = 0.0f32;
+        // SAFETY: Byte length verified to equal `num_blocks * 34` and `x.len() == num_blocks * 32`.
+        let status = unsafe {
+            jxvgpu_kernel_dot_q8_0_f32_scalar(
+                q8_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                num_blocks,
+                &mut out_sum,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_dot_q8_0_f32_scalar")?;
+        Ok(out_sum)
+    }
+
+    pub fn dot_q8_0_f32_avx2(q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx2_fma()?;
+        let num_blocks = Self::check_quant_dot(q8_bytes.len(), x.len(), 34, "dot_q8_0_f32_avx2")?;
+        let mut out_sum = 0.0f32;
+        // SAFETY: AVX2+FMA verified; buffer lengths validated.
+        let status = unsafe {
+            jxvgpu_kernel_dot_q8_0_f32_avx2(
+                q8_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                num_blocks,
+                &mut out_sum,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_dot_q8_0_f32_avx2")?;
+        Ok(out_sum)
+    }
+
+    pub fn dot_q8_0_f32_avx512(q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx512f()?;
+        let num_blocks = Self::check_quant_dot(q8_bytes.len(), x.len(), 34, "dot_q8_0_f32_avx512")?;
+        let mut out_sum = 0.0f32;
+        // SAFETY: AVX-512F verified; buffer lengths validated.
+        let status = unsafe {
+            jxvgpu_kernel_dot_q8_0_f32_avx512(
+                q8_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                num_blocks,
+                &mut out_sum,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_dot_q8_0_f32_avx512")?;
+        Ok(out_sum)
+    }
+
+    pub fn dot_q4_0_f32_scalar(q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        let num_blocks = Self::check_quant_dot(q4_bytes.len(), x.len(), 18, "dot_q4_0_f32_scalar")?;
+        let mut out_sum = 0.0f32;
+        // SAFETY: Byte length verified to equal `num_blocks * 18` and `x.len() == num_blocks * 32`.
+        let status = unsafe {
+            jxvgpu_kernel_dot_q4_0_f32_scalar(
+                q4_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                num_blocks,
+                &mut out_sum,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_dot_q4_0_f32_scalar")?;
+        Ok(out_sum)
+    }
+
+    pub fn dot_q4_0_f32_avx2(q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx2_fma()?;
+        let num_blocks = Self::check_quant_dot(q4_bytes.len(), x.len(), 18, "dot_q4_0_f32_avx2")?;
+        let mut out_sum = 0.0f32;
+        // SAFETY: AVX2+FMA verified; buffer lengths validated.
+        let status = unsafe {
+            jxvgpu_kernel_dot_q4_0_f32_avx2(
+                q4_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                num_blocks,
+                &mut out_sum,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_dot_q4_0_f32_avx2")?;
+        Ok(out_sum)
+    }
+
+    pub fn dot_q4_0_f32_avx512(q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx512f()?;
+        let num_blocks = Self::check_quant_dot(q4_bytes.len(), x.len(), 18, "dot_q4_0_f32_avx512")?;
+        let mut out_sum = 0.0f32;
+        // SAFETY: AVX-512F verified; buffer lengths validated.
+        let status = unsafe {
+            jxvgpu_kernel_dot_q4_0_f32_avx512(
+                q4_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                num_blocks,
+                &mut out_sum,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_dot_q4_0_f32_avx512")?;
+        Ok(out_sum)
+    }
+
+    fn check_quant_dot(
+        block_bytes: usize,
+        x_len: usize,
+        bytes_per_block: usize,
+        name: &str,
+    ) -> JxResult<usize> {
+        if !x_len.is_multiple_of(32) {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: x length ({x_len}) must be a multiple of 32"
+            )));
+        }
+        let num_blocks = x_len / 32;
+        if block_bytes != num_blocks * bytes_per_block {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: block byte len ({block_bytes}) != num_blocks*bytes_per_block ({})",
+                num_blocks * bytes_per_block
+            )));
+        }
+        Ok(num_blocks)
+    }
+
     fn ensure_avx2_fma() -> JxResult<()> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -577,6 +739,57 @@ mod tests {
                 }
                 let dot_avx512 = CppKernelBridge::dot_f32_avx512(&a, &b).expect("avx512 dot");
                 assert!((dot_scalar - dot_avx512).abs() < 1e-2);
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_q8_0_and_q4_0_simd_kernels_match_scalar() {
+        let num_blocks = 8usize;
+        let x: Vec<f32> = (0..num_blocks * 32)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.1)
+            .collect();
+
+        // Build deterministic Q8_0 blocks (34 bytes each: 2B f16(0.25)=0x3400 + 32B i8)
+        let mut q8_bytes = Vec::with_capacity(num_blocks * 34);
+        for b in 0..num_blocks {
+            q8_bytes.extend_from_slice(&0x3400u16.to_le_bytes()); // f16 0.25
+            for i in 0..32 {
+                q8_bytes.push((((b * 7 + i) % 100) as i8 - 50) as u8);
+            }
+        }
+
+        // Build deterministic Q4_0 blocks (18 bytes each: 2B f16(0.5)=0x3800 + 16B packed nibbles)
+        let mut q4_bytes = Vec::with_capacity(num_blocks * 18);
+        for b in 0..num_blocks {
+            q4_bytes.extend_from_slice(&0x3800u16.to_le_bytes()); // f16 0.5
+            for i in 0..16 {
+                let lo = ((b + i) % 15) as u8;
+                let hi = ((b * 3 + i + 5) % 15) as u8;
+                q4_bytes.push(lo | (hi << 4));
+            }
+        }
+
+        let q8_ref = CppKernelBridge::dot_q8_0_f32_scalar(&q8_bytes, &x).expect("q8 scalar");
+        let q4_ref = CppKernelBridge::dot_q4_0_f32_scalar(&q4_bytes, &x).expect("q4 scalar");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let q8_avx2 = CppKernelBridge::dot_q8_0_f32_avx2(&q8_bytes, &x).expect("q8 avx2");
+                let q4_avx2 = CppKernelBridge::dot_q4_0_f32_avx2(&q4_bytes, &x).expect("q4 avx2");
+                assert!((q8_ref - q8_avx2).abs() < 1e-2, "q8 avx2={q8_avx2} vs ref={q8_ref}");
+                assert!((q4_ref - q4_avx2).abs() < 1e-2, "q4 avx2={q4_avx2} vs ref={q4_ref}");
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let q8_512 =
+                    CppKernelBridge::dot_q8_0_f32_avx512(&q8_bytes, &x).expect("q8 avx512");
+                let q4_512 =
+                    CppKernelBridge::dot_q4_0_f32_avx512(&q4_bytes, &x).expect("q4 avx512");
+                assert!((q8_ref - q8_512).abs() < 1e-2, "q8 512={q8_512} vs ref={q8_ref}");
+                assert!((q4_ref - q4_512).abs() < 1e-2, "q4 512={q4_512} vs ref={q4_ref}");
             }
         }
     }

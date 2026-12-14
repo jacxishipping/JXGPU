@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -10,6 +11,50 @@
 #else
 #define JXVGPU_HAS_X86_AVX512_TU 0
 #endif
+
+namespace {
+
+inline float f16_bits_to_f32_avx512(uint16_t half) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
+    const uint32_t exp = static_cast<uint32_t>((half >> 10) & 0x1fu);
+    const uint32_t mant = static_cast<uint32_t>(half & 0x03ffu);
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03ffu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+#pragma pack(push, 1)
+struct RawBlockQ8_0 {
+    uint16_t d_f16;
+    int8_t qs[32];
+};
+
+struct RawBlockQ4_0 {
+    uint16_t d_f16;
+    uint8_t qs[16];
+};
+#pragma pack(pop)
+
+} // namespace
 
 extern "C" {
 
@@ -247,6 +292,125 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx512_rows(
     (void)n;
     (void)row_start;
     (void)row_end;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_avx512(
+    const void* q8_blocks,
+    const float* x,
+    size_t num_blocks,
+    float* out_sum
+) {
+#if JXVGPU_HAS_X86_AVX512_TU
+    if (out_sum == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    if (num_blocks == 0) {
+        *out_sum = 0.0f;
+        return JXVGPU_STATUS_OK;
+    }
+    if (q8_blocks == nullptr || x == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+
+    try {
+        const auto* blocks = static_cast<const RawBlockQ8_0*>(q8_blocks);
+        __m512 total_acc = _mm512_setzero_ps();
+
+        for (size_t b = 0; b < num_blocks; ++b) {
+            const __m512 vd = _mm512_set1_ps(f16_bits_to_f32_avx512(blocks[b].d_f16));
+            const int8_t* qs = blocks[b].qs;
+            const float* xb = x + b * 32;
+
+            // 2 x 16-wide int8 -> int32 -> float32 FMA using full 512-bit ZMM registers
+            const __m128i q_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+            const __m128i q_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16));
+
+            const __m512 f_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q_lo));
+            const __m512 f_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q_hi));
+
+            __m512 b_acc = _mm512_mul_ps(f_lo, _mm512_loadu_ps(xb));
+            b_acc = _mm512_fmadd_ps(f_hi, _mm512_loadu_ps(xb + 16), b_acc);
+            total_acc = _mm512_fmadd_ps(b_acc, vd, total_acc);
+        }
+
+        alignas(64) float lanes[16];
+        _mm512_store_ps(lanes, total_acc);
+        double sum = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            sum += static_cast<double>(lanes[i]);
+        }
+        *out_sum = static_cast<float>(sum);
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)q8_blocks;
+    (void)x;
+    (void)num_blocks;
+    (void)out_sum;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_dot_q4_0_f32_avx512(
+    const void* q4_blocks,
+    const float* x,
+    size_t num_blocks,
+    float* out_sum
+) {
+#if JXVGPU_HAS_X86_AVX512_TU
+    if (out_sum == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    if (num_blocks == 0) {
+        *out_sum = 0.0f;
+        return JXVGPU_STATUS_OK;
+    }
+    if (q4_blocks == nullptr || x == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+
+    try {
+        const auto* blocks = static_cast<const RawBlockQ4_0*>(q4_blocks);
+        const __m128i mask_lo = _mm_set1_epi8(0x0f);
+        const __m128i eight = _mm_set1_epi8(8);
+        __m512 total_acc = _mm512_setzero_ps();
+
+        for (size_t b = 0; b < num_blocks; ++b) {
+            const __m512 vd = _mm512_set1_ps(f16_bits_to_f32_avx512(blocks[b].d_f16));
+            const float* xb = x + b * 32;
+
+            const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks[b].qs));
+            const __m128i lo_i8 = _mm_sub_epi8(_mm_and_si128(packed, mask_lo), eight);
+            const __m128i hi_i8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo), eight);
+
+            const __m512 f_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
+            const __m512 f_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
+
+            __m512 b_acc = _mm512_mul_ps(f_lo, _mm512_loadu_ps(xb));
+            b_acc = _mm512_fmadd_ps(f_hi, _mm512_loadu_ps(xb + 16), b_acc);
+            total_acc = _mm512_fmadd_ps(b_acc, vd, total_acc);
+        }
+
+        alignas(64) float lanes[16];
+        _mm512_store_ps(lanes, total_acc);
+        double sum = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            sum += static_cast<double>(lanes[i]);
+        }
+        *out_sum = static_cast<float>(sum);
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)q4_blocks;
+    (void)x;
+    (void)num_blocks;
+    (void)out_sum;
     return JXVGPU_STATUS_UNSUPPORTED_ISA;
 #endif
 }

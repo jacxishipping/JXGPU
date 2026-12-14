@@ -167,4 +167,26 @@ impl SimdDispatcher {
             _ => scalar::matmul_rows_f32(a, b, c_rows, m, k, n, row_start, row_end),
         }
     }
+
+    /// Dispatches GGML `Q8_0` block dot product to C++20 AVX-512, AVX2+FMA, or Scalar kernel.
+    pub fn dispatch_dot_q8_0_f32(&self, q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        match self.selected_isa {
+            SimdTier::Avx512 => jxvgpu_core::CppKernelBridge::dot_q8_0_f32_avx512(q8_bytes, x),
+            SimdTier::Avx2Fma | SimdTier::Avx2 => {
+                jxvgpu_core::CppKernelBridge::dot_q8_0_f32_avx2(q8_bytes, x)
+            }
+            _ => jxvgpu_core::CppKernelBridge::dot_q8_0_f32_scalar(q8_bytes, x),
+        }
+    }
+
+    /// Dispatches GGML `Q4_0` block dot product to C++20 AVX-512, AVX2+FMA, or Scalar kernel.
+    pub fn dispatch_dot_q4_0_f32(&self, q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        match self.selected_isa {
+            SimdTier::Avx512 => jxvgpu_core::CppKernelBridge::dot_q4_0_f32_avx512(q4_bytes, x),
+            SimdTier::Avx2Fma | SimdTier::Avx2 => {
+                jxvgpu_core::CppKernelBridge::dot_q4_0_f32_avx2(q4_bytes, x)
+            }
+            _ => jxvgpu_core::CppKernelBridge::dot_q4_0_f32_scalar(q4_bytes, x),
+        }
+    }
 }

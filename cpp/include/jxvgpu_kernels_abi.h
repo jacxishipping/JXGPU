@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define JXVGPU_ABI_MAJOR 0u
-#define JXVGPU_ABI_MINOR 2u
+#define JXVGPU_ABI_MINOR 3u
 #define JXVGPU_ABI_PATCH 0u
 
 #define JXVGPU_RECOMMENDED_ALIGNMENT_BYTES 64u
@@ -79,6 +79,21 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx512_rows(
     const float* a, const float* b, float* c,
     size_t m, size_t k, size_t n,
     size_t row_start, size_t row_end);
+
+/* --- Quantized Block Dot Products (GGML Q8_0 & Q4_0, 32 weights/block) --- */
+jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_scalar(
+    const void* q8_blocks, const float* x, size_t num_blocks, float* out_sum);
+jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_avx2(
+    const void* q8_blocks, const float* x, size_t num_blocks, float* out_sum);
+jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_avx512(
+    const void* q8_blocks, const float* x, size_t num_blocks, float* out_sum);
+
+jxvgpu_status_t jxvgpu_kernel_dot_q4_0_f32_scalar(
+    const void* q4_blocks, const float* x, size_t num_blocks, float* out_sum);
+jxvgpu_status_t jxvgpu_kernel_dot_q4_0_f32_avx2(
+    const void* q4_blocks, const float* x, size_t num_blocks, float* out_sum);
+jxvgpu_status_t jxvgpu_kernel_dot_q4_0_f32_avx512(
+    const void* q4_blocks, const float* x, size_t num_blocks, float* out_sum);
 
 #ifdef __cplusplus
 }
