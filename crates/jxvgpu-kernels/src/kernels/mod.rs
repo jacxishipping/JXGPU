@@ -1,0 +1,130 @@
+pub mod activation;
+pub mod matrix;
+pub mod normalization;
+pub mod quantization;
+pub mod reduction;
+pub mod softmax;
+pub mod vector;
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use jxvgpu_core::{CpuCapabilities, JxResult, SimdTier};
+use jxvgpu_scheduler::ParallelExecutor;
+
+use crate::simd::dispatcher::{DispatchReceipt, SimdDispatcher};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KernelDescriptor {
+    pub id: u32,
+    pub name: String,
+    pub category: String,
+    pub data_types: Vec<String>,
+    pub supports_simd: bool,
+    pub supports_parallel: bool,
+    pub active_isa: SimdTier,
+}
+
+/// Returns the catalog of all 14 native compute kernels registered in Module D.
+pub fn list_registered_kernels(active_isa: SimdTier) -> Vec<KernelDescriptor> {
+    let entries = [
+        (1, "vector_add", "vector", &["f32"][..], true, true),
+        (2, "vector_mul", "vector", &["f32"][..], true, true),
+        (3, "vector_reduce", "reduction", &["f32"][..], true, true),
+        (4, "matmul", "matrix", &["f32"][..], true, true),
+        (5, "matrix_transpose", "matrix", &["f32"][..], false, true),
+        (6, "dot_product", "vector", &["f32"][..], true, true),
+        (7, "softmax", "activation", &["f32"][..], true, true),
+        (8, "relu", "activation", &["f32"][..], true, true),
+        (9, "gelu", "activation", &["f32"][..], false, true),
+        (10, "layer_norm", "normalization", &["f32"][..], true, true),
+        (11, "rms_norm", "normalization", &["f32"][..], true, true),
+        (12, "quantize_i8", "quantization", &["f32->i8"][..], false, true),
+        (13, "dequantize_i8", "quantization", &["i8->f32"][..], false, true),
+        (14, "tensor_copy", "memory", &["f32", "u8"][..], true, true),
+    ];
+
+    entries
+        .into_iter()
+        .map(
+            |(id, name, category, dtypes, supports_simd, supports_parallel)| KernelDescriptor {
+                id,
+                name: name.to_string(),
+                category: category.to_string(),
+                data_types: dtypes.iter().map(|s| (*s).to_string()).collect(),
+                supports_simd,
+                supports_parallel,
+                active_isa: if supports_simd {
+                    active_isa
+                } else {
+                    SimdTier::Scalar
+                },
+            },
+        )
+        .collect()
+}
+
+/// High-level Compute Kernel Engine binding the `SimdDispatcher` and `ParallelExecutor`.
+#[derive(Debug, Clone)]
+pub struct KernelEngine {
+    dispatcher: SimdDispatcher,
+    executor: Arc<ParallelExecutor>,
+}
+
+impl KernelEngine {
+    pub fn new(
+        host: &CpuCapabilities,
+        simd_ceiling: Option<SimdTier>,
+        executor: Arc<ParallelExecutor>,
+    ) -> Self {
+        let dispatcher = SimdDispatcher::new(host, simd_ceiling, executor.num_workers());
+        Self {
+            dispatcher,
+            executor,
+        }
+    }
+
+    pub fn with_isa_override(&self, tier: SimdTier) -> Self {
+        Self {
+            dispatcher: self.dispatcher.clone().with_isa_override(tier),
+            executor: Arc::clone(&self.executor),
+        }
+    }
+
+    pub fn dispatcher(&self) -> &SimdDispatcher {
+        &self.dispatcher
+    }
+
+    pub fn executor(&self) -> &Arc<ParallelExecutor> {
+        &self.executor
+    }
+
+    pub fn list_kernels(&self) -> Vec<KernelDescriptor> {
+        list_registered_kernels(self.dispatcher.selected_isa())
+    }
+
+    pub fn vec_add_f32(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt> {
+        vector::vector_add_f32(&self.dispatcher, Some(&self.executor), a, b, out)
+    }
+
+    pub fn vec_mul_f32(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt> {
+        vector::vector_mul_f32(&self.dispatcher, Some(&self.executor), a, b, out)
+    }
+
+    pub fn dot_f32(&self, a: &[f32], b: &[f32]) -> JxResult<(f32, DispatchReceipt)> {
+        vector::dot_product_f32(&self.dispatcher, Some(&self.executor), a, b)
+    }
+
+    pub fn matmul_f32(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> JxResult<DispatchReceipt> {
+        matrix::matmul_f32(&self.dispatcher, Some(&self.executor), a, b, c, m, k, n)
+    }
+}
