@@ -36,3 +36,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added — Phase 5 (AI Compute Backend)
 - Module H (`jxvgpu-ai`): GGUF v2/v3 binary parser and architecture validator, `ModelMemoryManager`, GGML-compatible `Q8_0`/`Q4_0` block-quantized linear layers with intra-host parallel dispatch, Rotary Position Embeddings (RoPE), causal Grouped-Query Attention (GQA), pre-allocated virtual device `KvCache`, LLaMA-style SwiGLU `TransformerModel`, `InferenceEngine`, `ContinuousBatchScheduler`, and decoupled `JxAiBackendAdapter`.
 - CLI extension: `jxvgpu benchmark ai` and `ai_inference_backend` health check in `jxvgpu doctor`.
+
+### Added — Phase 6 (SDK, API, Monitoring & Full CLI)
+- `jxvgpu-monitor`: real OS CPU utilization delta sampling (`GetSystemTimes` on Windows, `/proc/stat` on Linux), kernel/scheduler counters, `TelemetryCollector`, and terminal monitor frame formatter.
+- `jxvgpu-api`: versioned public Rust SDK (`JxVgpu`, `VirtualDeviceHandle`, `VirtualCommandQueue`, `ComputeKernel`) and panic-safe C11 ABI exported as `cdylib` (`jxvgpu_api.dll` / `.so` / `.dylib`).
+- External language bindings: C11 header (`bindings/c/jxvgpu.h`), C++20 RAII SDK (`bindings/cpp/jxvgpu.hpp`), and Python 3 SDK (`bindings/python/jxvgpu.py`) with live verification tests.
+- CLI extensions: `jxvgpu monitor [--samples N] [--interval-ms MS] [--json]` and persistent validated `jxvgpu config set <KEY> <VALUE>`.
+- Complete `API_REFERENCE.md`.

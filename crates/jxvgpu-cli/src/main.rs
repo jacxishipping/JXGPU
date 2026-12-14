@@ -1,7 +1,10 @@
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use jxvgpu_core::{detect_cpu_capabilities, RuntimeConfig};
+use jxvgpu_monitor::TelemetryCollector;
 use jxvgpu_runtime::{BenchmarkReport, CheckStatus, JxVgpuRuntime, RUNTIME_VERSION};
 
 #[derive(Parser)]
@@ -43,7 +46,16 @@ enum Commands {
         #[command(subcommand)]
         target: Option<BenchmarkCommands>,
     },
-    /// View runtime configuration
+    /// Stream live CPU, host RAM, worker pool, and virtual device telemetry
+    Monitor {
+        /// Number of samples to collect (0 = continuous until Ctrl+C; default: 1)
+        #[arg(long, default_value_t = 1)]
+        samples: usize,
+        /// Interval between samples in milliseconds (default: 250)
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+    },
+    /// View or persist runtime configuration
     Config {
         #[command(subcommand)]
         action: ConfigCommands,
@@ -120,6 +132,13 @@ enum BenchmarkCommands {
 enum ConfigCommands {
     /// Display active runtime configuration and derived host resource limits
     Show,
+    /// Persist a validated runtime configuration key/value to ~/.jxvgpu/config.json
+    Set {
+        /// Configuration key (e.g. max_host_ram_fraction, max_total_threads)
+        key: String,
+        /// New value (or 'auto' for optional fields)
+        value: String,
+    },
 }
 
 fn format_gib(bytes: u64) -> String {
@@ -161,7 +180,35 @@ fn print_benchmark_report(report: &BenchmarkReport) {
 }
 
 fn run(cli: Cli) -> Result<bool, String> {
-    let runtime = JxVgpuRuntime::initialize_default().map_err(|e| e.to_string())?;
+    let cfg_path = RuntimeConfig::default_config_path();
+    let active_cfg = RuntimeConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
+
+    if let Commands::Config {
+        action: ConfigCommands::Set { key, value },
+    } = &cli.command
+    {
+        let host = detect_cpu_capabilities().map_err(|e| e.to_string())?;
+        let mut updated = active_cfg;
+        updated
+            .set_key(key, value, &host)
+            .map_err(|e| e.to_string())?;
+        updated.save_to_path(&cfg_path).map_err(|e| e.to_string())?;
+        if cli.json {
+            let payload = serde_json::json!({
+                "path": cfg_path.display().to_string(),
+                "config": updated,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("Updated {key} = {value} in {}", cfg_path.display());
+        }
+        return Ok(true);
+    }
+
+    let runtime = JxVgpuRuntime::initialize(active_cfg).map_err(|e| e.to_string())?;
 
     match cli.command {
         Commands::Doctor => {
@@ -252,7 +299,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 println!(
                     "Overall Status: {}",
                     if report.overall_ok {
-                        "OK (Phases 1–5 Operational)"
+                        "OK (Phases 1–6 Operational)"
                     } else {
                         "ISSUES DETECTED"
                     }
@@ -466,9 +513,38 @@ fn run(cli: Cli) -> Result<bool, String> {
                 Ok(true)
             }
         },
+        Commands::Monitor {
+            samples,
+            interval_ms,
+        } => {
+            let mut collector = TelemetryCollector::new();
+            let interval = Duration::from_millis(interval_ms.max(20));
+            let mut count = 0usize;
+            loop {
+                std::thread::sleep(interval);
+                let snap = runtime.collect_telemetry(&mut collector, interval);
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    if count > 0 {
+                        println!();
+                    }
+                    print!("{}", TelemetryCollector::format_terminal_frame(&snap));
+                }
+                count += 1;
+                if samples > 0 && count >= samples {
+                    break;
+                }
+            }
+            Ok(true)
+        }
         Commands::Config { action } => match action {
             ConfigCommands::Show => {
                 let payload = serde_json::json!({
+                    "config_path": cfg_path.display().to_string(),
                     "config": runtime.config(),
                     "effective_resource_usage": runtime.device_manager().resource_usage(),
                 });
@@ -476,6 +552,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 println!("{text}");
                 Ok(true)
             }
+            ConfigCommands::Set { .. } => Ok(true),
         },
     }
 }

@@ -40,10 +40,10 @@ JX-VGPU is executed in controlled, testable milestones. No phase is marked compl
 - [x] Live comparative AI LLM inference benchmarks (`jxvgpu benchmark ai`) and `jxvgpu doctor` AI verification (ready for external `llama.cpp` head-to-head when local GGUF weights are supplied)
 - [x] Optional decoupled JXAI adapter behind `jxai-adapter` feature flag
 
-## Phase 6 — SDK, API, Monitoring & Full CLI
-- [ ] `jxvgpu-api`: versioned Rust SDK, full C ABI, C++ SDK, Python (PyO3) bindings
-- [ ] `jxvgpu-monitor`: live telemetry & terminal monitor (`jxvgpu monitor`)
-- [ ] Complete `jxvgpu benchmark *` and `config set` CLI commands
+## Phase 6 — SDK, API, Monitoring & Full CLI [COMPLETED]
+- [x] `jxvgpu-api`: versioned public Rust SDK (`JxVgpu`, `VirtualDeviceHandle`, `VirtualCommandQueue`), stable C11 ABI (`cdylib` + `bindings/c/jxvgpu.h`), C++20 RAII SDK (`bindings/cpp/jxvgpu.hpp`), and Python bindings (`bindings/python/jxvgpu.py`)
+- [x] `jxvgpu-monitor`: real-time OS CPU utilization, RAM, worker pool, queue depth, and kernel telemetry + terminal monitor (`jxvgpu monitor`)
+- [x] Complete `jxvgpu benchmark [vector|matmul|tensor|ai]`, persistent `jxvgpu config set`, and `API_REFERENCE.md`
 
 ## Phase 7 — Distributed CPU Computing
 - [ ] `distributed/`: Master Coordinator, Worker daemon, mTLS mutual auth, signed worker identities, allowlisted task protocol, coarse-grained workload partitioning, heartbeats & worker failure recovery

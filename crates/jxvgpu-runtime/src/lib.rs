@@ -20,6 +20,9 @@ use jxvgpu_kernels::{
     SimdDispatcher,
 };
 use jxvgpu_memory::{MemoryPolicy, MemorySnapshot, VirtualMemoryEngine};
+use jxvgpu_monitor::{
+    DeviceTelemetry, KernelTelemetryCounters, TelemetryCollector, TelemetrySnapshot,
+};
 use jxvgpu_scheduler::{ParallelExecutor, SchedulerConfig, SchedulingPolicy};
 use jxvgpu_tensor::{Shape, Tensor, TensorBackend};
 
@@ -86,6 +89,7 @@ pub struct DeviceRuntimeContext {
     pub executor: Arc<ParallelExecutor>,
     pub kernels: KernelEngine,
     pub tensor_backend: TensorBackend,
+    pub telemetry: Arc<KernelTelemetryCounters>,
 }
 
 /// Primary entry point for initializing and managing the JX-VGPU native CPU runtime.
@@ -157,6 +161,7 @@ impl JxVgpuRuntime {
                 executor,
                 kernels,
                 tensor_backend,
+                telemetry: Arc::new(KernelTelemetryCounters::default()),
             },
         );
 
@@ -210,6 +215,25 @@ impl JxVgpuRuntime {
 
     pub fn list_kernels(&self) -> Vec<KernelDescriptor> {
         list_registered_kernels(self.host.simd.best_tier())
+    }
+
+    /// Captures a live host + virtual device telemetry snapshot using `collector`.
+    pub fn collect_telemetry(
+        &self,
+        collector: &mut TelemetryCollector,
+        sample_window: std::time::Duration,
+    ) -> TelemetrySnapshot {
+        let devices = self
+            .device_contexts
+            .iter()
+            .map(|(id, ctx)| DeviceTelemetry {
+                device_id: id.clone(),
+                memory: ctx.memory.snapshot(),
+                executor: ctx.executor.metrics(),
+                kernels: ctx.telemetry.snapshot(),
+            })
+            .collect();
+        collector.collect(&self.host, devices, sample_window)
     }
 
     /// Runs live reproducible vector benchmarks comparing Scalar 1T, SIMD 1T, and Parallel SIMD.

@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::cpu::capabilities::CpuCapabilities;
@@ -111,6 +113,99 @@ impl RuntimeConfig {
     /// Computes the effective global worker thread budget across all virtual devices.
     pub fn effective_global_thread_budget(&self, host: &CpuCapabilities) -> usize {
         self.max_total_threads.unwrap_or(host.logical_cores).max(1)
+    }
+
+    /// Returns the default user-scoped persistent config path (`~/.jxvgpu/config.json`).
+    pub fn default_config_path() -> PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join(".jxvgpu").join("config.json")
+    }
+
+    /// Loads `RuntimeConfig` from `path` if present, otherwise returns `RuntimeConfig::default()`.
+    pub fn load_from_path(path: &Path) -> JxResult<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)?;
+        serde_json::from_str(&text)
+            .map_err(|e| JxError::Config(format!("failed to parse {}: {e}", path.display())))
+    }
+
+    /// Persists `RuntimeConfig` to `path`, creating parent directories automatically.
+    pub fn save_to_path(&self, path: &Path) -> JxResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| JxError::Config(format!("failed to serialize config: {e}")))?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// Updates a named configuration key from a string value and validates against `host`.
+    pub fn set_key(&mut self, key: &str, value: &str, host: &CpuCapabilities) -> JxResult<()> {
+        let mut candidate = self.clone();
+        match key {
+            "max_host_ram_fraction" => {
+                candidate.max_host_ram_fraction = value.parse::<f64>().map_err(|_| {
+                    JxError::Config(format!("invalid float for max_host_ram_fraction: '{value}'"))
+                })?;
+            }
+            "max_total_threads" => {
+                candidate.max_total_threads = if value.eq_ignore_ascii_case("auto")
+                    || value.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(value.parse::<usize>().map_err(|_| {
+                        JxError::Config(format!("invalid integer for max_total_threads: '{value}'"))
+                    })?)
+                };
+            }
+            "max_global_memory_bytes" => {
+                candidate.max_global_memory_bytes = if value.eq_ignore_ascii_case("auto")
+                    || value.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(value.parse::<u64>().map_err(|_| {
+                        JxError::Config(format!(
+                            "invalid integer for max_global_memory_bytes: '{value}'"
+                        ))
+                    })?)
+                };
+            }
+            "allow_thread_oversubscription" => {
+                candidate.allow_thread_oversubscription = value.parse::<bool>().map_err(|_| {
+                    JxError::Config(format!(
+                        "invalid bool for allow_thread_oversubscription: '{value}'"
+                    ))
+                })?;
+            }
+            "max_virtual_devices" => {
+                candidate.max_virtual_devices = value.parse::<usize>().map_err(|_| {
+                    JxError::Config(format!("invalid integer for max_virtual_devices: '{value}'"))
+                })?;
+            }
+            "auto_create_default_device" => {
+                candidate.auto_create_default_device = value.parse::<bool>().map_err(|_| {
+                    JxError::Config(format!(
+                        "invalid bool for auto_create_default_device: '{value}'"
+                    ))
+                })?;
+            }
+            other => {
+                return Err(JxError::Config(format!(
+                    "unknown config key '{other}' (valid: max_host_ram_fraction, max_total_threads, max_global_memory_bytes, allow_thread_oversubscription, max_virtual_devices, auto_create_default_device)"
+                )));
+            }
+        }
+        candidate.validate(host)?;
+        *self = candidate;
+        Ok(())
     }
 
     fn safe_host_ram_ceiling_bytes(&self, host: &CpuCapabilities) -> u64 {

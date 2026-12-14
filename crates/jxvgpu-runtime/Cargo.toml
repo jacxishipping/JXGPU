@@ -12,6 +12,7 @@ jxvgpu-core.workspace = true
 jxvgpu-device.workspace = true
 jxvgpu-kernels.workspace = true
 jxvgpu-memory.workspace = true
+jxvgpu-monitor.workspace = true
 jxvgpu-scheduler.workspace = true
 jxvgpu-tensor.workspace = true
 serde.workspace = true
