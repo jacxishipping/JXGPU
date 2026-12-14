@@ -1,0 +1,87 @@
+#ifndef JXVGPU_KERNELS_ABI_H
+#define JXVGPU_KERNELS_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define JXVGPU_ABI_MAJOR 0u
+#define JXVGPU_ABI_MINOR 2u
+#define JXVGPU_ABI_PATCH 0u
+
+#define JXVGPU_RECOMMENDED_ALIGNMENT_BYTES 64u
+
+typedef int32_t jxvgpu_status_t;
+
+enum jxvgpu_status_code {
+    JXVGPU_STATUS_OK = 0,
+    JXVGPU_STATUS_INVALID_ARG = 1,
+    JXVGPU_STATUS_UNSUPPORTED_ISA = 2,
+    JXVGPU_STATUS_MISALIGNED = 3,
+    JXVGPU_STATUS_OVERFLOW = 4,
+    JXVGPU_STATUS_INTERNAL_ERROR = 5
+};
+
+typedef struct jxvgpu_abi_info_t {
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    uint32_t abi_patch;
+    uint32_t pointer_size_bytes;
+    uint32_t recommended_alignment_bytes;
+    const char* compiler_id;
+    const char* build_profile;
+    const char* cxx_standard;
+} jxvgpu_abi_info_t;
+
+jxvgpu_status_t jxvgpu_get_abi_info(jxvgpu_abi_info_t* out_info);
+
+/* --- Scalar Portable Kernels --- */
+jxvgpu_status_t jxvgpu_kernel_vec_add_f32_scalar(
+    const float* a, const float* b, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_vec_mul_f32_scalar(
+    const float* a, const float* b, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_dot_f32_scalar(
+    const float* a, const float* b, size_t len, float* out_sum);
+jxvgpu_status_t jxvgpu_kernel_relu_f32_scalar(
+    const float* input, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_matmul_f32_scalar_rows(
+    const float* a, const float* b, float* c,
+    size_t m, size_t k, size_t n,
+    size_t row_start, size_t row_end);
+
+/* --- AVX2 + FMA Kernels (x86_64) --- */
+jxvgpu_status_t jxvgpu_kernel_vec_add_f32_avx2(
+    const float* a, const float* b, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_vec_mul_f32_avx2(
+    const float* a, const float* b, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_dot_f32_avx2(
+    const float* a, const float* b, size_t len, float* out_sum);
+jxvgpu_status_t jxvgpu_kernel_relu_f32_avx2(
+    const float* input, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx2_rows(
+    const float* a, const float* b, float* c,
+    size_t m, size_t k, size_t n,
+    size_t row_start, size_t row_end);
+
+/* --- AVX-512F Kernels (x86_64) --- */
+jxvgpu_status_t jxvgpu_kernel_vec_add_f32_avx512(
+    const float* a, const float* b, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_vec_mul_f32_avx512(
+    const float* a, const float* b, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_dot_f32_avx512(
+    const float* a, const float* b, size_t len, float* out_sum);
+jxvgpu_status_t jxvgpu_kernel_relu_f32_avx512(
+    const float* input, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx512_rows(
+    const float* a, const float* b, float* c,
+    size_t m, size_t k, size_t n,
+    size_t row_start, size_t row_end);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* JXVGPU_KERNELS_ABI_H */

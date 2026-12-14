@@ -1,0 +1,598 @@
+use std::ffi::CStr;
+use std::os::raw::c_char;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{JxError, JxResult};
+
+pub const EXPECTED_ABI_MAJOR: u32 = 0;
+pub const EXPECTED_ABI_MINOR: u32 = 2;
+
+const STATUS_OK: i32 = 0;
+const STATUS_INVALID_ARG: i32 = 1;
+const STATUS_UNSUPPORTED_ISA: i32 = 2;
+const STATUS_MISALIGNED: i32 = 3;
+const STATUS_OVERFLOW: i32 = 4;
+
+#[repr(C)]
+struct RawAbiInfo {
+    abi_major: u32,
+    abi_minor: u32,
+    abi_patch: u32,
+    pointer_size_bytes: u32,
+    recommended_alignment_bytes: u32,
+    compiler_id: *const c_char,
+    build_profile: *const c_char,
+    cxx_standard: *const c_char,
+}
+
+extern "C" {
+    fn jxvgpu_get_abi_info(out_info: *mut RawAbiInfo) -> i32;
+
+    // Scalar baseline
+    fn jxvgpu_kernel_vec_add_f32_scalar(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        len: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_vec_mul_f32_scalar(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        len: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_f32_scalar(
+        a: *const f32,
+        b: *const f32,
+        len: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+    fn jxvgpu_kernel_relu_f32_scalar(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_matmul_f32_scalar_rows(
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> i32;
+
+    // AVX2 + FMA
+    fn jxvgpu_kernel_vec_add_f32_avx2(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        len: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_vec_mul_f32_avx2(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        len: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_f32_avx2(
+        a: *const f32,
+        b: *const f32,
+        len: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+    fn jxvgpu_kernel_relu_f32_avx2(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_matmul_f32_avx2_rows(
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> i32;
+
+    // AVX-512
+    fn jxvgpu_kernel_vec_add_f32_avx512(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        len: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_vec_mul_f32_avx512(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        len: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_f32_avx512(
+        a: *const f32,
+        b: *const f32,
+        len: usize,
+        out_sum: *mut f32,
+    ) -> i32;
+    fn jxvgpu_kernel_relu_f32_avx512(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_matmul_f32_avx512_rows(
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> i32;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AbiInfo {
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    pub abi_patch: u32,
+    pub pointer_size_bytes: u32,
+    pub recommended_alignment_bytes: u32,
+    pub compiler_id: String,
+    pub build_profile: String,
+    pub cxx_standard: String,
+}
+
+fn map_status(code: i32, context: &str) -> JxResult<()> {
+    match code {
+        STATUS_OK => Ok(()),
+        STATUS_INVALID_ARG => Err(JxError::InvalidArgument(format!(
+            "C++ ABI rejected argument in {context}"
+        ))),
+        STATUS_UNSUPPORTED_ISA => Err(JxError::Unsupported(format!(
+            "unsupported ISA requested in {context}"
+        ))),
+        STATUS_MISALIGNED => Err(JxError::Abi {
+            code,
+            message: format!("buffer alignment requirement violated in {context}"),
+        }),
+        STATUS_OVERFLOW => Err(JxError::Abi {
+            code,
+            message: format!("integer overflow detected in {context}"),
+        }),
+        other => Err(JxError::Abi {
+            code: other,
+            message: format!("internal C++ kernel failure in {context}"),
+        }),
+    }
+}
+
+fn cstr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return "unknown".to_string();
+    }
+    // SAFETY: The C++ ABI returns pointers to static string literals with lifetime 'static.
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+/// Safe Rust facade over the linked C++20 `jxvgpu_kernels` library.
+pub struct CppKernelBridge;
+
+#[allow(clippy::too_many_arguments)]
+impl CppKernelBridge {
+    /// Queries C++20 kernel library metadata and verifies ABI version compatibility.
+    pub fn verify_and_get_info() -> JxResult<AbiInfo> {
+        let mut raw = RawAbiInfo {
+            abi_major: 0,
+            abi_minor: 0,
+            abi_patch: 0,
+            pointer_size_bytes: 0,
+            recommended_alignment_bytes: 0,
+            compiler_id: std::ptr::null(),
+            build_profile: std::ptr::null(),
+            cxx_standard: std::ptr::null(),
+        };
+
+        // SAFETY: `raw` is a valid, stack-allocated `RawAbiInfo` matching `jxvgpu_abi_info_t`.
+        let status = unsafe { jxvgpu_get_abi_info(&mut raw) };
+        map_status(status, "jxvgpu_get_abi_info")?;
+
+        if raw.abi_major != EXPECTED_ABI_MAJOR || raw.abi_minor < EXPECTED_ABI_MINOR {
+            return Err(JxError::AbiVersionMismatch {
+                expected_major: EXPECTED_ABI_MAJOR,
+                expected_minor: EXPECTED_ABI_MINOR,
+                actual_major: raw.abi_major,
+                actual_minor: raw.abi_minor,
+                actual_patch: raw.abi_patch,
+            });
+        }
+
+        if raw.pointer_size_bytes as usize != std::mem::size_of::<usize>() {
+            return Err(JxError::Abi {
+                code: -1,
+                message: format!(
+                    "pointer width mismatch: Rust={} bytes, C++={} bytes",
+                    std::mem::size_of::<usize>(),
+                    raw.pointer_size_bytes
+                ),
+            });
+        }
+
+        Ok(AbiInfo {
+            abi_major: raw.abi_major,
+            abi_minor: raw.abi_minor,
+            abi_patch: raw.abi_patch,
+            pointer_size_bytes: raw.pointer_size_bytes,
+            recommended_alignment_bytes: raw.recommended_alignment_bytes,
+            compiler_id: cstr_to_string(raw.compiler_id),
+            build_profile: cstr_to_string(raw.build_profile),
+            cxx_standard: cstr_to_string(raw.cxx_standard),
+        })
+    }
+
+    // --- Scalar wrappers ---
+
+    pub fn vec_add_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_add_f32_scalar")?;
+        // SAFETY: Slices are validated equal length and non-overlapping.
+        let status = unsafe {
+            jxvgpu_kernel_vec_add_f32_scalar(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_add_f32_scalar")
+    }
+
+    pub fn vec_mul_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_mul_f32_scalar")?;
+        // SAFETY: Slices are validated equal length and non-overlapping.
+        let status = unsafe {
+            jxvgpu_kernel_vec_mul_f32_scalar(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_mul_f32_scalar")
+    }
+
+    pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> JxResult<f32> {
+        if a.len() != b.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in dot_f32_scalar: a={}, b={}",
+                a.len(),
+                b.len()
+            )));
+        }
+        let mut out_sum = 0.0f32;
+        // SAFETY: `a` and `b` have equal length `a.len()`, and `out_sum` is a valid mutable f32.
+        let status =
+            unsafe { jxvgpu_kernel_dot_f32_scalar(a.as_ptr(), b.as_ptr(), a.len(), &mut out_sum) };
+        map_status(status, "jxvgpu_kernel_dot_f32_scalar")?;
+        Ok(out_sum)
+    }
+
+    pub fn relu_f32_scalar(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(
+                "relu_f32_scalar length mismatch".into(),
+            ));
+        }
+        // SAFETY: Slices have equal length and valid pointers.
+        let status =
+            unsafe { jxvgpu_kernel_relu_f32_scalar(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(status, "jxvgpu_kernel_relu_f32_scalar")
+    }
+
+    pub fn matmul_f32_scalar_rows(
+        a: &[f32],
+        b: &[f32],
+        c_rows: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> JxResult<()> {
+        Self::check_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end)?;
+        // SAFETY: `c_rows` covers rows `[row_start..row_end)` of length `(row_end - row_start) * n`.
+        // Pass an adjusted base pointer so `c[i * n]` indexes into `c_rows[(i - row_start) * n]`.
+        let status = unsafe {
+            let virtual_c_base = c_rows.as_mut_ptr().wrapping_sub(row_start * n);
+            jxvgpu_kernel_matmul_f32_scalar_rows(
+                a.as_ptr(),
+                b.as_ptr(),
+                virtual_c_base,
+                m,
+                k,
+                n,
+                row_start,
+                row_end,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_matmul_f32_scalar_rows")
+    }
+
+    // --- AVX2 + FMA wrappers (require runtime feature check!) ---
+
+    pub fn vec_add_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_add_f32_avx2")?;
+        // SAFETY: AVX2+FMA verified at runtime; slices validated.
+        let status = unsafe {
+            jxvgpu_kernel_vec_add_f32_avx2(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_add_f32_avx2")
+    }
+
+    pub fn vec_mul_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_mul_f32_avx2")?;
+        // SAFETY: AVX2+FMA verified at runtime; slices validated.
+        let status = unsafe {
+            jxvgpu_kernel_vec_mul_f32_avx2(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_mul_f32_avx2")
+    }
+
+    pub fn dot_f32_avx2(a: &[f32], b: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx2_fma()?;
+        if a.len() != b.len() {
+            return Err(JxError::InvalidArgument(
+                "dot_f32_avx2 length mismatch".into(),
+            ));
+        }
+        let mut out_sum = 0.0f32;
+        // SAFETY: AVX2+FMA verified at runtime; slices validated.
+        let status =
+            unsafe { jxvgpu_kernel_dot_f32_avx2(a.as_ptr(), b.as_ptr(), a.len(), &mut out_sum) };
+        map_status(status, "jxvgpu_kernel_dot_f32_avx2")?;
+        Ok(out_sum)
+    }
+
+    pub fn relu_f32_avx2(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(
+                "relu_f32_avx2 length mismatch".into(),
+            ));
+        }
+        // SAFETY: AVX2+FMA verified at runtime; slices validated.
+        let status =
+            unsafe { jxvgpu_kernel_relu_f32_avx2(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(status, "jxvgpu_kernel_relu_f32_avx2")
+    }
+
+    pub fn matmul_f32_avx2_rows(
+        a: &[f32],
+        b: &[f32],
+        c_rows: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        Self::check_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end)?;
+        // SAFETY: AVX2+FMA verified at runtime; row bounds validated.
+        let status = unsafe {
+            let virtual_c_base = c_rows.as_mut_ptr().wrapping_sub(row_start * n);
+            jxvgpu_kernel_matmul_f32_avx2_rows(
+                a.as_ptr(),
+                b.as_ptr(),
+                virtual_c_base,
+                m,
+                k,
+                n,
+                row_start,
+                row_end,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_matmul_f32_avx2_rows")
+    }
+
+    // --- AVX-512 wrappers (require runtime feature check!) ---
+
+    pub fn vec_add_f32_avx512(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_add_f32_avx512")?;
+        // SAFETY: AVX-512F verified at runtime; slices validated.
+        let status = unsafe {
+            jxvgpu_kernel_vec_add_f32_avx512(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_add_f32_avx512")
+    }
+
+    pub fn vec_mul_f32_avx512(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_mul_f32_avx512")?;
+        // SAFETY: AVX-512F verified at runtime; slices validated.
+        let status = unsafe {
+            jxvgpu_kernel_vec_mul_f32_avx512(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_mul_f32_avx512")
+    }
+
+    pub fn dot_f32_avx512(a: &[f32], b: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx512f()?;
+        if a.len() != b.len() {
+            return Err(JxError::InvalidArgument(
+                "dot_f32_avx512 length mismatch".into(),
+            ));
+        }
+        let mut out_sum = 0.0f32;
+        // SAFETY: AVX-512F verified at runtime; slices validated.
+        let status = unsafe {
+            jxvgpu_kernel_dot_f32_avx512(a.as_ptr(), b.as_ptr(), a.len(), &mut out_sum)
+        };
+        map_status(status, "jxvgpu_kernel_dot_f32_avx512")?;
+        Ok(out_sum)
+    }
+
+    pub fn relu_f32_avx512(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(
+                "relu_f32_avx512 length mismatch".into(),
+            ));
+        }
+        // SAFETY: AVX-512F verified at runtime; slices validated.
+        let status = unsafe {
+            jxvgpu_kernel_relu_f32_avx512(input.as_ptr(), out.as_mut_ptr(), input.len())
+        };
+        map_status(status, "jxvgpu_kernel_relu_f32_avx512")
+    }
+
+    pub fn matmul_f32_avx512_rows(
+        a: &[f32],
+        b: &[f32],
+        c_rows: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        Self::check_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end)?;
+        // SAFETY: AVX-512F verified at runtime; row bounds validated.
+        let status = unsafe {
+            let virtual_c_base = c_rows.as_mut_ptr().wrapping_sub(row_start * n);
+            jxvgpu_kernel_matmul_f32_avx512_rows(
+                a.as_ptr(),
+                b.as_ptr(),
+                virtual_c_base,
+                m,
+                k,
+                n,
+                row_start,
+                row_end,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_matmul_f32_avx512_rows")
+    }
+
+    fn ensure_avx2_fma() -> JxResult<()> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                return Ok(());
+            }
+        }
+        Err(JxError::Unsupported(
+            "CPU does not support AVX2 + FMA instructions".into(),
+        ))
+    }
+
+    fn ensure_avx512f() -> JxResult<()> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                return Ok(());
+            }
+        }
+        Err(JxError::Unsupported(
+            "CPU does not support AVX-512F instructions".into(),
+        ))
+    }
+
+    fn check_binary_len(a: usize, b: usize, out: usize, name: &str) -> JxResult<()> {
+        if a != b || a != out {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in {name}: a={a}, b={b}, out={out}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_matmul_rows(
+        a: &[f32],
+        b: &[f32],
+        c_rows: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> JxResult<()> {
+        if row_start > row_end || row_end > m {
+            return Err(JxError::InvalidArgument(format!(
+                "invalid matmul row range {row_start}..{row_end} for m={m}"
+            )));
+        }
+        let expected_a = m
+            .checked_mul(k)
+            .ok_or_else(|| JxError::InvalidArgument("m * k overflow".into()))?;
+        let expected_b = k
+            .checked_mul(n)
+            .ok_or_else(|| JxError::InvalidArgument("k * n overflow".into()))?;
+        let expected_c = (row_end - row_start)
+            .checked_mul(n)
+            .ok_or_else(|| JxError::InvalidArgument("rows * n overflow".into()))?;
+
+        if a.len() < expected_a || b.len() < expected_b || c_rows.len() < expected_c {
+            return Err(JxError::InvalidArgument(format!(
+                "matmul buffer too small: a={}/{expected_a}, b={}/{expected_b}, c_rows={}/{expected_c}",
+                a.len(),
+                b.len(),
+                c_rows.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_handshake_succeeds() {
+        let info = CppKernelBridge::verify_and_get_info().expect("C++ ABI handshake failed");
+        assert_eq!(info.abi_major, EXPECTED_ABI_MAJOR);
+        assert!(info.abi_minor >= EXPECTED_ABI_MINOR);
+        assert_eq!(info.pointer_size_bytes as usize, std::mem::size_of::<usize>());
+        assert_eq!(info.recommended_alignment_bytes, 64);
+        assert!(!info.compiler_id.is_empty());
+    }
+
+    #[test]
+    fn scalar_and_simd_kernels_match_numerically() {
+        let n = 259; // non-multiple of 16 to exercise scalar tails
+        let a: Vec<f32> = (0..n).map(|i| (i as f32 - 50.0) * 0.125).collect();
+        let b: Vec<f32> = (0..n).map(|i| (n - i) as f32 * 0.25).collect();
+
+        let mut out_scalar = vec![0.0f32; n];
+        CppKernelBridge::vec_add_f32_scalar(&a, &b, &mut out_scalar).expect("scalar add");
+        let dot_scalar = CppKernelBridge::dot_f32_scalar(&a, &b).expect("scalar dot");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut out_avx2 = vec![0.0f32; n];
+                CppKernelBridge::vec_add_f32_avx2(&a, &b, &mut out_avx2).expect("avx2 add");
+                for i in 0..n {
+                    assert!((out_scalar[i] - out_avx2[i]).abs() < 1e-6);
+                }
+                let dot_avx2 = CppKernelBridge::dot_f32_avx2(&a, &b).expect("avx2 dot");
+                assert!((dot_scalar - dot_avx2).abs() < 1e-2);
+            }
+
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut out_avx512 = vec![0.0f32; n];
+                CppKernelBridge::vec_add_f32_avx512(&a, &b, &mut out_avx512).expect("avx512 add");
+                for i in 0..n {
+                    assert!((out_scalar[i] - out_avx512[i]).abs() < 1e-6);
+                }
+                let dot_avx512 = CppKernelBridge::dot_f32_avx512(&a, &b).expect("avx512 dot");
+                assert!((dot_scalar - dot_avx512).abs() < 1e-2);
+            }
+        }
+    }
+
+    #[test]
+    fn mismatched_lengths_return_invalid_argument() {
+        let a = [1.0f32, 2.0];
+        let b = [1.0f32];
+        let mut out = [0.0f32; 2];
+        assert!(matches!(
+            CppKernelBridge::vec_add_f32_scalar(&a, &b, &mut out),
+            Err(JxError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            CppKernelBridge::dot_f32_scalar(&a, &b),
+            Err(JxError::InvalidArgument(_))
+        ));
+    }
+}
