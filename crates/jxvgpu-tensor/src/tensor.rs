@@ -314,7 +314,7 @@ impl Tensor {
                 DType::I4 => {
                     let byte = guard[elem_idx / 2];
                     let (low, high) = unpack_i4_pair(byte);
-                    let q = if elem_idx % 2 == 0 { low } else { high };
+                    let q = if elem_idx.is_multiple_of(2) { low } else { high };
                     (q as f32) * self.scale
                 }
             };

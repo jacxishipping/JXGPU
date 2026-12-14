@@ -158,6 +158,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jxvgpu-ai"
+version = "0.1.0"
+dependencies = [
+ "jxvgpu-core",
+ "jxvgpu-kernels",
+ "jxvgpu-memory",
+ "jxvgpu-scheduler",
+ "jxvgpu-tensor",
+ "serde",
+]
+
+[[package]]
 name = "jxvgpu-cli"
 version = "0.1.0"
 dependencies = [
@@ -209,6 +221,7 @@ dependencies = [
 name = "jxvgpu-runtime"
 version = "0.1.0"
 dependencies = [
+ "jxvgpu-ai",
  "jxvgpu-core",
  "jxvgpu-device",
  "jxvgpu-kernels",
