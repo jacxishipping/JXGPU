@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::collections::BTreeMap;
 
 use crate::cpu::capabilities::{CacheHierarchy, CacheLevelInfo};

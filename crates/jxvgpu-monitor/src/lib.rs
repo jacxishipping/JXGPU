@@ -297,7 +297,7 @@ fn read_thermal_celsius() -> Option<f32> {
     {
         let raw = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
         let milli = raw.trim().parse::<f32>().ok()?;
-        return Some(milli / 1000.0);
+        Some(milli / 1000.0)
     }
     #[cfg(not(target_os = "linux"))]
     {

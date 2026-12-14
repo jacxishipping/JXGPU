@@ -159,16 +159,19 @@ pub fn detect_affinity_capabilities() -> AffinityCapabilities {
 
     #[cfg(target_os = "linux")]
     {
-        return AffinityCapabilities {
+        AffinityCapabilities {
             supported: true,
             process_affinity_mask: None,
             system_affinity_mask: None,
-        };
+        }
     }
 
-    AffinityCapabilities {
-        supported: false,
-        process_affinity_mask: None,
-        system_affinity_mask: None,
+    #[cfg(not(target_os = "linux"))]
+    {
+        AffinityCapabilities {
+            supported: false,
+            process_affinity_mask: None,
+            system_affinity_mask: None,
+        }
     }
 }
