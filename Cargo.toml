@@ -8,7 +8,9 @@ members = [
     "crates/jxvgpu-kernels",
     "crates/jxvgpu-tensor",
     "crates/jxvgpu-ai",
+    "crates/jxvgpu-monitor",
     "crates/jxvgpu-runtime",
+    "crates/jxvgpu-api",
     "crates/jxvgpu-cli",
 ]
 
@@ -40,6 +42,7 @@ jxvgpu-scheduler = { path = "crates/jxvgpu-scheduler" }
 jxvgpu-kernels = { path = "crates/jxvgpu-kernels" }
 jxvgpu-tensor = { path = "crates/jxvgpu-tensor" }
 jxvgpu-ai = { path = "crates/jxvgpu-ai" }
+jxvgpu-monitor = { path = "crates/jxvgpu-monitor" }
 jxvgpu-runtime = { path = "crates/jxvgpu-runtime" }
 
 [profile.release]

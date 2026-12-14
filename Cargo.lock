@@ -170,12 +170,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "jxvgpu-api"
+version = "0.1.0"
+dependencies = [
+ "jxvgpu-core",
+ "jxvgpu-device",
+ "jxvgpu-kernels",
+ "jxvgpu-memory",
+ "jxvgpu-runtime",
+ "jxvgpu-scheduler",
+ "jxvgpu-tensor",
+ "serde_json",
+]
+
+[[package]]
 name = "jxvgpu-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "jxvgpu-core",
  "jxvgpu-device",
+ "jxvgpu-monitor",
  "jxvgpu-runtime",
  "serde_json",
 ]
@@ -218,6 +233,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jxvgpu-monitor"
+version = "0.1.0"
+dependencies = [
+ "jxvgpu-core",
+ "jxvgpu-memory",
+ "jxvgpu-scheduler",
+ "serde",
+]
+
+[[package]]
 name = "jxvgpu-runtime"
 version = "0.1.0"
 dependencies = [
@@ -226,6 +251,7 @@ dependencies = [
  "jxvgpu-device",
  "jxvgpu-kernels",
  "jxvgpu-memory",
+ "jxvgpu-monitor",
  "jxvgpu-scheduler",
  "jxvgpu-tensor",
  "serde",

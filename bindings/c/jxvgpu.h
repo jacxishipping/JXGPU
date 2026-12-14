@@ -1,0 +1,93 @@
+#ifndef JXVGPU_SDK_C_H
+#define JXVGPU_SDK_C_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define JXVGPU_OK 0
+#define JXVGPU_ERR_INVALID_ARG 1
+#define JXVGPU_ERR_RUNTIME 2
+#define JXVGPU_ERR_PANIC 3
+
+typedef struct JxVgpuDeviceHandle JxVgpuDeviceHandle;
+typedef struct JxVgpuBufferHandle JxVgpuBufferHandle;
+typedef struct JxVgpuQueueHandle JxVgpuQueueHandle;
+
+typedef struct JxVgpuVersionC {
+    uint32_t major;
+    uint32_t minor;
+    uint32_t patch;
+} JxVgpuVersionC;
+
+typedef struct JxVgpuDeviceInfoC {
+    uint8_t is_physical_gpu;
+    uint8_t cuda_compatible;
+    uint32_t max_threads;
+    uint64_t memory_budget_bytes;
+    uint64_t active_memory_bytes;
+} JxVgpuDeviceInfoC;
+
+JxVgpuVersionC jxvgpu_sdk_version(void);
+char* jxvgpu_discover_host_json(void);
+void jxvgpu_string_free(char* ptr);
+
+int32_t jxvgpu_device_create_cpu(
+    uint32_t max_threads,
+    uint64_t memory_budget_bytes,
+    JxVgpuDeviceHandle** out_device
+);
+void jxvgpu_device_destroy(JxVgpuDeviceHandle* device);
+int32_t jxvgpu_device_get_info(
+    const JxVgpuDeviceHandle* device,
+    JxVgpuDeviceInfoC* out_info
+);
+
+int32_t jxvgpu_buffer_allocate(
+    const JxVgpuDeviceHandle* device,
+    size_t size_bytes,
+    JxVgpuBufferHandle** out_buffer
+);
+void jxvgpu_buffer_free(JxVgpuBufferHandle* buffer);
+int32_t jxvgpu_buffer_write_f32(
+    const JxVgpuBufferHandle* buffer,
+    const float* src,
+    size_t count
+);
+int32_t jxvgpu_buffer_read_f32(
+    const JxVgpuBufferHandle* buffer,
+    float* dst,
+    size_t count
+);
+
+int32_t jxvgpu_queue_create(
+    const JxVgpuDeviceHandle* device,
+    JxVgpuQueueHandle** out_queue
+);
+void jxvgpu_queue_destroy(JxVgpuQueueHandle* queue);
+int32_t jxvgpu_queue_vec_add_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* a,
+    const JxVgpuBufferHandle* b,
+    const JxVgpuBufferHandle* out,
+    size_t elements
+);
+int32_t jxvgpu_queue_matmul_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* a,
+    const JxVgpuBufferHandle* b,
+    const JxVgpuBufferHandle* c,
+    size_t m,
+    size_t k,
+    size_t n
+);
+int32_t jxvgpu_queue_synchronize(const JxVgpuQueueHandle* queue);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* JXVGPU_SDK_C_H */
