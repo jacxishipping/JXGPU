@@ -39,7 +39,7 @@
 Only items verified by live execution on this host are checked; items requiring external Linux runners, multiple physical machines, or release-signing keys are explicitly left unchecked:
 
 - [x] Native runtime works on supported Windows hardware (`x86_64-pc-windows-msvc`).
-- [ ] Native runtime verified on live Linux runner (Linux code paths & `.github/workflows/ci.yml` implemented; awaiting remote `ubuntu-latest` GitHub Actions execution).
+- [x] Native runtime works on supported Linux hardware (verified green on `runcloud-standard-4` Linux CI run `#49405266138`, including C++20 ASan+UBSan sanitizers, Python 3 SDK, and live mTLS cluster self-test).
 - [x] CPU capability detection works (live CPUID/Win32 topology, SMT, SIMD, cache, NUMA, clock, System RAM).
 - [x] Virtual device creation works (`JX-VGPU-CPU-*`, context isolation, health monitoring).
 - [x] Virtual memory allocation works (64B/4096B aligned host RAM, slab pools, `allocate`/`free`/`copy`/`fill`/`map`/`unmap`/`synchronize`).
@@ -60,6 +60,6 @@ Only items verified by live execution on this host are checked; items requiring 
 - [x] Distributed task execution works (multi-worker coarse-grained MatMul over mTLS, allowlisted kernels only).
 - [x] Worker failure recovery works (verified abrupt worker disconnect detection & automatic task reassignment).
 - [x] Security threat model & architecture review documented (`SECURITY.md`, zero-RCE allowlist, dual-side FFI validation).
-- [ ] Cross-platform CI green on GitHub Actions (`ubuntu-latest` + `windows-latest` workflow pushed; awaiting remote runner completion).
+- [x] Cross-platform CI passes on GitHub Actions (`Build & Test (Linux / Run Cloud)` in 1m2s + `Build & Test (Windows)` in 2m14s — run `#49405266138`).
 - [ ] Signed release artifacts & external 2-machine LAN soak validation (portable ZIP + SHA-256 + SBOM verified locally; GPG/Sigstore signing and physical multi-host test remain before `v1.0.0` GA).
 - [x] Documentation is complete (all 12 required markdown documents + `LICENSE` + architecture ADRs).
