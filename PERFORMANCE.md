@@ -62,3 +62,7 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 | `llm_infer` | `L=2, H=256, P=16, G=8` (SwiGLU + RoPE + GQA + KV Cache) | FP32 AVX-512 (8T) | 8 | 17416.1 | **1378.03 tok/s** | **2.55x** | `0.00e0` |
 | `llm_infer` | `L=2, H=256, P=16, G=8` (SwiGLU + RoPE + GQA + KV Cache) | Q8_0 AVX-512 (8T) | 8 | 21642.0 | **1108.95 tok/s** | **2.05x** | `0.00e0` |
 | `llm_infer` | `L=2, H=256, P=16, G=8` (SwiGLU + RoPE + GQA + KV Cache) | Q4_0 AVX-512 (8T) | 8 | 21397.0 | **1121.65 tok/s** | **2.08x** | `0.00e0` |
+| `llm_infer` | `L=2, H=1024, P=16, G=8` (C++20 SIMD Q8_0/Q4_0, ABI 0.3.0) | FP32 Scalar (1T Reference) | 1 | 613143.1 | 39.14 tok/s | 1.00x | `0.00e0` |
+| `llm_infer` | `L=2, H=1024, P=16, G=8` (C++20 SIMD Q8_0/Q4_0, ABI 0.3.0) | FP32 AVX-512 (8T) | 8 | 47848.5 | **501.58 tok/s** | **12.81x** | `0.00e0` |
+| `llm_infer` | `L=2, H=1024, P=16, G=8` (C++20 SIMD Q8_0/Q4_0, ABI 0.3.0) | Q8_0 AVX-512 (8T) | 8 | 43536.9 | **551.26 tok/s** | **14.08x** | `0.00e0` |
+| `llm_infer` | `L=2, H=1024, P=16, G=8` (C++20 SIMD Q8_0/Q4_0, ABI 0.3.0) | Q4_0 AVX-512 (8T) | 8 | 42480.2 | **564.97 tok/s** | **14.43x** | `0.00e0` |

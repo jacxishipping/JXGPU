@@ -10,6 +10,7 @@ description = "Mutual TLS (mTLS) transport, Ed25519 signed worker identities, an
 ed25519-dalek.workspace = true
 jxvgpu-core.workspace = true
 jxvgpu-dist-protocol.workspace = true
+pem = "3"
 rand_core.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,39 @@ pub struct NodeTlsCredentials {
     pub cert_der: CertificateDer<'static>,
     pub key_der: Vec<u8>,
     pub ca_cert_der: CertificateDer<'static>,
+}
+
+impl NodeTlsCredentials {
+    /// Persists the CA cert, node cert, and PKCS#8 private key as PEM files for multi-host deployment.
+    pub fn save_pem_files(&self, ca_path: &Path, cert_path: &Path, key_path: &Path) -> JxResult<()> {
+        for p in [ca_path, cert_path, key_path] {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let ca_pem = pem::encode(&pem::Pem::new("CERTIFICATE", self.ca_cert_der.as_ref().to_vec()));
+        let cert_pem = pem::encode(&pem::Pem::new("CERTIFICATE", self.cert_der.as_ref().to_vec()));
+        let key_pem = pem::encode(&pem::Pem::new("PRIVATE KEY", self.key_der.clone()));
+        std::fs::write(ca_path, ca_pem)?;
+        std::fs::write(cert_path, cert_pem)?;
+        std::fs::write(key_path, key_pem)?;
+        Ok(())
+    }
+
+    /// Loads CA cert, node cert, and PKCS#8 private key from PEM files on disk.
+    pub fn load_pem_files(ca_path: &Path, cert_path: &Path, key_path: &Path) -> JxResult<Self> {
+        let parse_der = |path: &Path| -> JxResult<Vec<u8>> {
+            let text = std::fs::read_to_string(path)?;
+            let parsed = pem::parse(text)
+                .map_err(|e| JxError::Config(format!("failed to parse PEM {}: {e}", path.display())))?;
+            Ok(parsed.into_contents())
+        };
+        Ok(Self {
+            ca_cert_der: CertificateDer::from(parse_der(ca_path)?),
+            cert_der: CertificateDer::from(parse_der(cert_path)?),
+            key_der: parse_der(key_path)?,
+        })
+    }
 }
 
 impl ClusterPki {

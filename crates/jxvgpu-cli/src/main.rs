@@ -169,6 +169,21 @@ enum ServerCommands {
         /// Run a distributed MatMul self-test and exit cleanly (0 = stay running)
         #[arg(long, default_value_t = 0)]
         self_test_dim: usize,
+        /// Optional directory containing persisted PEM mTLS credentials (ca.pem, coordinator.pem, coordinator.key)
+        #[arg(long)]
+        pki_dir: Option<std::path::PathBuf>,
+    },
+    /// Generate a persisted Cluster CA + coordinator + worker PEM bundle for multi-machine LAN clusters
+    InitPki {
+        /// Output directory for PEM certificates and keys
+        #[arg(long, default_value = "./jxvgpu-pki")]
+        out_dir: std::path::PathBuf,
+        /// Comma-separated hostnames/IPs for the coordinator certificate SANs
+        #[arg(long, default_value = "localhost,127.0.0.1")]
+        coordinator_sans: String,
+        /// Number of worker certificates to issue
+        #[arg(long, default_value_t = 2)]
+        workers: usize,
     },
     /// Inspect coordinator & distributed cluster status
     Status,
@@ -178,6 +193,24 @@ enum ServerCommands {
 enum WorkerCommands {
     /// Inspect local worker readiness and mTLS/Ed25519 identity capabilities
     Status,
+    /// Connect this machine to a remote JX-VGPU Coordinator over mutual TLS (mTLS)
+    Join {
+        /// Coordinator address (e.g. 192.168.1.10:9443)
+        #[arg(long)]
+        coordinator: String,
+        /// TLS server DNS/IP name matching the coordinator certificate SAN
+        #[arg(long, default_value = "localhost")]
+        server_name: String,
+        /// Unique worker identifier
+        #[arg(long, default_value = "worker-0")]
+        worker_id: String,
+        /// Directory containing ca.pem, <worker_id>.pem, and <worker_id>.key
+        #[arg(long, default_value = "./jxvgpu-pki")]
+        pki_dir: std::path::PathBuf,
+        /// Max worker CPU threads to advertise (0 = all logical cores)
+        #[arg(long, default_value_t = 0)]
+        max_threads: usize,
+    },
 }
 
 fn format_gib(bytes: u64) -> String {
@@ -594,16 +627,69 @@ fn run(cli: Cli) -> Result<bool, String> {
             ConfigCommands::Set { .. } => Ok(true),
         },
         Commands::Server { action } => match action {
+            ServerCommands::InitPki {
+                out_dir,
+                coordinator_sans,
+                workers,
+            } => {
+                let sans: Vec<&str> = coordinator_sans
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let pki = ClusterPki::generate_cluster_ca("jxvgpu-cluster")
+                    .map_err(|e| e.to_string())?;
+                let coord_creds = pki
+                    .issue_node_cert("coordinator", &sans, true)
+                    .map_err(|e| e.to_string())?;
+                coord_creds
+                    .save_pem_files(
+                        &out_dir.join("ca.pem"),
+                        &out_dir.join("coordinator.pem"),
+                        &out_dir.join("coordinator.key"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                for idx in 0..workers {
+                    let wid = format!("worker-{idx}");
+                    let w_creds = pki
+                        .issue_node_cert(&wid, &["localhost"], false)
+                        .map_err(|e| e.to_string())?;
+                    w_creds
+                        .save_pem_files(
+                            &out_dir.join("ca.pem"),
+                            &out_dir.join(format!("{wid}.pem")),
+                            &out_dir.join(format!("{wid}.key")),
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                println!(
+                    "Generated Cluster CA, coordinator cert, and {workers} worker mTLS cert(s) in {}",
+                    out_dir.display()
+                );
+                Ok(true)
+            }
             ServerCommands::Start {
                 bind,
                 local_workers,
                 self_test_dim,
+                pki_dir,
             } => {
-                let pki = ClusterPki::generate_cluster_ca("jxvgpu-cluster")
+                let (ephemeral_pki, server_creds) = if let Some(dir) = &pki_dir {
+                    let creds = jxvgpu_dist_transport::NodeTlsCredentials::load_pem_files(
+                        &dir.join("ca.pem"),
+                        &dir.join("coordinator.pem"),
+                        &dir.join("coordinator.key"),
+                    )
                     .map_err(|e| e.to_string())?;
-                let server_creds = pki
-                    .issue_node_cert("coordinator", &["localhost", "127.0.0.1"], true)
-                    .map_err(|e| e.to_string())?;
+                    (None, creds)
+                } else {
+                    let pki = ClusterPki::generate_cluster_ca("jxvgpu-cluster")
+                        .map_err(|e| e.to_string())?;
+                    let creds = pki
+                        .issue_node_cert("coordinator", &["localhost", "127.0.0.1"], true)
+                        .map_err(|e| e.to_string())?;
+                    (Some(pki), creds)
+                };
 
                 let mut worker_keys = Vec::new();
                 let mut allowed_pubkeys = Vec::new();
@@ -617,7 +703,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                     bind_addr: bind,
                     heartbeat_interval_ms: 250,
                     worker_timeout_ms: 2_000,
-                    allowed_worker_pubkeys_hex: if allowed_pubkeys.is_empty() {
+                    allowed_worker_pubkeys_hex: if allowed_pubkeys.is_empty() || pki_dir.is_some() {
                         None
                     } else {
                         Some(allowed_pubkeys)
@@ -632,11 +718,23 @@ fn run(cli: Cli) -> Result<bool, String> {
 
                 let mut workers = Vec::new();
                 for (idx, key) in worker_keys.into_iter().enumerate() {
-                    let w_creds = pki
-                        .issue_node_cert(&format!("worker-{idx}"), &["localhost"], false)
-                        .map_err(|e| e.to_string())?;
+                    let wid = format!("worker-{idx}");
+                    let w_creds = if let Some(dir) = &pki_dir {
+                        jxvgpu_dist_transport::NodeTlsCredentials::load_pem_files(
+                            &dir.join("ca.pem"),
+                            &dir.join(format!("{wid}.pem")),
+                            &dir.join(format!("{wid}.key")),
+                        )
+                        .map_err(|e| e.to_string())?
+                    } else {
+                        ephemeral_pki
+                            .as_ref()
+                            .expect("ephemeral PKI")
+                            .issue_node_cert(&wid, &["localhost"], false)
+                            .map_err(|e| e.to_string())?
+                    };
                     let w = spawn_worker_node(WorkerNodeConfig {
-                        worker_id: format!("worker-{idx}"),
+                        worker_id: wid,
                         coordinator_addr: coordinator.bind_addr().to_string(),
                         server_dns_name: "localhost".to_string(),
                         max_threads: (runtime.host_capabilities().logical_cores / local_workers.max(1)).max(1),
@@ -771,6 +869,44 @@ fn run(cli: Cli) -> Result<bool, String> {
                     println!("Sandboxing    : Allowlisted compute kernels only");
                 }
                 Ok(true)
+            }
+            WorkerCommands::Join {
+                coordinator,
+                server_name,
+                worker_id,
+                pki_dir,
+                max_threads,
+            } => {
+                let creds = jxvgpu_dist_transport::NodeTlsCredentials::load_pem_files(
+                    &pki_dir.join("ca.pem"),
+                    &pki_dir.join(format!("{worker_id}.pem")),
+                    &pki_dir.join(format!("{worker_id}.key")),
+                )
+                .map_err(|e| e.to_string())?;
+                let host = runtime.host_capabilities();
+                let threads = if max_threads == 0 {
+                    host.logical_cores
+                } else {
+                    max_threads.min(host.logical_cores)
+                };
+                let identity = WorkerIdentityKey::generate(&worker_id);
+                let _worker = spawn_worker_node(WorkerNodeConfig {
+                    worker_id: worker_id.clone(),
+                    coordinator_addr: coordinator.clone(),
+                    server_dns_name: server_name,
+                    max_threads: threads,
+                    memory_budget_bytes: runtime.config().effective_global_memory_budget_bytes(host),
+                    identity,
+                    tls_client_config: build_mtls_client_config(&creds)
+                        .map_err(|e| e.to_string())?,
+                })
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "Worker '{worker_id}' connected to {coordinator} via mTLS ({threads} threads). Press Ctrl+C to disconnect."
+                );
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
         },
     }

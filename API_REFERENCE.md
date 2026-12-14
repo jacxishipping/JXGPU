@@ -116,3 +116,8 @@ with jxvgpu.Device(max_threads=4) as dev:
 | `jxvgpu monitor [--samples N] [--interval-ms MS] [--json]` | Real-time OS CPU utilization, RAM, worker pool, and device monitor |
 | `jxvgpu config show` | Show active configuration and derived resource budgets |
 | `jxvgpu config set <KEY> <VALUE>` | Validate and persist configuration to `~/.jxvgpu/config.json` |
+| `jxvgpu server init-pki [--out-dir DIR] [--coordinator-sans SANS]` | Generate persisted Cluster CA + coordinator + worker PEM mTLS certificates |
+| `jxvgpu server start [--bind ADDR] [--pki-dir DIR] [--local-workers N]` | Start the mTLS Master Coordinator server |
+| `jxvgpu server status` | Display distributed coordinator protocol & security status |
+| `jxvgpu worker status` | Display local worker node hardware readiness & quotas |
+| `jxvgpu worker join --coordinator ADDR --worker-id ID --pki-dir DIR` | Connect a remote CPU machine to a Coordinator over mTLS |

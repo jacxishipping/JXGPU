@@ -6,6 +6,11 @@ on:
       - "v*.*.*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
 jobs:
   package-linux:
     name: Package Release (Linux / Run Cloud)
@@ -19,6 +24,11 @@ jobs:
 
       - name: Package Linux Release Bundle & SHA-256 Checksums
         run: bash scripts/package-release.sh
+
+      - name: Attest Build Provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "build-release/*.tar.gz"
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
@@ -39,6 +49,11 @@ jobs:
       - name: Package Windows Release Bundle & SHA-256 Checksums
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1
+
+      - name: Attest Build Provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "build-release/*.zip"
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4

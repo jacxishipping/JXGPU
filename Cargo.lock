@@ -403,6 +403,7 @@ dependencies = [
  "ed25519-dalek",
  "jxvgpu-core",
  "jxvgpu-dist-protocol",
+ "pem",
  "rand_core",
  "rcgen",
  "rustls",

@@ -57,3 +57,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Cross-platform GitHub Actions CI (`ubuntu-latest` + `windows-latest`, including Linux C++20 ASan/UBSan) and tagged release packaging workflows (`.github/workflows/ci.yml`, `release.yml`).
 - Portable release packaging scripts with SBOM (`Cargo.lock`) and SHA-256 checksum generation (`scripts/package-release.ps1`, `scripts/package-release.sh`).
 - Complete documentation set: `LICENSE` (MIT/Apache-2.0), `INSTALLATION.md`, `BENCHMARKING.md`, and `TROUBLESHOOTING.md`.
+
+### Added — C++20 SIMD Quantized Inference, Multi-Machine PKI & Signed Provenance (`ABI 0.3.0`)
+- Native C++20 AVX-512F and AVX2+FMA `Q8_0` and `Q4_0` block dot-product kernels (`jxvgpu_kernel_dot_q8_0_f32_*`, `jxvgpu_kernel_dot_q4_0_f32_*`), achieving **14.43x** speedup (`564.97 tok/s` vs `39.14 tok/s` Scalar 1T) on `H=1024` LLM inference and outperforming FP32 AVX-512.
+- Persisted PEM mTLS PKI (`NodeTlsCredentials::{save_pem_files, load_pem_files}`), `jxvgpu server init-pki`, `--pki-dir`, and `jxvgpu worker join` for multi-machine LAN/cloud clusters.
+- Sigstore build provenance attestation (`actions/attest-build-provenance@v2`) added to `.github/workflows/release.yml` on both Linux (`runcloud-standard-4`) and Windows (`windows-latest`).

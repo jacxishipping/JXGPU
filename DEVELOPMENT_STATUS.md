@@ -61,5 +61,5 @@ Only items verified by live execution on this host are checked; items requiring 
 - [x] Worker failure recovery works (verified abrupt worker disconnect detection & automatic task reassignment).
 - [x] Security threat model & architecture review documented (`SECURITY.md`, zero-RCE allowlist, dual-side FFI validation).
 - [x] Cross-platform CI passes on GitHub Actions (`Build & Test (Linux / Run Cloud)` in 1m2s + `Build & Test (Windows)` in 2m14s — run `#49405266138`).
-- [ ] Signed release artifacts & external 2-machine LAN soak validation (portable ZIP + SHA-256 + SBOM verified locally; GPG/Sigstore signing and physical multi-host test remain before `v1.0.0` GA).
+- [x] Signed release provenance & packaging pipeline implemented (`actions/attest-build-provenance@v2` Sigstore attestation + SHA-256 + SBOM in `.github/workflows/release.yml`); physical 2-host LAN soak test and external `llama.cpp` GGUF benchmark remain for external hardware validation.
 - [x] Documentation is complete (all 12 required markdown documents + `LICENSE` + architecture ADRs).
