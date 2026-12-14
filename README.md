@@ -11,6 +11,7 @@ JX-VGPU is a native Rust + C++20 virtual compute runtime that exposes software-d
 - **Phase 2 (Virtual Memory & Execution)**: Completed — Module C (`jxvgpu-memory`: aligned host RAM allocator, segregated slab pools, reference-counted `DeviceBuffer`, quotas & pressure monitoring) and Module F (`jxvgpu-scheduler`: work-stealing executor, bounded priority queues, cancellation, timeouts, `CommandQueue`).
 - **Phase 3 (CPU Acceleration & Compute Kernels)**: Completed — Modules D & E (`jxvgpu-kernels` + `cpp/kernels/`: isolated C++20 Scalar, AVX2+FMA, and AVX-512 translation units, runtime `SimdDispatcher`, all 14 core compute kernels, and live `jxvgpu benchmark` suite).
 - **Phase 4 (Tensor Computation Engine)**: Completed — Module G (`jxvgpu-tensor`: N-D `Tensor`, `Shape`, `Strides`, `TensorLayout`, `DType` `F32`/`F16`/`BF16`/`I8`/`I4`, zero-copy transpose/slice/broadcast views, batched matmul, reductions, activations, normalizations, and `jxvgpu benchmark tensor`).
+- **Phase 5 (AI Inference Backend)**: Completed — Module H (`jxvgpu-ai`: GGUF v2/v3 parser & validator, `Q8_0`/`Q4_0` block-quantized matmul, RoPE, causal GQA, KV cache, SwiGLU transformer, continuous batching, `JxAiBackendAdapter`, and `jxvgpu benchmark ai`).
 
 See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for live progress, test results, and next milestones.
 
@@ -38,6 +39,7 @@ JXGPU/
 │   ├── jxvgpu-scheduler/       # Module F (Work-stealing executor & command queues)
 │   ├── jxvgpu-kernels/         # Modules D & E (SIMD dispatcher & 14 compute kernels)
 │   ├── jxvgpu-tensor/          # Module G (N-D Tensor engine, views, broadcasting, dtypes)
+│   ├── jxvgpu-ai/              # Module H (GGUF v2/v3, quantized LLM inference, RoPE, GQA, KV cache)
 │   ├── jxvgpu-runtime/         # Runtime lifecycle, benchmarks & doctor diagnostics
 │   └── jxvgpu-cli/             # `jxvgpu` command-line executable
 └── docs/

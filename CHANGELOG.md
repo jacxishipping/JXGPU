@@ -32,3 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added — Phase 4 (Tensor Computation Engine)
 - Module G (`jxvgpu-tensor`): `Shape`, `Strides`, `TensorLayout`, `DType` (`F32`, `F16`, `BF16`, `I8`, `I4`), `TensorBackend` with explicit hardware vs software conversion reporting, zero-copy views (`transpose`, `slice_dim`, `broadcast_to`, `reshape`), NumPy-style broadcasting arithmetic, 2D & batched N-D `matmul`, axis reductions, `relu`, `gelu`, `softmax_last_dim`, `layer_norm`, and `rms_norm`.
 - CLI extension: `jxvgpu benchmark tensor` and `tensor_engine` health check in `jxvgpu doctor`.
+
+### Added — Phase 5 (AI Compute Backend)
+- Module H (`jxvgpu-ai`): GGUF v2/v3 binary parser and architecture validator, `ModelMemoryManager`, GGML-compatible `Q8_0`/`Q4_0` block-quantized linear layers with intra-host parallel dispatch, Rotary Position Embeddings (RoPE), causal Grouped-Query Attention (GQA), pre-allocated virtual device `KvCache`, LLaMA-style SwiGLU `TransformerModel`, `InferenceEngine`, `ContinuousBatchScheduler`, and decoupled `JxAiBackendAdapter`.
+- CLI extension: `jxvgpu benchmark ai` and `ai_inference_backend` health check in `jxvgpu doctor`.

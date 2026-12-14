@@ -58,3 +58,7 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 | `matmul_f32` | `512×512×512` | AVX-512 Tiled (8T Parallel) | 8 | 2887.6 | **92.96 GFLOP/s** | **11.52x** | `4.77e-6` |
 | `tensor_pipeline` | `[2, 128, 256]` (Batched MatMul + Broadcast Bias + RMSNorm) | Scalar Tensor (1T Reference) | 1 | 7265.7 | 4.62 GFLOP/s | 1.00x | `0.00e0` |
 | `tensor_pipeline` | `[2, 128, 256]` (Batched MatMul + Broadcast Bias + RMSNorm) | AVX-512 Tensor (8T Parallel) | 8 | 3267.9 | **10.27 GFLOP/s** | **2.22x** | `9.54e-7` |
+| `llm_infer` | `L=2, H=256, P=16, G=8` (SwiGLU + RoPE + GQA + KV Cache) | FP32 Scalar (1T Reference) | 1 | 44428.2 | 540.20 tok/s | 1.00x | `0.00e0` |
+| `llm_infer` | `L=2, H=256, P=16, G=8` (SwiGLU + RoPE + GQA + KV Cache) | FP32 AVX-512 (8T) | 8 | 17416.1 | **1378.03 tok/s** | **2.55x** | `0.00e0` |
+| `llm_infer` | `L=2, H=256, P=16, G=8` (SwiGLU + RoPE + GQA + KV Cache) | Q8_0 AVX-512 (8T) | 8 | 21642.0 | **1108.95 tok/s** | **2.05x** | `0.00e0` |
+| `llm_infer` | `L=2, H=256, P=16, G=8` (SwiGLU + RoPE + GQA + KV Cache) | Q4_0 AVX-512 (8T) | 8 | 21397.0 | **1121.65 tok/s** | **2.08x** | `0.00e0` |

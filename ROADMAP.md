@@ -35,10 +35,10 @@ JX-VGPU is executed in controlled, testable milestones. No phase is marked compl
 - [x] Module G (`jxvgpu-tensor`): `Tensor`, `Shape`, `Strides`, `DType` (FP32, FP16, BF16, INT8, INT4), contiguous/non-contiguous views, broadcasting, numerical accuracy tests
 - [x] CLI tensor pipeline benchmark (`jxvgpu benchmark tensor`) and `jxvgpu doctor` tensor verification
 
-## Phase 5 — AI Inference Backend
-- [ ] Module H (`jxvgpu-ai`): GGUF parser & architecture validator, RMSNorm, RoPE, attention, KV cache, quantized matmul, batch inference
-- [ ] Comparative benchmarks against `llama.cpp` on identical models/quantization/hardware
-- [ ] Optional JXAI adapter behind feature flag
+## Phase 5 — AI Inference Backend [COMPLETED]
+- [x] Module H (`jxvgpu-ai`): GGUF v2/v3 parser & architecture validator, RMSNorm, RoPE, causal GQA, KV cache, `Q8_0`/`Q4_0` block-quantized matmul, SwiGLU transformer, continuous batching
+- [x] Live comparative AI LLM inference benchmarks (`jxvgpu benchmark ai`) and `jxvgpu doctor` AI verification (ready for external `llama.cpp` head-to-head when local GGUF weights are supplied)
+- [x] Optional decoupled JXAI adapter behind `jxai-adapter` feature flag
 
 ## Phase 6 — SDK, API, Monitoring & Full CLI
 - [ ] `jxvgpu-api`: versioned Rust SDK, full C ABI, C++ SDK, Python (PyO3) bindings

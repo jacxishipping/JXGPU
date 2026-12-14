@@ -99,6 +99,21 @@ enum BenchmarkCommands {
         #[arg(long, default_value_t = 256)]
         hidden: usize,
     },
+    /// Benchmark CPU LLM transformer inference across FP32, Q8_0, and Q4_0 weights
+    Ai {
+        /// Number of transformer layers (default: 2)
+        #[arg(long, default_value_t = 2)]
+        layers: usize,
+        /// Hidden dimension (default: 256)
+        #[arg(long, default_value_t = 256)]
+        hidden: usize,
+        /// Prompt token length (default: 16)
+        #[arg(long, default_value_t = 16)]
+        prompt_len: usize,
+        /// Number of autoregressive decode tokens (default: 8)
+        #[arg(long, default_value_t = 8)]
+        gen_tokens: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -237,7 +252,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 println!(
                     "Overall Status: {}",
                     if report.overall_ok {
-                        "OK (Phases 1–4 Operational)"
+                        "OK (Phases 1–5 Operational)"
                     } else {
                         "ISSUES DETECTED"
                     }
@@ -407,6 +422,25 @@ fn run(cli: Cli) -> Result<bool, String> {
                 }
                 Ok(true)
             }
+            Some(BenchmarkCommands::Ai {
+                layers,
+                hidden,
+                prompt_len,
+                gen_tokens,
+            }) => {
+                let report = runtime
+                    .benchmark_ai(layers, hidden, prompt_len, gen_tokens)
+                    .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_benchmark_report(&report);
+                }
+                Ok(true)
+            }
             None => {
                 let mut vec_rep = runtime
                     .benchmark_vector(1_048_576)
@@ -415,8 +449,12 @@ fn run(cli: Cli) -> Result<bool, String> {
                 let ten_rep = runtime
                     .benchmark_tensor(2, 128, 256)
                     .map_err(|e| e.to_string())?;
+                let ai_rep = runtime
+                    .benchmark_ai(2, 256, 16, 8)
+                    .map_err(|e| e.to_string())?;
                 vec_rep.cases.extend(mat_rep.cases);
                 vec_rep.cases.extend(ten_rep.cases);
+                vec_rep.cases.extend(ai_rep.cases);
                 if cli.json {
                     println!(
                         "{}",
