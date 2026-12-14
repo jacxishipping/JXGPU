@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -6,9 +7,11 @@ use jxvgpu_core::{JxError, JxResult};
 use jxvgpu_kernels::{rms_norm_f32, SimdDispatcher};
 use jxvgpu_scheduler::ParallelExecutor;
 
-use crate::attention::{apply_rope_inplace_f32, grouped_query_attention_f32, KvCache};
-use crate::model_memory::ModelMemoryManager;
-use crate::quantized_matmul::{QuantizedWeightMatrix, WeightFormat};
+use crate::attention::{grouped_query_attention_f32, KvCache, RopeTable};
+use crate::gguf::{GgufFile, ValidatedModelSpec};
+use crate::model_memory::{ModelMemoryManager, WeightMemoryGuard};
+use crate::quantized_matmul::{dequantize_row_bytes, QuantizedWeightMatrix, WeightFormat};
+use crate::tokenizer::GgufTokenizer;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TransformerConfig {
@@ -39,6 +42,7 @@ impl TransformerConfig {
             || self.num_layers == 0
             || self.num_q_heads == 0
             || self.num_kv_heads == 0
+            || self.max_seq_len == 0
         {
             return Err(JxError::InvalidArgument(
                 "TransformerConfig dimensions must be > 0".into(),
@@ -60,6 +64,43 @@ impl TransformerConfig {
     }
 }
 
+/// Reusable activation scratch buffers eliminating per-token heap allocations during decoding (JXV-M02).
+#[derive(Debug, Default)]
+pub struct InferenceScratch {
+    hidden: Vec<f32>,
+    normed: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj_out: Vec<f32>,
+    gate_buf: Vec<f32>,
+    up_buf: Vec<f32>,
+    final_normed: Vec<f32>,
+}
+
+impl InferenceScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prepare(&mut self, seq_len: usize, h: usize, kv_dim: usize, inter: usize) {
+        let sh = seq_len * h;
+        let skv = seq_len * kv_dim;
+        let si = seq_len * inter;
+        self.hidden.resize(sh, 0.0);
+        self.normed.resize(sh, 0.0);
+        self.q.resize(sh, 0.0);
+        self.k.resize(skv, 0.0);
+        self.v.resize(skv, 0.0);
+        self.attn_out.resize(sh, 0.0);
+        self.proj_out.resize(sh, 0.0);
+        self.gate_buf.resize(si, 0.0);
+        self.up_buf.resize(si, 0.0);
+        self.final_normed.resize(h, 0.0);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TransformerLayerWeights {
     pub attn_norm: Vec<f32>,
@@ -73,23 +114,157 @@ pub struct TransformerLayerWeights {
     pub w_down: QuantizedWeightMatrix,
 }
 
-/// Complete LLaMA-style decoder-only Transformer model supporting `FP32`, `Q8_0`, and `Q4_0` weights.
+/// Complete LLaMA/Mistral-style decoder-only Transformer model supporting real pretrained GGUF
+/// models (`mmap` zero-copy `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q6_K`), precomputed RoPE,
+/// single-copy `DeviceBuffer` KV cache, and RAII memory tracking.
 #[derive(Debug)]
 pub struct TransformerModel {
     config: TransformerConfig,
     weight_format: WeightFormat,
-    token_embeddings: Vec<f32>,
+    token_embeddings: QuantizedWeightMatrix,
     layers: Vec<TransformerLayerWeights>,
     final_norm: Vec<f32>,
     lm_head: QuantizedWeightMatrix,
+    rope_table: RopeTable,
+    tokenizer: Option<GgufTokenizer>,
+    spec: Option<ValidatedModelSpec>,
+    _norm_mem_guard: Option<WeightMemoryGuard>,
     memory_mgr: Arc<ModelMemoryManager>,
     dispatcher: SimdDispatcher,
     executor: Arc<ParallelExecutor>,
 }
 
 impl TransformerModel {
-    /// Builds a deterministic transformer model in the requested `WeightFormat` (`F32`, `Q8_0`, or `Q4_0`),
-    /// registering its exact weight memory footprint in `memory_mgr`.
+    /// Opens a real pretrained `.gguf` file on disk via read-only OS `mmap`, validates all metadata
+    /// and tensor shapes, loads the embedded tokenizer (if present), and constructs a ready-to-run
+    /// `TransformerModel` with zero full-file weight copies (JXV-C03, JXV-C04, JXV-C06).
+    pub fn from_gguf_file(
+        path: impl AsRef<Path>,
+        max_seq_len_override: Option<usize>,
+        memory_mgr: Arc<ModelMemoryManager>,
+        dispatcher: SimdDispatcher,
+        executor: Arc<ParallelExecutor>,
+    ) -> JxResult<Self> {
+        let gguf = GgufFile::open(path)?;
+        Self::from_gguf(
+            &gguf,
+            max_seq_len_override,
+            memory_mgr,
+            dispatcher,
+            executor,
+        )
+    }
+
+    /// Constructs a real `TransformerModel` from a parsed `GgufFile`, mapping every pretrained
+    /// tensor directly from the GGUF backing region and validating every shape and dtype.
+    pub fn from_gguf(
+        gguf: &GgufFile,
+        max_seq_len_override: Option<usize>,
+        memory_mgr: Arc<ModelMemoryManager>,
+        dispatcher: SimdDispatcher,
+        executor: Arc<ParallelExecutor>,
+    ) -> JxResult<Self> {
+        let spec = gguf.validate_for_inference()?;
+        gguf.validate_transformer_tensors(&spec)?;
+
+        let effective_max_seq = max_seq_len_override
+            .map(|o| o.clamp(1, spec.max_seq_len))
+            .unwrap_or(spec.max_seq_len.min(4096));
+
+        let config = TransformerConfig {
+            vocab_size: spec.vocab_size,
+            hidden_dim: spec.hidden_dim,
+            intermediate_dim: spec.intermediate_dim,
+            num_layers: spec.num_layers,
+            num_q_heads: spec.num_q_heads,
+            num_kv_heads: spec.num_kv_heads,
+            max_seq_len: effective_max_seq,
+            rms_norm_eps: spec.rms_norm_eps,
+            rope_theta: spec.rope_theta,
+        };
+        config.validate()?;
+
+        let h = config.hidden_dim;
+        let kv = config.kv_dim();
+        let inter = config.intermediate_dim;
+        let vocab = config.vocab_size;
+
+        let load_mat = |name: &str, out_f: usize, in_f: usize| -> JxResult<QuantizedWeightMatrix> {
+            let (info, region) = gguf.tensor_region(name)?;
+            let fmt = WeightFormat::from_ggml_type(info.ggml_type);
+            let fp32_equiv = out_f * in_f * 4;
+            let guard = memory_mgr.track_weight_region(region.len(), fp32_equiv)?;
+            QuantizedWeightMatrix::from_gguf_region(out_f, in_f, fmt, region, Some(guard))
+        };
+
+        let load_norm = |name: &str| -> JxResult<Vec<f32>> {
+            let (info, raw) = gguf.tensor_bytes(name)?;
+            let fmt = WeightFormat::from_ggml_type(info.ggml_type);
+            let mut out = vec![0.0f32; h];
+            dequantize_row_bytes(fmt, raw, &mut out);
+            Ok(out)
+        };
+
+        let token_embeddings = load_mat("token_embd.weight", vocab, h)?;
+
+        let mut layers = Vec::with_capacity(config.num_layers);
+        let mut primary_weight_format = token_embeddings.format();
+        for l in 0..config.num_layers {
+            let wq = load_mat(&format!("blk.{l}.attn_q.weight"), h, h)?;
+            if l == 0 {
+                primary_weight_format = wq.format();
+            }
+            let wk = load_mat(&format!("blk.{l}.attn_k.weight"), kv, h)?;
+            let wv = load_mat(&format!("blk.{l}.attn_v.weight"), kv, h)?;
+            let wo = load_mat(&format!("blk.{l}.attn_output.weight"), h, h)?;
+            let w_gate = load_mat(&format!("blk.{l}.ffn_gate.weight"), inter, h)?;
+            let w_up = load_mat(&format!("blk.{l}.ffn_up.weight"), inter, h)?;
+            let w_down = load_mat(&format!("blk.{l}.ffn_down.weight"), h, inter)?;
+
+            layers.push(TransformerLayerWeights {
+                attn_norm: load_norm(&format!("blk.{l}.attn_norm.weight"))?,
+                wq,
+                wk,
+                wv,
+                wo,
+                ffn_norm: load_norm(&format!("blk.{l}.ffn_norm.weight"))?,
+                w_gate,
+                w_up,
+                w_down,
+            });
+        }
+
+        let final_norm = load_norm("output_norm.weight")?;
+        let lm_head = if spec.tied_embeddings {
+            token_embeddings.clone()
+        } else {
+            load_mat("output.weight", vocab, h)?
+        };
+
+        let norm_bytes = (config.num_layers * 2 + 1) * h * 4;
+        let norm_guard = memory_mgr.track_weight_region(norm_bytes, norm_bytes)?;
+        let rope_table = RopeTable::precompute(config.max_seq_len, spec.rope_dim, config.rope_theta)?;
+        let tokenizer = GgufTokenizer::from_gguf(gguf).ok();
+
+        Ok(Self {
+            config,
+            weight_format: primary_weight_format,
+            token_embeddings,
+            layers,
+            final_norm,
+            lm_head,
+            rope_table,
+            tokenizer,
+            spec: Some(spec),
+            _norm_mem_guard: Some(norm_guard),
+            memory_mgr,
+            dispatcher,
+            executor,
+        })
+    }
+
+    /// Builds a deterministic synthetic transformer model in the requested `WeightFormat`.
+    /// Reserved exclusively for unit tests and controlled microbenchmarks (never real-model validation).
     pub fn new_deterministic(
         config: TransformerConfig,
         weight_format: WeightFormat,
@@ -112,51 +287,50 @@ impl TransformerModel {
                 .collect()
         };
 
-        let token_embeddings = gen_weights(vocab, h, 1);
-        memory_mgr.allocate_weight_buffer(token_embeddings.len() * 4, token_embeddings.len() * 4)?;
+        let build_tracked = |rows: usize, cols: usize, seed: usize, fmt: WeightFormat| -> JxResult<QuantizedWeightMatrix> {
+            let mat = QuantizedWeightMatrix::from_f32(rows, cols, &gen_weights(rows, cols, seed), fmt)?;
+            let guard = memory_mgr.track_weight_region(mat.storage_bytes(), mat.fp32_equivalent_bytes())?;
+            Ok(mat.with_memory_guard(guard))
+        };
+
+        let emb_fmt = if h.is_multiple_of(weight_format.block_elements()) {
+            weight_format
+        } else {
+            WeightFormat::F32
+        };
+        let token_embeddings = build_tracked(vocab, h, 1, emb_fmt)?;
 
         let mut layers = Vec::with_capacity(config.num_layers);
         for l in 0..config.num_layers {
-            let wq = QuantizedWeightMatrix::from_f32(h, h, &gen_weights(h, h, l * 10 + 2), weight_format)?;
-            let wk = QuantizedWeightMatrix::from_f32(kv, h, &gen_weights(kv, h, l * 10 + 3), weight_format)?;
-            let wv = QuantizedWeightMatrix::from_f32(kv, h, &gen_weights(kv, h, l * 10 + 4), weight_format)?;
-            let wo = QuantizedWeightMatrix::from_f32(h, h, &gen_weights(h, h, l * 10 + 5), weight_format)?;
-            let w_gate = QuantizedWeightMatrix::from_f32(inter, h, &gen_weights(inter, h, l * 10 + 6), weight_format)?;
-            let w_up = QuantizedWeightMatrix::from_f32(inter, h, &gen_weights(inter, h, l * 10 + 7), weight_format)?;
-            let w_down = QuantizedWeightMatrix::from_f32(h, inter, &gen_weights(h, inter, l * 10 + 8), weight_format)?;
-
-            for mat in [&wq, &wk, &wv, &wo, &w_gate, &w_up, &w_down] {
-                memory_mgr.allocate_weight_buffer(mat.storage_bytes(), mat.fp32_equivalent_bytes())?;
-            }
-
             layers.push(TransformerLayerWeights {
                 attn_norm: vec![1.0f32; h],
-                wq,
-                wk,
-                wv,
-                wo,
+                wq: build_tracked(h, h, l * 10 + 2, weight_format)?,
+                wk: build_tracked(kv, h, l * 10 + 3, weight_format)?,
+                wv: build_tracked(kv, h, l * 10 + 4, weight_format)?,
+                wo: build_tracked(h, h, l * 10 + 5, weight_format)?,
                 ffn_norm: vec![1.0f32; h],
-                w_gate,
-                w_up,
-                w_down,
+                w_gate: build_tracked(inter, h, l * 10 + 6, weight_format)?,
+                w_up: build_tracked(inter, h, l * 10 + 7, weight_format)?,
+                w_down: build_tracked(h, inter, l * 10 + 8, weight_format)?,
             });
         }
 
-        let lm_head = QuantizedWeightMatrix::from_f32(
-            vocab,
-            h,
-            &gen_weights(vocab, h, 999),
-            weight_format,
-        )?;
-        memory_mgr.allocate_weight_buffer(lm_head.storage_bytes(), lm_head.fp32_equivalent_bytes())?;
+        let lm_head = build_tracked(vocab, h, 999, weight_format)?;
+        let norm_bytes = (config.num_layers * 2 + 1) * h * 4;
+        let norm_guard = memory_mgr.track_weight_region(norm_bytes, norm_bytes)?;
+        let rope_table = RopeTable::precompute(config.max_seq_len, config.head_dim(), config.rope_theta)?;
 
         Ok(Self {
-            config: config.clone(),
+            config,
             weight_format,
             token_embeddings,
             layers,
             final_norm: vec![1.0f32; h],
             lm_head,
+            rope_table,
+            tokenizer: None,
+            spec: None,
+            _norm_mem_guard: Some(norm_guard),
             memory_mgr,
             dispatcher,
             executor,
@@ -169,6 +343,14 @@ impl TransformerModel {
 
     pub fn weight_format(&self) -> WeightFormat {
         self.weight_format
+    }
+
+    pub fn tokenizer(&self) -> Option<&GgufTokenizer> {
+        self.tokenizer.as_ref()
+    }
+
+    pub fn gguf_spec(&self) -> Option<&ValidatedModelSpec> {
+        self.spec.as_ref()
     }
 
     pub fn memory_manager(&self) -> &Arc<ModelMemoryManager> {
@@ -185,23 +367,48 @@ impl TransformerModel {
         )
     }
 
-    /// Executes a forward pass for `tokens` starting at sequence position `start_pos`,
-    /// updating `kv_cache` and returning the output logits `[vocab_size]` for the last token.
-    pub fn forward_tokens(&self, tokens: &[u32], start_pos: usize, kv_cache: &mut KvCache) -> JxResult<Vec<f32>> {
+    /// Executes a forward pass for `tokens` starting at `start_pos`, allocating a one-shot scratch buffer.
+    pub fn forward_tokens(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv_cache: &mut KvCache,
+    ) -> JxResult<Vec<f32>> {
+        let mut scratch = InferenceScratch::new();
+        self.forward_tokens_with_scratch(tokens, start_pos, kv_cache, &mut scratch)
+    }
+
+    /// Executes a forward pass reusing `scratch` buffers across decode steps (zero per-token heap churn).
+    pub fn forward_tokens_with_scratch(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv_cache: &mut KvCache,
+        scratch: &mut InferenceScratch,
+    ) -> JxResult<Vec<f32>> {
         if tokens.is_empty() {
             return Err(JxError::InvalidArgument(
                 "forward_tokens requires at least 1 token".into(),
             ));
         }
         let seq_len = tokens.len();
+        if start_pos + seq_len > self.config.max_seq_len {
+            return Err(JxError::ResourceLimitExceeded(format!(
+                "sequence length {} exceeds model max_seq_len {}",
+                start_pos + seq_len,
+                self.config.max_seq_len
+            )));
+        }
+
         let h = self.config.hidden_dim;
         let kv_dim = self.config.kv_dim();
         let inter = self.config.intermediate_dim;
         let head_dim = self.config.head_dim();
         let eps = self.config.rms_norm_eps;
 
-        // 1. Embedding lookup `[seq_len, hidden_dim]`
-        let mut hidden = vec![0.0f32; seq_len * h];
+        scratch.prepare(seq_len, h, kv_dim, inter);
+
+        // 1. Embedding lookup `[seq_len, hidden_dim]` (supports F32, F16, BF16, Q8_0, Q4_0, Q6_K)
         for (s, &tok) in tokens.iter().enumerate() {
             let idx = tok as usize;
             if idx >= self.config.vocab_size {
@@ -210,151 +417,140 @@ impl TransformerModel {
                     self.config.vocab_size
                 )));
             }
-            hidden[s * h..(s + 1) * h]
-                .copy_from_slice(&self.token_embeddings[idx * h..(idx + 1) * h]);
+            self.token_embeddings
+                .dequantize_row_to_f32(idx, &mut scratch.hidden[s * h..(s + 1) * h])?;
         }
-
-        let mut normed = vec![0.0f32; seq_len * h];
-        let mut q = vec![0.0f32; seq_len * h];
-        let mut k = vec![0.0f32; seq_len * kv_dim];
-        let mut v = vec![0.0f32; seq_len * kv_dim];
-        let mut attn_out = vec![0.0f32; seq_len * h];
-        let mut proj_out = vec![0.0f32; seq_len * h];
-        let mut gate_buf = vec![0.0f32; seq_len * inter];
-        let mut up_buf = vec![0.0f32; seq_len * inter];
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // Pre-attention RMSNorm
             for s in 0..seq_len {
                 rms_norm_f32(
-                    &hidden[s * h..(s + 1) * h],
+                    &scratch.hidden[s * h..(s + 1) * h],
                     &layer.attn_norm,
-                    &mut normed[s * h..(s + 1) * h],
+                    &mut scratch.normed[s * h..(s + 1) * h],
                     eps,
                 )?;
             }
 
             // Q, K, V projections
             layer.wq.linear_forward(
-                &normed,
+                &scratch.normed,
                 seq_len,
-                &mut q,
+                &mut scratch.q,
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
             layer.wk.linear_forward(
-                &normed,
+                &scratch.normed,
                 seq_len,
-                &mut k,
+                &mut scratch.k,
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
             layer.wv.linear_forward(
-                &normed,
+                &scratch.normed,
                 seq_len,
-                &mut v,
+                &mut scratch.v,
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
 
-            // Rotary Position Embeddings on Q and K
-            apply_rope_inplace_f32(
-                &mut q,
+            // Precomputed Rotary Position Embeddings on Q and K
+            self.rope_table.apply_inplace_f32(
+                &mut scratch.q,
                 seq_len,
                 self.config.num_q_heads,
                 head_dim,
                 start_pos,
-                self.config.rope_theta,
             )?;
-            apply_rope_inplace_f32(
-                &mut k,
+            self.rope_table.apply_inplace_f32(
+                &mut scratch.k,
                 seq_len,
                 self.config.num_kv_heads,
                 head_dim,
                 start_pos,
-                self.config.rope_theta,
             )?;
 
-            // Append K, V to KV cache and compute causal GQA
-            kv_cache.write_layer(layer_idx, start_pos, seq_len, &k, &v)?;
+            // Append K, V to single-copy DeviceBuffer KV cache and compute causal GQA
+            kv_cache.write_layer(layer_idx, start_pos, seq_len, &scratch.k, &scratch.v)?;
             let total_seq = start_pos + seq_len;
-            let (k_hist, v_hist) = kv_cache.layer_kv(layer_idx, total_seq);
-            grouped_query_attention_f32(
-                &q,
-                k_hist,
-                v_hist,
-                &mut attn_out,
-                seq_len,
-                start_pos,
-                self.config.num_q_heads,
-                self.config.num_kv_heads,
-                head_dim,
-            )?;
+            kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
+                grouped_query_attention_f32(
+                    &scratch.q,
+                    k_hist,
+                    v_hist,
+                    &mut scratch.attn_out,
+                    seq_len,
+                    start_pos,
+                    self.config.num_q_heads,
+                    self.config.num_kv_heads,
+                    head_dim,
+                )
+            })?;
 
             // Output projection + residual connection
             layer.wo.linear_forward(
-                &attn_out,
+                &scratch.attn_out,
                 seq_len,
-                &mut proj_out,
+                &mut scratch.proj_out,
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
             for i in 0..(seq_len * h) {
-                hidden[i] += proj_out[i];
+                scratch.hidden[i] += scratch.proj_out[i];
             }
 
             // Post-attention RMSNorm
             for s in 0..seq_len {
                 rms_norm_f32(
-                    &hidden[s * h..(s + 1) * h],
+                    &scratch.hidden[s * h..(s + 1) * h],
                     &layer.ffn_norm,
-                    &mut normed[s * h..(s + 1) * h],
+                    &mut scratch.normed[s * h..(s + 1) * h],
                     eps,
                 )?;
             }
 
             // SwiGLU FFN: silu(gate(x)) * up(x) -> down
             layer.w_gate.linear_forward(
-                &normed,
+                &scratch.normed,
                 seq_len,
-                &mut gate_buf,
+                &mut scratch.gate_buf,
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
             layer.w_up.linear_forward(
-                &normed,
+                &scratch.normed,
                 seq_len,
-                &mut up_buf,
+                &mut scratch.up_buf,
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
 
             for i in 0..(seq_len * inter) {
-                let g = gate_buf[i];
+                let g = scratch.gate_buf[i];
                 let silu = g / (1.0 + (-g).exp());
-                gate_buf[i] = silu * up_buf[i];
+                scratch.gate_buf[i] = silu * scratch.up_buf[i];
             }
 
             layer.w_down.linear_forward(
-                &gate_buf,
+                &scratch.gate_buf,
                 seq_len,
-                &mut proj_out,
+                &mut scratch.proj_out,
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
             for i in 0..(seq_len * h) {
-                hidden[i] += proj_out[i];
+                scratch.hidden[i] += scratch.proj_out[i];
             }
         }
 
         // Final RMSNorm on last token & LM head logits
-        let last_hidden = &hidden[(seq_len - 1) * h..seq_len * h];
-        let mut final_normed = vec![0.0f32; h];
-        rms_norm_f32(last_hidden, &self.final_norm, &mut final_normed, eps)?;
+        let last_hidden = &scratch.hidden[(seq_len - 1) * h..seq_len * h];
+        rms_norm_f32(last_hidden, &self.final_norm, &mut scratch.final_normed, eps)?;
 
         let mut logits = vec![0.0f32; self.config.vocab_size];
         self.lm_head.linear_forward(
-            &final_normed,
+            &scratch.final_normed,
             1,
             &mut logits,
             &self.dispatcher,

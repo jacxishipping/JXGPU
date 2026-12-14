@@ -78,16 +78,22 @@ impl MemoryPool {
         }
     }
 
-    /// Returns a block to the pool if within `max_pool_cached_bytes`, otherwise drops it immediately.
-    pub fn release(&mut self, block: AlignedBlock, policy: &MemoryPolicy) {
+    /// Returns a block to the pool if within `max_pool_cached_bytes` AND total device `budget_bytes`,
+    /// otherwise drops it immediately.
+    pub fn release(&mut self, block: AlignedBlock, policy: &MemoryPolicy, active_capacity_bytes: u64) {
         let cap = block.capacity_bytes();
         let align = block.alignment();
+        let cap_u64 = cap as u64;
         if policy.strategy == AllocationStrategy::Pooled
             && cap <= policy.max_pooled_block_bytes
             && cap.is_power_of_two()
-            && self.cached_bytes + (cap as u64) <= policy.max_pool_cached_bytes
+            && self.cached_bytes.saturating_add(cap_u64) <= policy.max_pool_cached_bytes
+            && active_capacity_bytes
+                .saturating_add(self.cached_bytes)
+                .saturating_add(cap_u64)
+                <= policy.budget_bytes
         {
-            self.cached_bytes += cap as u64;
+            self.cached_bytes += cap_u64;
             self.buckets.entry((cap, align)).or_default().push(block);
         }
         // Otherwise `block` is dropped here, returning memory to OS/allocator.

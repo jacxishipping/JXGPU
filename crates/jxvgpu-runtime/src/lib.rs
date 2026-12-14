@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+pub use jxvgpu_ai::{GenerationConfig, TextGenerationResult, ValidatedModelSpec};
 use jxvgpu_ai::{
-    GenerationConfig, InferenceEngine, ModelMemoryManager, TransformerConfig, TransformerModel,
-    WeightFormat,
+    InferenceEngine, ModelMemoryManager, TransformerConfig, TransformerModel, WeightFormat,
 };
 use jxvgpu_core::{
     detect_cpu_capabilities, AbiInfo, CpuCapabilities, CppKernelBridge, JxError, JxResult,
@@ -80,6 +81,17 @@ pub struct BenchmarkReport {
     pub logical_cores: usize,
     pub detected_simd: Vec<String>,
     pub cases: Vec<BenchmarkCaseResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GgufInferenceReport {
+    pub model_path: String,
+    pub spec: ValidatedModelSpec,
+    pub primary_weight_format: String,
+    pub selected_isa: SimdTier,
+    pub threads_used: usize,
+    pub load_time_ms: f64,
+    pub output: TextGenerationResult,
 }
 
 /// Active execution subsystems bound to a virtual compute device.
@@ -618,12 +630,12 @@ impl JxVgpuRuntime {
         let gen_cfg = GenerationConfig {
             max_new_tokens: g_len,
             temperature: 0.0,
-            eos_token_id: None,
+            ..GenerationConfig::default()
         };
         let total_tokens = (p_len + g_len) as f64;
         let dims_str = format!("L={layers},H={h_aligned},P={p_len},G={g_len}");
 
-        let run_config = |fmt: WeightFormat, isa: Option<SimdTier>, threads: usize| -> JxResult<(f64, Vec<u32>)> {
+        let run_config = |fmt: WeightFormat, isa: Option<SimdTier>, threads: usize| -> JxResult<(f64, Vec<f32>)> {
             let mem = VirtualMemoryEngine::new(
                 "JX-VGPU-AI-BENCH",
                 MemoryPolicy::with_budget(256 * 1024 * 1024),
@@ -641,21 +653,25 @@ impl JxVgpuRuntime {
                 disp,
                 exec,
             )?);
+            // Capture prefill logits once for real numerical accuracy comparison vs FP32 reference (JXV-C07)
+            let mut kv_probe = model.allocate_kv_cache()?;
+            let probe_logits = model.forward_tokens(&prompt, 0, &mut kv_probe)?;
+            drop(kv_probe);
+
             let engine = InferenceEngine::new(model);
 
             // Warmup 1 pass, measure 2 passes
             let _ = engine.generate(&prompt, &gen_cfg)?;
             let iters = 2usize;
             let t0 = Instant::now();
-            let mut last = None;
             for _ in 0..iters {
-                last = Some(engine.generate(&prompt, &gen_cfg)?);
+                let _ = engine.generate(&prompt, &gen_cfg)?;
             }
             let mean_us = (t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)).max(0.01);
-            Ok((mean_us, last.expect("res").generated_tokens))
+            Ok((mean_us, probe_logits))
         };
 
-        let (scalar_us, _ref_toks) = run_config(WeightFormat::F32, Some(SimdTier::Scalar), 1)?;
+        let (scalar_us, ref_logits) = run_config(WeightFormat::F32, Some(SimdTier::Scalar), 1)?;
         let scalar_tps = total_tokens / (scalar_us * 1e-6);
 
         let mut cases = vec![BenchmarkCaseResult {
@@ -681,8 +697,9 @@ impl JxVgpuRuntime {
             (WeightFormat::Q8_0, format!("Q8_0 {best_isa} ({threads}T)")),
             (WeightFormat::Q4_0, format!("Q4_0 {best_isa} ({threads}T)")),
         ] {
-            let (us, _) = run_config(fmt, None, threads)?;
+            let (us, logits) = run_config(fmt, None, threads)?;
             let tps = total_tokens / (us * 1e-6);
+            let err = max_abs_diff(&ref_logits, &logits);
             cases.push(BenchmarkCaseResult {
                 workload: "llm_infer".to_string(),
                 backend_label: label,
@@ -695,11 +712,64 @@ impl JxVgpuRuntime {
                 throughput_value: tps,
                 throughput_unit: "tok/s".to_string(),
                 speedup_vs_scalar_1t: scalar_us / us,
-                max_abs_error_vs_ref: 0.0,
+                max_abs_error_vs_ref: err,
             });
         }
 
         Ok(self.wrap_benchmark_report(cases))
+    }
+
+    /// Loads a real pretrained `.gguf` model via read-only OS `mmap` and executes end-to-end
+    /// text tokenization, prefill, KV-cached autoregressive decoding, and detokenization.
+    pub fn infer_gguf(
+        &self,
+        model_path: &Path,
+        prompt: &str,
+        gen_cfg: &GenerationConfig,
+        max_ctx: Option<usize>,
+        threads_override: Option<usize>,
+    ) -> JxResult<GgufInferenceReport> {
+        let threads = threads_override
+            .unwrap_or(self.host.logical_cores)
+            .clamp(1, self.host.logical_cores.max(1));
+        let budget = self.config.effective_global_memory_budget_bytes(&self.host);
+        let mem = VirtualMemoryEngine::new("JX-VGPU-INFER", MemoryPolicy::with_budget(budget));
+        let mem_mgr = Arc::new(ModelMemoryManager::new(mem));
+        let disp = SimdDispatcher::new(&self.host, None, threads);
+        let selected_isa = disp.selected_isa();
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            threads,
+            SchedulingPolicy::Throughput,
+        )));
+
+        let t_load = Instant::now();
+        let model = Arc::new(TransformerModel::from_gguf_file(
+            model_path,
+            max_ctx,
+            mem_mgr,
+            disp,
+            exec,
+        )?);
+        let load_time_ms = t_load.elapsed().as_secs_f64() * 1e3;
+
+        let spec = model
+            .gguf_spec()
+            .cloned()
+            .ok_or_else(|| JxError::Device("missing validated GGUF spec".into()))?;
+        let primary_weight_format = model.weight_format().to_string();
+
+        let engine = InferenceEngine::new(model);
+        let output = engine.generate_text(prompt, gen_cfg)?;
+
+        Ok(GgufInferenceReport {
+            model_path: model_path.display().to_string(),
+            spec,
+            primary_weight_format,
+            selected_isa,
+            threads_used: threads,
+            load_time_ms,
+            output,
+        })
     }
 
     fn wrap_benchmark_report(&self, cases: Vec<BenchmarkCaseResult>) -> BenchmarkReport {
@@ -960,6 +1030,7 @@ impl JxVgpuRuntime {
                         max_new_tokens: 2,
                         temperature: 0.0,
                         eos_token_id: None,
+                        ..GenerationConfig::default()
                     },
                 )?;
                 Ok(out.generated_tokens.len())

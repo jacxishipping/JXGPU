@@ -66,3 +66,23 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 | `llm_infer` | `L=2, H=1024, P=16, G=8` (C++20 SIMD Q8_0/Q4_0, ABI 0.3.0) | FP32 AVX-512 (8T) | 8 | 47848.5 | **501.58 tok/s** | **12.81x** | `0.00e0` |
 | `llm_infer` | `L=2, H=1024, P=16, G=8` (C++20 SIMD Q8_0/Q4_0, ABI 0.3.0) | Q8_0 AVX-512 (8T) | 8 | 43536.9 | **551.26 tok/s** | **14.08x** | `0.00e0` |
 | `llm_infer` | `L=2, H=1024, P=16, G=8` (C++20 SIMD Q8_0/Q4_0, ABI 0.3.0) | Q4_0 AVX-512 (8T) | 8 | 42480.2 | **564.97 tok/s** | **14.43x** | `0.00e0` |
+
+## 6. Real Pretrained GGUF LLM Parity & Benchmark vs `llama.cpp` (Phase R2 Baseline, 2026-12-14)
+
+- **Models (Real Pretrained Weights, Zero Synthetic Weights):**
+  - `ggml-org/models/tinyllamas/stories15M-q4_0.gguf` (`19.08 MB`, LLaMA 6L, H=288, 6Q/6KV heads, vocab=32,000, `Q4_0` linear weights + `F16` embeddings/LM head)
+  - `ggml-org/models/tinyllamas/stories15M-q8_0.gguf` (`26.67 MB`, LLaMA 6L, H=288, 6Q/6KV heads, vocab=32,000, `Q8_0` linear weights + `F16` embeddings/LM head)
+- **Identical Conditions:** Prompt `"Once upon a time"` (5 tokens including BOS), `--max-tokens 48`, `--temperature 0.0` (greedy), `4` threads, `ctx=256`, `mmap` backing, Intel Xeon Platinum 8259CL @ 2.50GHz (4P/8L cores, AVX-512F), Windows Server 2025 x64.
+- **Reference Engine:** Official `llama.cpp` release `b13269` (`llama-completion.exe`, `win-cpu-x64`).
+
+| Model | Engine | Threads | Greedy Token Parity vs `llama.cpp` | Load Time | Prefill (tok/s) | Decode (tok/s) | Ratio vs `llama.cpp` Decode |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `stories15M-q4_0.gguf` | `llama.cpp b13269` | 4 | Baseline (48/48 tokens) | — | 2140.4 | **739.3** | 1.00x |
+| `stories15M-q4_0.gguf` | `JX-VGPU` (Phase R2, pre-R3 opt) | 4 | **48/48 exact match (100%)** | 18.0 ms | 452.2 | **247.4** | 0.33x |
+| `stories15M-q8_0.gguf` | `llama.cpp b13269` | 4 | Baseline (48/48 tokens) | — | 439.0 | **668.9** | 1.00x |
+| `stories15M-q8_0.gguf` | `JX-VGPU` (Phase R2, pre-R3 opt) | 4 | **48/48 exact match (100%)** | 21.9 ms | 399.6 | **246.9** | 0.37x |
+
+**Observed Bottlenecks for Phase R3 Optimization:**
+1. `lm_head` (`32000 x 288`, `F16`) executes via a scalar Rust `f16_to_f32` loop instead of a C++20 AVX2/AVX-512 F16C vectorized `matvec_f16_f32` kernel.
+2. Quantized `Q4_0`/`Q8_0` linear layers currently make 1 FFI call per output row and decode `f16` scales in scalar bit-ops rather than multi-row C++20 F16C GEMV kernels.
+3. Dense FP32 GEMM uses row-streaming tiling instead of register-blocked, B-packed micro-kernels.

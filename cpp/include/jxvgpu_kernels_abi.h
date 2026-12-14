@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define JXVGPU_ABI_MAJOR 0u
-#define JXVGPU_ABI_MINOR 3u
+#define JXVGPU_ABI_MINOR 4u
 #define JXVGPU_ABI_PATCH 0u
 
 #define JXVGPU_RECOMMENDED_ALIGNMENT_BYTES 64u
@@ -47,8 +47,9 @@ jxvgpu_status_t jxvgpu_kernel_dot_f32_scalar(
     const float* a, const float* b, size_t len, float* out_sum);
 jxvgpu_status_t jxvgpu_kernel_relu_f32_scalar(
     const float* input, float* out, size_t len);
+/* c_rows points directly to row `row_start` and must hold `(row_end - row_start) * n` floats. */
 jxvgpu_status_t jxvgpu_kernel_matmul_f32_scalar_rows(
-    const float* a, const float* b, float* c,
+    const float* a, const float* b, float* c_rows,
     size_t m, size_t k, size_t n,
     size_t row_start, size_t row_end);
 
@@ -62,7 +63,7 @@ jxvgpu_status_t jxvgpu_kernel_dot_f32_avx2(
 jxvgpu_status_t jxvgpu_kernel_relu_f32_avx2(
     const float* input, float* out, size_t len);
 jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx2_rows(
-    const float* a, const float* b, float* c,
+    const float* a, const float* b, float* c_rows,
     size_t m, size_t k, size_t n,
     size_t row_start, size_t row_end);
 
@@ -76,7 +77,7 @@ jxvgpu_status_t jxvgpu_kernel_dot_f32_avx512(
 jxvgpu_status_t jxvgpu_kernel_relu_f32_avx512(
     const float* input, float* out, size_t len);
 jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx512_rows(
-    const float* a, const float* b, float* c,
+    const float* a, const float* b, float* c_rows,
     size_t m, size_t k, size_t n,
     size_t row_start, size_t row_end);
 

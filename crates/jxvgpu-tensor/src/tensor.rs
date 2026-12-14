@@ -21,6 +21,30 @@ pub struct Tensor {
 }
 
 impl Tensor {
+    /// Creates a contiguous tensor over an existing `TensorStorage` slice (respecting `byte_offset`).
+    pub fn from_storage(
+        backend: &TensorBackend,
+        storage: TensorStorage,
+        shape: Shape,
+        dtype: DType,
+        scale: f32,
+    ) -> JxResult<Self> {
+        let required_bytes = dtype.storage_bytes_for(shape.numel())?;
+        if storage.byte_len() < required_bytes {
+            return Err(JxError::InvalidArgument(format!(
+                "storage byte_len ({}) smaller than required ({required_bytes}) for {shape} {dtype:?}",
+                storage.byte_len()
+            )));
+        }
+        Ok(Self {
+            storage,
+            layout: TensorLayout::contiguous(shape),
+            dtype,
+            scale,
+            backend: backend.clone(),
+        })
+    }
+
     /// Allocates a zero-initialized contiguous `F32` tensor of `shape`.
     pub fn zeros(backend: &TensorBackend, shape: Shape, dtype: DType) -> JxResult<Self> {
         let numel = shape.numel();
@@ -209,7 +233,8 @@ impl Tensor {
         self.layout.is_contiguous()
     }
 
-    /// Returns a zero-copy reshaped view when the tensor is contiguous.
+    /// Returns a zero-copy reshaped view when the tensor is contiguous, or materializes
+    /// a contiguous copy preserving `self.dtype` when non-contiguous (JXV-H07).
     pub fn reshape(&self, new_shape: Shape) -> JxResult<Self> {
         if new_shape.numel() != self.numel() {
             return Err(JxError::InvalidArgument(format!(
@@ -219,7 +244,14 @@ impl Tensor {
             )));
         }
         if !self.is_contiguous() {
-            return self.to_contiguous()?.reshape(new_shape);
+            let vals = self.to_f32_vec()?;
+            return match self.dtype {
+                DType::F32 => Self::from_f32(&self.backend, new_shape, &vals),
+                DType::F16 => Self::from_f16_f32(&self.backend, new_shape, &vals),
+                DType::BF16 => Self::from_bf16_f32(&self.backend, new_shape, &vals),
+                DType::I8 => Self::quantize_i8(&self.backend, new_shape, &vals),
+                DType::I4 => Self::quantize_i4(&self.backend, new_shape, &vals),
+            };
         }
         Ok(Self {
             storage: self.storage.clone(),
@@ -278,19 +310,35 @@ impl Tensor {
     }
 
     /// Reads the tensor (whether contiguous, transposed, sliced, or broadcasted, and across any supported `DType`)
-    /// into a row-major `Vec<f32>`.
+    /// into a row-major `Vec<f32>`, strictly honoring `TensorStorage::byte_offset()` (JXV-H07).
     pub fn to_f32_vec(&self) -> JxResult<Vec<f32>> {
         let numel = self.numel();
         let guard = self.storage.buffer().map()?;
+        let base = self.storage.byte_offset();
+        let end = base
+            .checked_add(self.storage.byte_len())
+            .ok_or_else(|| JxError::InvalidArgument("tensor storage slice overflow".into()))?;
+        if end > guard.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "tensor storage range {base}..{end} exceeds buffer length {}",
+                guard.len()
+            )));
+        }
+        let raw = &guard[base..end];
 
         // Fast path for contiguous F32
         if self.dtype == DType::F32 && self.is_contiguous() {
             let byte_len = numel * 4;
+            if byte_len > raw.len() {
+                return Err(JxError::InvalidArgument(
+                    "contiguous F32 tensor exceeds backing storage slice".into(),
+                ));
+            }
             let mut out = vec![0.0f32; numel];
-            // SAFETY: `out` has exact byte size `byte_len` and `guard` is >= 64B aligned.
+            // SAFETY: `out` has exact byte size `byte_len` and `copy_from_slice` handles arbitrary alignment.
             let dst =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
-            dst.copy_from_slice(&guard[..byte_len]);
+            dst.copy_from_slice(&raw[..byte_len]);
             return Ok(out);
         }
 
@@ -300,19 +348,19 @@ impl Tensor {
             let val = match self.dtype {
                 DType::F32 => {
                     let b = elem_idx * 4;
-                    f32::from_le_bytes([guard[b], guard[b + 1], guard[b + 2], guard[b + 3]])
+                    f32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]])
                 }
                 DType::F16 => {
                     let b = elem_idx * 2;
-                    f16_to_f32(u16::from_le_bytes([guard[b], guard[b + 1]]))
+                    f16_to_f32(u16::from_le_bytes([raw[b], raw[b + 1]]))
                 }
                 DType::BF16 => {
                     let b = elem_idx * 2;
-                    bf16_to_f32(u16::from_le_bytes([guard[b], guard[b + 1]]))
+                    bf16_to_f32(u16::from_le_bytes([raw[b], raw[b + 1]]))
                 }
-                DType::I8 => (guard[elem_idx] as i8 as f32) * self.scale,
+                DType::I8 => (raw[elem_idx] as i8 as f32) * self.scale,
                 DType::I4 => {
-                    let byte = guard[elem_idx / 2];
+                    let byte = raw[elem_idx / 2];
                     let (low, high) = unpack_i4_pair(byte);
                     let q = if elem_idx.is_multiple_of(2) { low } else { high };
                     (q as f32) * self.scale
@@ -321,5 +369,51 @@ impl Tensor {
             out.push(val);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use jxvgpu_core::detect_cpu_capabilities;
+    use jxvgpu_kernels::KernelEngine;
+    use jxvgpu_memory::{MemoryPolicy, VirtualMemoryEngine};
+    use jxvgpu_scheduler::{ParallelExecutor, SchedulerConfig, SchedulingPolicy};
+
+    fn test_backend() -> TensorBackend {
+        let host = detect_cpu_capabilities().expect("host");
+        let mem = VirtualMemoryEngine::new("JX-VGPU-TEST", MemoryPolicy::with_budget(16 * 1024 * 1024));
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            2,
+            SchedulingPolicy::Balanced,
+        )));
+        let kernels = KernelEngine::new(&host, None, exec);
+        TensorBackend::new(host, mem, kernels)
+    }
+
+    #[test]
+    fn respects_storage_byte_offset_and_preserves_dtype_on_non_contiguous_reshape() {
+        let backend = test_backend();
+        let buf = backend.memory().allocate(16 * 4).expect("alloc");
+        let data: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
+        buf.write_f32(&data).expect("write");
+
+        // Slice at byte_offset = 16 (starting at element index 4 -> values 5.0..=10.0)
+        let storage = TensorStorage::from_buffer(buf).slice(16, 6 * 4).expect("slice");
+        let t = Tensor::from_storage(&backend, storage, Shape::new(vec![2, 3]).unwrap(), DType::F32, 1.0)
+            .expect("from_storage");
+        assert_eq!(t.to_f32_vec().expect("read"), vec![5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+
+        // Transposed non-contiguous F16 tensor reshaped must preserve DType::F16 (JXV-H07)
+        let f16_t = Tensor::from_f16_f32(&backend, Shape::new(vec![2, 3]).unwrap(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+            .expect("f16");
+        let reshaped = f16_t
+            .transpose(0, 1)
+            .expect("transpose")
+            .reshape(Shape::new(vec![6]).unwrap())
+            .expect("reshape");
+        assert_eq!(reshaped.dtype(), DType::F16);
+        assert_eq!(reshaped.to_f32_vec().expect("read"), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
     }
 }

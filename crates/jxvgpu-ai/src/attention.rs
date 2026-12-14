@@ -1,8 +1,101 @@
 use jxvgpu_core::{JxError, JxResult};
 use jxvgpu_kernels::softmax_f32;
-use jxvgpu_memory::DeviceBuffer;
 
-use crate::model_memory::ModelMemoryManager;
+use crate::model_memory::{ModelMemoryManager, TrackedKvBuffer};
+
+/// Precomputed Rotary Position Embedding (RoPE) cosine/sine lookup table (`[max_seq_len, rope_dim / 2]`),
+/// avoiding `powf` and `sin_cos` inside token decode loops (JXV-M01).
+#[derive(Debug, Clone)]
+pub struct RopeTable {
+    max_seq_len: usize,
+    rope_dim: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl RopeTable {
+    pub fn precompute(max_seq_len: usize, rope_dim: usize, rope_theta: f32) -> JxResult<Self> {
+        if rope_dim == 0 || !rope_dim.is_multiple_of(2) {
+            return Err(JxError::InvalidArgument(format!(
+                "RoPE rope_dim ({rope_dim}) must be a positive even number"
+            )));
+        }
+        let half = rope_dim / 2;
+        let mut inv_freqs = Vec::with_capacity(half);
+        for pair in 0..half {
+            let freq_exp = (2 * pair) as f32 / (rope_dim as f32);
+            inv_freqs.push(1.0f32 / rope_theta.powf(freq_exp));
+        }
+
+        let mut cos = vec![0.0f32; max_seq_len * half];
+        let mut sin = vec![0.0f32; max_seq_len * half];
+        for pos in 0..max_seq_len {
+            let p = pos as f32;
+            let row = pos * half;
+            for pair in 0..half {
+                let (s, c) = (p * inv_freqs[pair]).sin_cos();
+                cos[row + pair] = c;
+                sin[row + pair] = s;
+            }
+        }
+        Ok(Self {
+            max_seq_len,
+            rope_dim,
+            cos,
+            sin,
+        })
+    }
+
+    /// Applies RoPE in-place to `tensor` of shape `[seq_len, num_heads, head_dim]` using precomputed tables.
+    pub fn apply_inplace_f32(
+        &self,
+        tensor: &mut [f32],
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+    ) -> JxResult<()> {
+        if self.rope_dim > head_dim {
+            return Err(JxError::InvalidArgument(format!(
+                "RoPE rope_dim ({}) exceeds head_dim ({head_dim})",
+                self.rope_dim
+            )));
+        }
+        if start_pos + seq_len > self.max_seq_len {
+            return Err(JxError::ResourceLimitExceeded(format!(
+                "RoPE position {} exceeds table max_seq_len {}",
+                start_pos + seq_len,
+                self.max_seq_len
+            )));
+        }
+        if tensor.len() != seq_len * num_heads * head_dim {
+            return Err(JxError::InvalidArgument(
+                "RoPE buffer size mismatch".into(),
+            ));
+        }
+
+        let half = self.rope_dim / 2;
+        for s in 0..seq_len {
+            let table_row = (start_pos + s) * half;
+            let cos_row = &self.cos[table_row..table_row + half];
+            let sin_row = &self.sin[table_row..table_row + half];
+            for h in 0..num_heads {
+                let base = (s * num_heads + h) * head_dim;
+                for pair in 0..half {
+                    let cos_a = cos_row[pair];
+                    let sin_a = sin_row[pair];
+                    let idx0 = base + 2 * pair;
+                    let idx1 = idx0 + 1;
+                    let x0 = tensor[idx0];
+                    let x1 = tensor[idx1];
+                    tensor[idx0] = x0 * cos_a - x1 * sin_a;
+                    tensor[idx1] = x0 * sin_a + x1 * cos_a;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Applies Rotary Position Embeddings (RoPE) in-place to `tensor` of shape `[seq_len, num_heads, head_dim]`.
 pub fn apply_rope_inplace_f32(
@@ -46,17 +139,20 @@ pub fn apply_rope_inplace_f32(
     Ok(())
 }
 
-/// Pre-allocated Key-Value Cache backed by virtual device `DeviceBuffer`s for incremental decoding.
+/// Single-copy Key-Value Cache stored directly inside an aligned `DeviceBuffer` (zero double-allocation;
+/// automatically frees its `VirtualMemoryEngine` and `ModelMemoryManager` bytes on drop — JXV-C06).
+///
+/// Layout in buffer (f32 elements):
+/// `[layer_0 K (elems_per_layer), layer_0 V (elems_per_layer), layer_1 K, layer_1 V, ...]`
 #[derive(Debug)]
 pub struct KvCache {
     num_layers: usize,
     max_seq_len: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    elems_per_layer: usize,
     current_seq_len: usize,
-    k_cache: Vec<Vec<f32>>,
-    v_cache: Vec<Vec<f32>>,
-    _device_reservation: DeviceBuffer,
+    storage: TrackedKvBuffer,
 }
 
 impl KvCache {
@@ -76,19 +172,16 @@ impl KvCache {
             .and_then(|v| v.checked_mul(2 * std::mem::size_of::<f32>()))
             .ok_or_else(|| JxError::InvalidArgument("KV cache byte size overflow".into()))?;
 
-        let reservation = memory_mgr.allocate_kv_cache_buffer(total_bytes)?;
-        let k_cache = vec![vec![0.0f32; elems_per_layer]; num_layers];
-        let v_cache = vec![vec![0.0f32; elems_per_layer]; num_layers];
+        let storage = memory_mgr.allocate_kv_cache_buffer(total_bytes)?;
 
         Ok(Self {
             num_layers,
             max_seq_len,
             num_kv_heads,
             head_dim,
+            elems_per_layer,
             current_seq_len: 0,
-            k_cache,
-            v_cache,
-            _device_reservation: reservation,
+            storage,
         })
     }
 
@@ -100,11 +193,16 @@ impl KvCache {
         self.max_seq_len
     }
 
+    pub fn allocated_bytes(&self) -> usize {
+        self.storage.bytes()
+    }
+
     pub fn reset(&mut self) {
         self.current_seq_len = 0;
     }
 
-    /// Writes `new_tokens` of `k` and `v` (`[new_tokens, num_kv_heads, head_dim]`) for `layer` at `start_pos`.
+    /// Writes `new_tokens` of `k` and `v` (`[new_tokens, num_kv_heads, head_dim]`) for `layer` at `start_pos`
+    /// directly into the aligned `DeviceBuffer` with zero auxiliary heap copies.
     pub fn write_layer(
         &mut self,
         layer: usize,
@@ -114,9 +212,13 @@ impl KvCache {
         v_new: &[f32],
     ) -> JxResult<()> {
         if layer >= self.num_layers {
-            return Err(JxError::InvalidArgument("KV cache layer out of bounds".into()));
+            return Err(JxError::InvalidArgument(
+                "KV cache layer out of bounds".into(),
+            ));
         }
-        let end_pos = start_pos + new_tokens;
+        let end_pos = start_pos
+            .checked_add(new_tokens)
+            .ok_or_else(|| JxError::InvalidArgument("KV cache position overflow".into()))?;
         if end_pos > self.max_seq_len {
             return Err(JxError::ResourceLimitExceeded(format!(
                 "KV cache context length exceeded ({end_pos} > {})",
@@ -125,22 +227,63 @@ impl KvCache {
         }
         let stride = self.num_kv_heads * self.head_dim;
         if k_new.len() != new_tokens * stride || v_new.len() != new_tokens * stride {
-            return Err(JxError::InvalidArgument("KV cache write slice mismatch".into()));
+            return Err(JxError::InvalidArgument(
+                "KV cache write slice mismatch".into(),
+            ));
         }
 
-        let dst_start = start_pos * stride;
-        let dst_end = end_pos * stride;
-        self.k_cache[layer][dst_start..dst_end].copy_from_slice(k_new);
-        self.v_cache[layer][dst_start..dst_end].copy_from_slice(v_new);
+        let layer_base = layer * 2 * self.elems_per_layer;
+        let k_off = layer_base + start_pos * stride;
+        let v_off = layer_base + self.elems_per_layer + start_pos * stride;
+        let total_f32 = self.num_layers * 2 * self.elems_per_layer;
+
+        let mut guard = self.storage.buffer().map_mut()?;
+        // SAFETY: `DeviceBuffer` guarantees >= 64-byte alignment (satisfies `f32` align=4)
+        // and exact byte capacity >= `total_f32 * 4`.
+        let buf_f32 =
+            unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr() as *mut f32, total_f32) };
+        buf_f32[k_off..k_off + k_new.len()].copy_from_slice(k_new);
+        buf_f32[v_off..v_off + v_new.len()].copy_from_slice(v_new);
+
         if end_pos > self.current_seq_len {
             self.current_seq_len = end_pos;
         }
         Ok(())
     }
 
-    pub fn layer_kv(&self, layer: usize, total_seq_len: usize) -> (&[f32], &[f32]) {
+    /// Executes a read-only closure with direct zero-copy `&[f32]` views of `(k_hist, v_hist)`
+    /// mapped from the underlying `DeviceBuffer`.
+    pub fn with_layer_kv<R>(
+        &self,
+        layer: usize,
+        total_seq_len: usize,
+        f: impl FnOnce(&[f32], &[f32]) -> JxResult<R>,
+    ) -> JxResult<R> {
+        if layer >= self.num_layers {
+            return Err(JxError::InvalidArgument(
+                "KV cache layer out of bounds".into(),
+            ));
+        }
+        if total_seq_len > self.max_seq_len {
+            return Err(JxError::ResourceLimitExceeded(format!(
+                "KV cache read exceeds max_seq_len ({total_seq_len} > {})",
+                self.max_seq_len
+            )));
+        }
         let len = total_seq_len * self.num_kv_heads * self.head_dim;
-        (&self.k_cache[layer][..len], &self.v_cache[layer][..len])
+        let layer_base = layer * 2 * self.elems_per_layer;
+        let k_start = layer_base;
+        let v_start = layer_base + self.elems_per_layer;
+        let total_f32 = self.num_layers * 2 * self.elems_per_layer;
+
+        let guard = self.storage.buffer().map()?;
+        // SAFETY: `DeviceBuffer` is >= 64B aligned and holds `total_f32` floats.
+        let buf_f32 =
+            unsafe { std::slice::from_raw_parts(guard.as_ptr() as *const f32, total_f32) };
+        f(
+            &buf_f32[k_start..k_start + len],
+            &buf_f32[v_start..v_start + len],
+        )
     }
 }
 

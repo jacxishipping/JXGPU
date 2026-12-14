@@ -10,7 +10,9 @@ use jxvgpu_dist_transport::{
 };
 use jxvgpu_dist_worker::{spawn_worker_node, WorkerNodeConfig};
 use jxvgpu_monitor::TelemetryCollector;
-use jxvgpu_runtime::{BenchmarkReport, CheckStatus, JxVgpuRuntime, RUNTIME_VERSION};
+use jxvgpu_runtime::{
+    BenchmarkReport, CheckStatus, GenerationConfig, JxVgpuRuntime, RUNTIME_VERSION,
+};
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +52,39 @@ enum Commands {
     Benchmark {
         #[command(subcommand)]
         target: Option<BenchmarkCommands>,
+    },
+    /// Run real pretrained GGUF LLM inference on CPU using mmap weights, SIMD kernels, and KV cache
+    Infer {
+        /// Path to a real `.gguf` model file
+        #[arg(long)]
+        model: std::path::PathBuf,
+        /// Text prompt to encode and complete
+        #[arg(long)]
+        prompt: String,
+        /// Maximum number of new tokens to generate (default: 32)
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        /// Sampling temperature (0.0 = deterministic greedy; default: 0.0)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Top-k candidate cutoff (0 = disabled; default: 40)
+        #[arg(long, default_value_t = 40)]
+        top_k: usize,
+        /// Top-p nucleus sampling threshold (default: 0.95)
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        /// Repetition penalty (1.0 = disabled; default: 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        repeat_penalty: f32,
+        /// Deterministic RNG seed (default: 42)
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Optional context length cap
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Optional CPU worker thread count
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// Stream live CPU, host RAM, worker pool, and virtual device telemetry
     Monitor {
@@ -585,6 +620,60 @@ fn run(cli: Cli) -> Result<bool, String> {
                 Ok(true)
             }
         },
+        Commands::Infer {
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            repeat_penalty,
+            seed,
+            ctx,
+            threads,
+        } => {
+            let gen_cfg = GenerationConfig {
+                max_new_tokens: max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                repetition_penalty: repeat_penalty,
+                seed,
+                ..GenerationConfig::default()
+            };
+            let report = runtime
+                .infer_gguf(&model, &prompt, &gen_cfg, ctx, threads)
+                .map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "JX-VGPU GGUF Inference | {} ({}, {}L, H={}, vocab={}, backing={})",
+                    report.spec.architecture,
+                    report.primary_weight_format,
+                    report.spec.num_layers,
+                    report.spec.hidden_dim,
+                    report.spec.vocab_size,
+                    report.spec.backing_mode
+                );
+                println!(
+                    "Backend: {} ({} threads) | Load: {:.1} ms | Prefill: {:.1} tok/s ({} tok) | Decode: {:.1} tok/s ({} tok)",
+                    report.selected_isa,
+                    report.threads_used,
+                    report.load_time_ms,
+                    report.output.raw.prefill_tokens_per_sec,
+                    report.output.raw.prompt_tokens.len(),
+                    report.output.raw.decode_tokens_per_sec,
+                    report.output.raw.generated_tokens.len()
+                );
+                println!("------------------------------------------------------------");
+                println!("{}{}", report.output.prompt, report.output.generated_text);
+            }
+            Ok(true)
+        }
         Commands::Monitor {
             samples,
             interval_ms,

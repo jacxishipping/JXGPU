@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{JxError, JxResult};
 
 pub const EXPECTED_ABI_MAJOR: u32 = 0;
-pub const EXPECTED_ABI_MINOR: u32 = 3;
+pub const EXPECTED_ABI_MINOR: u32 = 4;
 
 const STATUS_OK: i32 = 0;
 const STATUS_INVALID_ARG: i32 = 1;
@@ -320,14 +320,12 @@ impl CppKernelBridge {
         row_end: usize,
     ) -> JxResult<()> {
         Self::check_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end)?;
-        // SAFETY: `c_rows` covers rows `[row_start..row_end)` of length `(row_end - row_start) * n`.
-        // Pass an adjusted base pointer so `c[i * n]` indexes into `c_rows[(i - row_start) * n]`.
+        // SAFETY: `c_rows` points directly to row `row_start` with exact validated length `(row_end - row_start) * n`.
         let status = unsafe {
-            let virtual_c_base = c_rows.as_mut_ptr().wrapping_sub(row_start * n);
             jxvgpu_kernel_matmul_f32_scalar_rows(
                 a.as_ptr(),
                 b.as_ptr(),
-                virtual_c_base,
+                c_rows.as_mut_ptr(),
                 m,
                 k,
                 n,
@@ -400,13 +398,12 @@ impl CppKernelBridge {
     ) -> JxResult<()> {
         Self::ensure_avx2_fma()?;
         Self::check_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end)?;
-        // SAFETY: AVX2+FMA verified at runtime; row bounds validated.
+        // SAFETY: AVX2+FMA verified at runtime; `c_rows` points directly to row `row_start` with validated bounds.
         let status = unsafe {
-            let virtual_c_base = c_rows.as_mut_ptr().wrapping_sub(row_start * n);
             jxvgpu_kernel_matmul_f32_avx2_rows(
                 a.as_ptr(),
                 b.as_ptr(),
-                virtual_c_base,
+                c_rows.as_mut_ptr(),
                 m,
                 k,
                 n,
@@ -481,13 +478,12 @@ impl CppKernelBridge {
     ) -> JxResult<()> {
         Self::ensure_avx512f()?;
         Self::check_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end)?;
-        // SAFETY: AVX-512F verified at runtime; row bounds validated.
+        // SAFETY: AVX-512F verified at runtime; `c_rows` points directly to row `row_start` with validated bounds.
         let status = unsafe {
-            let virtual_c_base = c_rows.as_mut_ptr().wrapping_sub(row_start * n);
             jxvgpu_kernel_matmul_f32_avx512_rows(
                 a.as_ptr(),
                 b.as_ptr(),
-                virtual_c_base,
+                c_rows.as_mut_ptr(),
                 m,
                 k,
                 n,

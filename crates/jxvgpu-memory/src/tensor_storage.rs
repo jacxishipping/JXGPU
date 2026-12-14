@@ -141,5 +141,43 @@ mod tests {
         drop(b2);
         let recovered = engine.allocate(32 * 1024).expect("recovery allocation succeeds");
         assert_eq!(recovered.size_bytes(), 32 * 1024);
+
+        // JXV-H02 invariant: active_capacity + pool_cached must never exceed budget_bytes.
+        let snap = engine.snapshot();
+        assert!(
+            snap.active_capacity_bytes + snap.pool_cached_bytes <= snap.budget_bytes,
+            "resident bytes ({} + {}) exceeded budget ({})",
+            snap.active_capacity_bytes,
+            snap.pool_cached_bytes,
+            snap.budget_bytes
+        );
+    }
+
+    #[test]
+    fn concurrent_read_maps_track_refcount_and_block_free_atomically() {
+        // JXV-H01 & JXV-H02 regression test
+        let policy = MemoryPolicy::with_budget(16 * 1024 * 1024);
+        let engine = VirtualMemoryEngine::new("JX-VGPU-CPU-0", policy);
+        let buf = engine.allocate(4096).expect("alloc");
+
+        let g1 = buf.map().expect("first read map");
+        let g2 = buf.map().expect("second concurrent read map");
+        assert!(buf.is_mapped());
+        assert_eq!(buf.active_map_count(), 2);
+        assert!(buf.free().is_err(), "cannot free while 2 readers are mapped");
+
+        drop(g1);
+        assert!(
+            buf.is_mapped(),
+            "dropping one reader must NOT clear mapped state while second reader is active"
+        );
+        assert_eq!(buf.active_map_count(), 1);
+        assert!(buf.free().is_err(), "cannot free while 1 reader is mapped");
+
+        drop(g2);
+        assert!(!buf.is_mapped());
+        assert_eq!(buf.active_map_count(), 0);
+        buf.free().expect("free succeeds once all maps dropped");
+        assert!(buf.free().is_err(), "double-free must fail cleanly");
     }
 }

@@ -16,6 +16,7 @@ pub(crate) struct SharedWorkerContext {
     pub config: SchedulerConfig,
     pub priority_queue: Arc<PriorityWorkQueue>,
     pub steal_ring: WorkStealingRing<QueuedTask>,
+    pub queued_tasks: AtomicUsize,
     pub shutdown: AtomicBool,
     pub active_workers: AtomicUsize,
     pub completed_tasks: AtomicU64,
@@ -45,6 +46,7 @@ pub(crate) fn spawn_worker_thread(
                     .or_else(|| ctx.steal_ring.pop_or_steal(&local_deque, worker_index));
 
                 if let Some(task) = next_task {
+                    ctx.queued_tasks.fetch_sub(1, Ordering::AcqRel);
                     idle_spins = 0;
                     execute_task(worker_index, task, &ctx);
                 } else if idle_spins < spin_limit {
@@ -61,6 +63,7 @@ pub(crate) fn spawn_worker_thread(
                 .try_pop()
                 .or_else(|| ctx.steal_ring.pop_or_steal(&local_deque, worker_index))
             {
+                ctx.queued_tasks.fetch_sub(1, Ordering::AcqRel);
                 execute_task(worker_index, task, &ctx);
             }
         })

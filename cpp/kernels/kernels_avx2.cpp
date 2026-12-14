@@ -227,7 +227,7 @@ jxvgpu_status_t jxvgpu_kernel_relu_f32_avx2(
 jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx2_rows(
     const float* a,
     const float* b,
-    float* c,
+    float* c_rows,
     size_t m,
     size_t k,
     size_t n,
@@ -238,17 +238,16 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx2_rows(
     if (m == 0 || k == 0 || n == 0 || row_start >= row_end) {
         return JXVGPU_STATUS_OK;
     }
-    if (a == nullptr || b == nullptr || c == nullptr || row_end > m) {
+    if (a == nullptr || b == nullptr || c_rows == nullptr || row_end > m) {
         return JXVGPU_STATUS_INVALID_ARG;
     }
 
     try {
         constexpr size_t TILE_K = 64;
         constexpr size_t TILE_N = 128;
+        const size_t local_rows = row_end - row_start;
 
-        for (size_t i = row_start; i < row_end; ++i) {
-            std::memset(&c[i * n], 0, n * sizeof(float));
-        }
+        std::memset(c_rows, 0, local_rows * n * sizeof(float));
 
         for (size_t kk = 0; kk < k; kk += TILE_K) {
             const size_t k_lim = std::min(kk + TILE_K, k);
@@ -257,7 +256,7 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx2_rows(
                 const size_t j_vec_lim = jj + ((j_lim - jj) & ~static_cast<size_t>(7));
 
                 for (size_t i = row_start; i < row_end; ++i) {
-                    float* c_row = &c[i * n];
+                    float* c_row = &c_rows[(i - row_start) * n];
                     const float* a_row = &a[i * k];
 
                     for (size_t p = kk; p < k_lim; ++p) {
@@ -286,7 +285,7 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx2_rows(
 #else
     (void)a;
     (void)b;
-    (void)c;
+    (void)c_rows;
     (void)m;
     (void)k;
     (void)n;

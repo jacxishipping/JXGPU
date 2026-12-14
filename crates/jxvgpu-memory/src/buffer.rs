@@ -1,6 +1,6 @@
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use jxvgpu_core::{JxError, JxResult};
 
@@ -93,18 +93,41 @@ impl VirtualMemoryEngine {
             });
         }
 
-        // If approaching elevated pressure, proactively trim idle pool blocks.
+        // If approaching elevated pressure OR resident memory (active + cached + new) would
+        // exceed budget_bytes, trim idle pool blocks before allocating from the OS (JXV-H02).
         if self
             .inner
             .policy
             .classify_pressure(current_active + planned_capacity)
             >= MemoryPressure::Elevated
+            || current_active
+                .saturating_add(pool.cached_bytes())
+                .saturating_add(planned_capacity)
+                > self.inner.policy.budget_bytes
         {
-            pool.trim_all();
+            // Only trim if this request won't immediately hit a cached block of matching size.
+            let has_exact_hit = MemoryPool::bucket_size_for(size_bytes, &self.inner.policy)
+                .is_some_and(|_| pool.cached_bytes() >= planned_capacity);
+            if !has_exact_hit
+                || current_active
+                    .saturating_add(pool.cached_bytes())
+                    > self.inner.policy.budget_bytes
+            {
+                pool.trim_all();
+                self.inner.tracker.set_pool_cached_bytes(0);
+            }
         }
 
         let (block, hit) = pool.acquire(size_bytes, align, &self.inner.policy)?;
         let actual_cap = block.capacity_bytes() as u64;
+        // Post-check invariant: if active + pool_cached still exceeds budget (e.g. direct alloc), trim pool.
+        if current_active
+            .saturating_add(actual_cap)
+            .saturating_add(pool.cached_bytes())
+            > self.inner.policy.budget_bytes
+        {
+            pool.trim_all();
+        }
         self.inner.tracker.set_pool_cached_bytes(pool.cached_bytes());
         self.inner
             .tracker
@@ -119,7 +142,7 @@ impl VirtualMemoryEngine {
                 requested_bytes: size_bytes,
                 capacity_bytes: actual_cap as usize,
                 alignment: align,
-                mapped_flag: AtomicBool::new(false),
+                active_maps: AtomicUsize::new(0),
                 freed_flag: AtomicBool::new(false),
                 block: RwLock::new(Some(block)),
             }),
@@ -182,40 +205,80 @@ struct BufferInner {
     requested_bytes: usize,
     capacity_bytes: usize,
     alignment: usize,
-    mapped_flag: AtomicBool,
+    active_maps: AtomicUsize,
     freed_flag: AtomicBool,
     block: RwLock<Option<AlignedBlock>>,
 }
 
 impl BufferInner {
-    fn release_block(&self) -> bool {
-        if self
-            .freed_flag
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            if let Ok(mut guard) = self.block.write() {
-                if let Some(block) = guard.take() {
-                    self.engine
-                        .tracker
-                        .record_free(self.requested_bytes as u64, self.capacity_bytes as u64);
-                    if let Ok(mut pool) = self.engine.pool.lock() {
-                        pool.release(block, &self.engine.policy);
-                        self.engine
-                            .tracker
-                            .set_pool_cached_bytes(pool.cached_bytes());
-                    }
-                    return true;
+    fn return_block_to_engine(&self, block: AlignedBlock) {
+        self.engine
+            .tracker
+            .record_free(self.requested_bytes as u64, self.capacity_bytes as u64);
+        let active_after = self.engine.tracker.active_capacity_bytes();
+        if let Ok(mut pool) = self.engine.pool.lock() {
+            pool.release(block, &self.engine.policy, active_after);
+            self.engine
+                .tracker
+                .set_pool_cached_bytes(pool.cached_bytes());
+        }
+    }
+
+    /// Atomically frees the backing block if and only if no `map()` / `map_mut()` guard is active.
+    /// Uses `try_write()` so concurrent mappers cannot race with `free()` (JXV-H02).
+    fn try_free_if_unmapped(&self) -> JxResult<()> {
+        if self.freed_flag.load(Ordering::Acquire) {
+            return Err(JxError::Device(format!(
+                "buffer {} has already been freed",
+                self.id
+            )));
+        }
+
+        let mut guard = match self.block.try_write() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => {
+                if self.freed_flag.load(Ordering::Acquire) {
+                    return Err(JxError::Device(format!(
+                        "buffer {} has already been freed",
+                        self.id
+                    )));
                 }
+                return Err(JxError::Device(format!(
+                    "cannot free buffer {} while it is mapped",
+                    self.id
+                )));
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(JxError::Device("buffer lock poisoned".into()));
+            }
+        };
+
+        let Some(block) = guard.take() else {
+            return Err(JxError::Device(format!(
+                "buffer {} has already been freed",
+                self.id
+            )));
+        };
+        self.freed_flag.store(true, Ordering::Release);
+        drop(guard);
+        self.return_block_to_engine(block);
+        Ok(())
+    }
+
+    fn release_block_on_drop(&self) {
+        if let Ok(mut guard) = self.block.write() {
+            if let Some(block) = guard.take() {
+                self.freed_flag.store(true, Ordering::Release);
+                drop(guard);
+                self.return_block_to_engine(block);
             }
         }
-        false
     }
 }
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
-        self.release_block();
+        self.release_block_on_drop();
     }
 }
 
@@ -251,7 +314,11 @@ impl DeviceBuffer {
     }
 
     pub fn is_mapped(&self) -> bool {
-        self.inner.mapped_flag.load(Ordering::Acquire)
+        self.inner.active_maps.load(Ordering::Acquire) > 0
+    }
+
+    pub fn active_map_count(&self) -> usize {
+        self.inner.active_maps.load(Ordering::Acquire)
     }
 
     pub fn ref_count(&self) -> usize {
@@ -259,22 +326,9 @@ impl DeviceBuffer {
     }
 
     /// Explicitly releases the backing memory block before the handle is dropped.
-    /// Fails if the buffer is currently mapped.
+    /// Atomically fails if the buffer is currently mapped or already freed.
     pub fn free(&self) -> JxResult<()> {
-        if self.is_mapped() {
-            return Err(JxError::Device(format!(
-                "cannot free buffer {} while it is mapped",
-                self.inner.id
-            )));
-        }
-        if self.is_freed() {
-            return Err(JxError::Device(format!(
-                "buffer {} has already been freed",
-                self.inner.id
-            )));
-        }
-        self.inner.release_block();
-        Ok(())
+        self.inner.try_free_if_unmapped()
     }
 
     /// Logical operation: `fill(value)` — fills all requested bytes of the buffer with `value`.
@@ -321,7 +375,7 @@ impl DeviceBuffer {
                 self.inner.id
             )));
         }
-        self.inner.mapped_flag.store(true, Ordering::Release);
+        self.inner.active_maps.fetch_add(1, Ordering::AcqRel);
         Ok(BufferMapGuard {
             buffer: self,
             guard,
@@ -347,7 +401,7 @@ impl DeviceBuffer {
                 self.inner.id
             )));
         }
-        self.inner.mapped_flag.store(true, Ordering::Release);
+        self.inner.active_maps.fetch_add(1, Ordering::AcqRel);
         Ok(BufferMapMutGuard {
             buffer: self,
             guard,
@@ -431,10 +485,7 @@ impl Deref for BufferMapGuard<'_> {
 
 impl Drop for BufferMapGuard<'_> {
     fn drop(&mut self) {
-        self.buffer
-            .inner
-            .mapped_flag
-            .store(false, Ordering::Release);
+        self.buffer.inner.active_maps.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -465,9 +516,6 @@ impl DerefMut for BufferMapMutGuard<'_> {
 
 impl Drop for BufferMapMutGuard<'_> {
     fn drop(&mut self) {
-        self.buffer
-            .inner
-            .mapped_flag
-            .store(false, Ordering::Release);
+        self.buffer.inner.active_maps.fetch_sub(1, Ordering::AcqRel);
     }
 }

@@ -4,6 +4,7 @@ use jxvgpu_core::{JxError, JxResult};
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" in little-endian
 pub const GGUF_DEFAULT_ALIGNMENT: usize = 32;
+pub const GGUF_MAX_ALIGNMENT: usize = 65_536;
 
 /// GGML tensor quantization / storage types supported and validated by JX-VGPU.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub enum GgmlType {
     F16 = 1,
     Q4_0 = 2,
     Q8_0 = 8,
+    Q6K = 14,
+    BF16 = 30,
 }
 
 impl GgmlType {
@@ -22,25 +25,29 @@ impl GgmlType {
             1 => Ok(GgmlType::F16),
             2 => Ok(GgmlType::Q4_0),
             8 => Ok(GgmlType::Q8_0),
+            14 => Ok(GgmlType::Q6K),
+            30 => Ok(GgmlType::BF16),
             other => Err(JxError::Unsupported(format!(
-                "GGML tensor type id {other} is not yet validated in JX-VGPU (supported: F32=0, F16=1, Q4_0=2, Q8_0=8)"
+                "GGML tensor type id {other} is not yet validated in JX-VGPU (supported: F32=0, F16=1, Q4_0=2, Q8_0=8, Q6_K=14, BF16=30)"
             ))),
         }
     }
 
     pub fn block_elements(self) -> usize {
         match self {
-            GgmlType::F32 | GgmlType::F16 => 1,
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => 1,
             GgmlType::Q4_0 | GgmlType::Q8_0 => 32,
+            GgmlType::Q6K => 256,
         }
     }
 
     pub fn block_bytes(self) -> usize {
         match self {
             GgmlType::F32 => 4,
-            GgmlType::F16 => 2,
+            GgmlType::F16 | GgmlType::BF16 => 2,
             GgmlType::Q4_0 => 18, // 2B f16 scale + 16B nibbles
             GgmlType::Q8_0 => 34, // 2B f16 scale + 32B int8
+            GgmlType::Q6K => 210, // 128B ql + 64B qh + 16B scales + 2B f16 d
         }
     }
 
@@ -80,6 +87,16 @@ impl GgufMetadataValue {
             GgufMetadataValue::UInt32(v) => Some(*v),
             GgufMetadataValue::UInt64(v) => u32::try_from(*v).ok(),
             GgufMetadataValue::Int32(v) if *v >= 0 => Some(*v as u32),
+            GgufMetadataValue::Int64(v) if *v >= 0 => u32::try_from(*v as u64).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(&self) -> Option<i32> {
+        match self {
+            GgufMetadataValue::Int32(v) => Some(*v),
+            GgufMetadataValue::UInt32(v) => i32::try_from(*v).ok(),
+            GgufMetadataValue::Int64(v) => i32::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -92,9 +109,23 @@ impl GgufMetadataValue {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            GgufMetadataValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             GgufMetadataValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[GgufMetadataValue]> {
+        match self {
+            GgufMetadataValue::Array(items) => Some(items.as_slice()),
             _ => None,
         }
     }
@@ -130,5 +161,8 @@ pub struct ValidatedModelSpec {
     pub max_seq_len: usize,
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
+    pub rope_dim: usize,
+    pub tied_embeddings: bool,
     pub tensor_count: usize,
+    pub backing_mode: String,
 }

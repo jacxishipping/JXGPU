@@ -100,7 +100,7 @@ jxvgpu_status_t jxvgpu_kernel_relu_f32_scalar(
 jxvgpu_status_t jxvgpu_kernel_matmul_f32_scalar_rows(
     const float* a,
     const float* b,
-    float* c,
+    float* c_rows,
     size_t m,
     size_t k,
     size_t n,
@@ -110,24 +110,23 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_scalar_rows(
     if (m == 0 || k == 0 || n == 0 || row_start >= row_end) {
         return JXVGPU_STATUS_OK;
     }
-    if (a == nullptr || b == nullptr || c == nullptr || row_end > m) {
+    if (a == nullptr || b == nullptr || c_rows == nullptr || row_end > m) {
         return JXVGPU_STATUS_INVALID_ARG;
     }
 
     try {
         constexpr size_t TILE_K = 64;
         constexpr size_t TILE_N = 64;
+        const size_t local_rows = row_end - row_start;
 
-        for (size_t i = row_start; i < row_end; ++i) {
-            std::memset(&c[i * n], 0, n * sizeof(float));
-        }
+        std::memset(c_rows, 0, local_rows * n * sizeof(float));
 
         for (size_t kk = 0; kk < k; kk += TILE_K) {
             const size_t k_lim = std::min(kk + TILE_K, k);
             for (size_t jj = 0; jj < n; jj += TILE_N) {
                 const size_t j_lim = std::min(jj + TILE_N, n);
                 for (size_t i = row_start; i < row_end; ++i) {
-                    float* c_row = &c[i * n];
+                    float* c_row = &c_rows[(i - row_start) * n];
                     const float* a_row = &a[i * k];
                     for (size_t p = kk; p < k_lim; ++p) {
                         const float a_ip = a_row[p];

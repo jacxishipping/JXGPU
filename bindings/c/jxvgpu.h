@@ -32,6 +32,7 @@ typedef struct JxVgpuDeviceInfoC {
 } JxVgpuDeviceInfoC;
 
 JxVgpuVersionC jxvgpu_sdk_version(void);
+const char* jxvgpu_last_error(void);
 char* jxvgpu_discover_host_json(void);
 void jxvgpu_string_free(char* ptr);
 

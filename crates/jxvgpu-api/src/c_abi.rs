@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use jxvgpu_core::{JxError, JxResult};
 use jxvgpu_device::DeviceConfig;
 use jxvgpu_memory::DeviceBuffer;
 
@@ -14,6 +16,48 @@ pub const JXVGPU_OK: i32 = 0;
 pub const JXVGPU_ERR_INVALID_ARG: i32 = 1;
 pub const JXVGPU_ERR_RUNTIME: i32 = 2;
 pub const JXVGPU_ERR_PANIC: i32 = 3;
+
+thread_local! {
+    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    let sanitized = msg.into().replace('\0', " ");
+    let cstr = CString::new(sanitized).unwrap_or_else(|_| {
+        CString::new("jxvgpu internal error").expect("static CString")
+    });
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() = Some(cstr);
+    });
+}
+
+fn ffi_guard<F>(f: F) -> i32
+where
+    F: FnOnce() -> JxResult<()>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => JXVGPU_OK,
+        Ok(Err(err)) => {
+            let code = match err {
+                JxError::InvalidArgument(_) => JXVGPU_ERR_INVALID_ARG,
+                _ => JXVGPU_ERR_RUNTIME,
+            };
+            set_last_error(err.to_string());
+            code
+        }
+        Err(_) => {
+            set_last_error("unexpected Rust panic across JX-VGPU C ABI boundary");
+            JXVGPU_ERR_PANIC
+        }
+    }
+}
 
 /// Opaque C handle to a JX-VGPU virtual compute device.
 pub struct JxVgpuDeviceHandle(VirtualDeviceHandle);
@@ -49,18 +93,43 @@ pub extern "C" fn jxvgpu_sdk_version() -> JxVgpuVersionC {
     }
 }
 
+/// Returns a thread-local NUL-terminated error message from the last failed C ABI call
+/// on the calling thread, or NULL if the last call succeeded.
+/// The returned pointer remains valid until the next JX-VGPU C ABI call on the same thread.
+#[no_mangle]
+pub extern "C" fn jxvgpu_last_error() -> *const c_char {
+    catch_unwind(|| {
+        LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
+            Some(cstr) => cstr.as_ptr(),
+            None => std::ptr::null(),
+        })
+    })
+    .unwrap_or(std::ptr::null())
+}
+
 /// Returns a newly allocated JSON string with live host CPU capabilities.
 /// Caller must free it via `jxvgpu_string_free`.
 #[no_mangle]
 pub extern "C" fn jxvgpu_discover_host_json() -> *mut c_char {
+    clear_last_error();
     let res = catch_unwind(|| {
-        let caps = JxVgpu::discover_host().ok()?;
-        let json = serde_json::to_string(&caps).ok()?;
-        CString::new(json).ok().map(CString::into_raw)
+        let caps = JxVgpu::discover_host()?;
+        let json = serde_json::to_string(&caps)
+            .map_err(|e| JxError::Config(format!("failed to serialize host capabilities: {e}")))?;
+        CString::new(json)
+            .map(CString::into_raw)
+            .map_err(|e| JxError::Config(format!("invalid CString in host JSON: {e}")))
     });
     match res {
-        Ok(Some(ptr)) => ptr,
-        _ => std::ptr::null_mut(),
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => {
+            set_last_error(err.to_string());
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("unexpected Rust panic in jxvgpu_discover_host_json");
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -70,9 +139,11 @@ pub extern "C" fn jxvgpu_discover_host_json() -> *mut c_char {
 /// `ptr` must be null or a pointer previously returned by `jxvgpu_*_json()`.
 #[no_mangle]
 pub unsafe extern "C" fn jxvgpu_string_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        let _ = CString::from_raw(ptr);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            let _ = CString::from_raw(ptr);
+        }
+    }));
 }
 
 /// Creates a native CPU virtual device. `max_threads == 0` uses all available host threads;
@@ -86,10 +157,12 @@ pub unsafe extern "C" fn jxvgpu_device_create_cpu(
     memory_budget_bytes: u64,
     out_device: *mut *mut JxVgpuDeviceHandle,
 ) -> i32 {
-    if out_device.is_null() {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_guard(|| {
+        if out_device.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_device_create_cpu: out_device pointer is null".into(),
+            ));
+        }
         let mut cfg = DeviceConfig::cpu();
         if max_threads > 0 {
             cfg = cfg.with_max_threads(max_threads as usize);
@@ -99,13 +172,8 @@ pub unsafe extern "C" fn jxvgpu_device_create_cpu(
         }
         let dev = JxVgpu::create_device(cfg)?;
         *out_device = Box::into_raw(Box::new(JxVgpuDeviceHandle(dev)));
-        Ok::<(), jxvgpu_core::JxError>(())
-    }));
-    match res {
-        Ok(Ok(())) => JXVGPU_OK,
-        Ok(Err(_)) => JXVGPU_ERR_RUNTIME,
-        Err(_) => JXVGPU_ERR_PANIC,
-    }
+        Ok(())
+    })
 }
 
 /// Destroys a virtual device handle and reclaims its worker threads and host RAM quota.
@@ -114,9 +182,11 @@ pub unsafe extern "C" fn jxvgpu_device_create_cpu(
 /// `device` must be null or a pointer created by `jxvgpu_device_create_cpu`.
 #[no_mangle]
 pub unsafe extern "C" fn jxvgpu_device_destroy(device: *mut JxVgpuDeviceHandle) {
-    if !device.is_null() {
-        let _ = Box::from_raw(device);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !device.is_null() {
+            let _ = Box::from_raw(device);
+        }
+    }));
 }
 
 /// Queries device capabilities and current memory usage.
@@ -128,20 +198,24 @@ pub unsafe extern "C" fn jxvgpu_device_get_info(
     device: *const JxVgpuDeviceHandle,
     out_info: *mut JxVgpuDeviceInfoC,
 ) -> i32 {
-    if device.is_null() || out_info.is_null() {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    let dev = &(*device).0;
-    let caps = dev.capabilities();
-    let mem = dev.memory_status();
-    *out_info = JxVgpuDeviceInfoC {
-        is_physical_gpu: u8::from(caps.is_physical_gpu),
-        cuda_compatible: u8::from(caps.cuda_compatible),
-        max_threads: caps.max_threads as u32,
-        memory_budget_bytes: caps.memory_budget_bytes,
-        active_memory_bytes: mem.active_capacity_bytes,
-    };
-    JXVGPU_OK
+    ffi_guard(|| {
+        if device.is_null() || out_info.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_device_get_info: device or out_info pointer is null".into(),
+            ));
+        }
+        let dev = &(*device).0;
+        let caps = dev.capabilities();
+        let mem = dev.memory_status();
+        *out_info = JxVgpuDeviceInfoC {
+            is_physical_gpu: u8::from(caps.is_physical_gpu),
+            cuda_compatible: u8::from(caps.cuda_compatible),
+            max_threads: caps.max_threads as u32,
+            memory_budget_bytes: caps.memory_budget_bytes,
+            active_memory_bytes: mem.active_capacity_bytes,
+        };
+        Ok(())
+    })
 }
 
 /// Allocates a virtual device buffer backed by aligned host System RAM.
@@ -154,19 +228,16 @@ pub unsafe extern "C" fn jxvgpu_buffer_allocate(
     size_bytes: usize,
     out_buffer: *mut *mut JxVgpuBufferHandle,
 ) -> i32 {
-    if device.is_null() || out_buffer.is_null() || size_bytes == 0 {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_guard(|| {
+        if device.is_null() || out_buffer.is_null() || size_bytes == 0 {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_buffer_allocate: null pointer or zero size_bytes".into(),
+            ));
+        }
         let buf = (*device).0.allocate(size_bytes)?;
         *out_buffer = Box::into_raw(Box::new(JxVgpuBufferHandle(buf)));
-        Ok::<(), jxvgpu_core::JxError>(())
-    }));
-    match res {
-        Ok(Ok(())) => JXVGPU_OK,
-        Ok(Err(_)) => JXVGPU_ERR_RUNTIME,
-        Err(_) => JXVGPU_ERR_PANIC,
-    }
+        Ok(())
+    })
 }
 
 /// Destroys a virtual device buffer handle and returns its memory block to the slab pool/OS.
@@ -175,9 +246,11 @@ pub unsafe extern "C" fn jxvgpu_buffer_allocate(
 /// `buffer` must be null or created by `jxvgpu_buffer_allocate`.
 #[no_mangle]
 pub unsafe extern "C" fn jxvgpu_buffer_free(buffer: *mut JxVgpuBufferHandle) {
-    if !buffer.is_null() {
-        let _ = Box::from_raw(buffer);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !buffer.is_null() {
+            let _ = Box::from_raw(buffer);
+        }
+    }));
 }
 
 /// Copies `count` `float` elements from host memory into `buffer`.
@@ -190,18 +263,19 @@ pub unsafe extern "C" fn jxvgpu_buffer_write_f32(
     src: *const f32,
     count: usize,
 ) -> i32 {
-    if buffer.is_null() || (count > 0 && src.is_null()) {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    let slice = if count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(src, count)
-    };
-    match (*buffer).0.write_f32(slice) {
-        Ok(()) => JXVGPU_OK,
-        Err(_) => JXVGPU_ERR_RUNTIME,
-    }
+    ffi_guard(|| {
+        if buffer.is_null() || (count > 0 && src.is_null()) {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_buffer_write_f32: null buffer or source pointer".into(),
+            ));
+        }
+        let slice = if count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(src, count)
+        };
+        (*buffer).0.write_f32(slice)
+    })
 }
 
 /// Copies `count` `float` elements from `buffer` into host memory `dst`.
@@ -214,18 +288,18 @@ pub unsafe extern "C" fn jxvgpu_buffer_read_f32(
     dst: *mut f32,
     count: usize,
 ) -> i32 {
-    if buffer.is_null() || (count > 0 && dst.is_null()) {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    match (*buffer).0.read_f32(count) {
-        Ok(vals) => {
-            if count > 0 {
-                std::ptr::copy_nonoverlapping(vals.as_ptr(), dst, count);
-            }
-            JXVGPU_OK
+    ffi_guard(|| {
+        if buffer.is_null() || (count > 0 && dst.is_null()) {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_buffer_read_f32: null buffer or destination pointer".into(),
+            ));
         }
-        Err(_) => JXVGPU_ERR_RUNTIME,
-    }
+        let vals = (*buffer).0.read_f32(count)?;
+        if count > 0 {
+            std::ptr::copy_nonoverlapping(vals.as_ptr(), dst, count);
+        }
+        Ok(())
+    })
 }
 
 /// Creates a command queue bound to `device`.
@@ -237,16 +311,16 @@ pub unsafe extern "C" fn jxvgpu_queue_create(
     device: *const JxVgpuDeviceHandle,
     out_queue: *mut *mut JxVgpuQueueHandle,
 ) -> i32 {
-    if device.is_null() || out_queue.is_null() {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    match (*device).0.create_command_queue() {
-        Ok(q) => {
-            *out_queue = Box::into_raw(Box::new(JxVgpuQueueHandle(q)));
-            JXVGPU_OK
+    ffi_guard(|| {
+        if device.is_null() || out_queue.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_create: null device or out_queue pointer".into(),
+            ));
         }
-        Err(_) => JXVGPU_ERR_RUNTIME,
-    }
+        let q = (*device).0.create_command_queue()?;
+        *out_queue = Box::into_raw(Box::new(JxVgpuQueueHandle(q)));
+        Ok(())
+    })
 }
 
 /// Destroys a command queue handle.
@@ -255,9 +329,11 @@ pub unsafe extern "C" fn jxvgpu_queue_create(
 /// `queue` must be null or created by `jxvgpu_queue_create`.
 #[no_mangle]
 pub unsafe extern "C" fn jxvgpu_queue_destroy(queue: *mut JxVgpuQueueHandle) {
-    if !queue.is_null() {
-        let _ = Box::from_raw(queue);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !queue.is_null() {
+            let _ = Box::from_raw(queue);
+        }
+    }));
 }
 
 /// Enqueues FP32 vector addition `out = a + b` on `queue`.
@@ -272,18 +348,19 @@ pub unsafe extern "C" fn jxvgpu_queue_vec_add_f32(
     out: *const JxVgpuBufferHandle,
     elements: usize,
 ) -> i32 {
-    if queue.is_null() || a.is_null() || b.is_null() || out.is_null() {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    match (*queue).0.execute(ComputeKernel::VectorAddF32 {
-        a: (*a).0.clone(),
-        b: (*b).0.clone(),
-        out: (*out).0.clone(),
-        elements,
-    }) {
-        Ok(()) => JXVGPU_OK,
-        Err(_) => JXVGPU_ERR_RUNTIME,
-    }
+    ffi_guard(|| {
+        if queue.is_null() || a.is_null() || b.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_vec_add_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::VectorAddF32 {
+            a: (*a).0.clone(),
+            b: (*b).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
 }
 
 /// Enqueues dense FP32 matrix multiplication `c[m, n] = a[m, k] * b[k, n]` on `queue`.
@@ -300,20 +377,21 @@ pub unsafe extern "C" fn jxvgpu_queue_matmul_f32(
     k: usize,
     n: usize,
 ) -> i32 {
-    if queue.is_null() || a.is_null() || b.is_null() || c.is_null() {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    match (*queue).0.execute(ComputeKernel::MatMulF32 {
-        a: (*a).0.clone(),
-        b: (*b).0.clone(),
-        c: (*c).0.clone(),
-        m,
-        k,
-        n,
-    }) {
-        Ok(()) => JXVGPU_OK,
-        Err(_) => JXVGPU_ERR_RUNTIME,
-    }
+    ffi_guard(|| {
+        if queue.is_null() || a.is_null() || b.is_null() || c.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_matmul_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::MatMulF32 {
+            a: (*a).0.clone(),
+            b: (*b).0.clone(),
+            c: (*c).0.clone(),
+            m,
+            k,
+            n,
+        })
+    })
 }
 
 /// Synchronizes all enqueued work on `queue`.
@@ -322,11 +400,43 @@ pub unsafe extern "C" fn jxvgpu_queue_matmul_f32(
 /// `queue` must be valid and non-null.
 #[no_mangle]
 pub unsafe extern "C" fn jxvgpu_queue_synchronize(queue: *const JxVgpuQueueHandle) -> i32 {
-    if queue.is_null() {
-        return JXVGPU_ERR_INVALID_ARG;
-    }
-    match (*queue).0.synchronize() {
-        Ok(_) => JXVGPU_OK,
-        Err(_) => JXVGPU_ERR_RUNTIME,
+    ffi_guard(|| {
+        if queue.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_synchronize: null queue pointer".into(),
+            ));
+        }
+        let _ = (*queue).0.synchronize()?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn c_abi_reports_last_error_and_clears_on_success() {
+        // SAFETY: Passing null triggers INVALID_ARG without dereferencing.
+        let rc = unsafe { jxvgpu_device_create_cpu(0, 0, std::ptr::null_mut()) };
+        assert_eq!(rc, JXVGPU_ERR_INVALID_ARG);
+
+        let err_ptr = jxvgpu_last_error();
+        assert!(!err_ptr.is_null());
+        // SAFETY: `jxvgpu_last_error` returns a valid NUL-terminated thread-local string.
+        let err_str = unsafe { CStr::from_ptr(err_ptr) }
+            .to_str()
+            .expect("utf8 error");
+        assert!(err_str.contains("out_device"));
+
+        // Subsequent valid call clears thread-local last error.
+        let mut dev: *mut JxVgpuDeviceHandle = std::ptr::null_mut();
+        // SAFETY: `&mut dev` is a valid pointer.
+        let ok = unsafe { jxvgpu_device_create_cpu(1, 32 * 1024 * 1024, &mut dev) };
+        assert_eq!(ok, JXVGPU_OK);
+        assert!(jxvgpu_last_error().is_null());
+        // SAFETY: `dev` was created by `jxvgpu_device_create_cpu`.
+        unsafe { jxvgpu_device_destroy(dev) };
     }
 }

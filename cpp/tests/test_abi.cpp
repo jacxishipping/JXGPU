@@ -67,6 +67,25 @@ int main() {
         }
     }
 
+    // Sub-slice row-partitioned MatMul test (JXV-C01 regression: tightly bounded c_rows with row_start > 0)
+    constexpr size_t ROW_START = 5;
+    constexpr size_t ROW_END = 13;
+    std::vector<float> sub_ref((ROW_END - ROW_START) * COL, -1.0f);
+    std::vector<float> sub_avx2((ROW_END - ROW_START) * COL, -1.0f);
+    if (jxvgpu_kernel_matmul_f32_scalar_rows(
+            ma.data(), mb.data(), sub_ref.data(), M, K, COL, ROW_START, ROW_END) != JXVGPU_STATUS_OK) {
+        return fail("matmul scalar sub-slice failed");
+    }
+    if (jxvgpu_kernel_matmul_f32_avx2_rows(
+            ma.data(), mb.data(), sub_avx2.data(), M, K, COL, ROW_START, ROW_END) != JXVGPU_STATUS_OK) {
+        return fail("matmul avx2 sub-slice failed");
+    }
+    for (size_t i = 0; i < (ROW_END - ROW_START) * COL; ++i) {
+        if (std::fabs(sub_ref[i] - sub_avx2[i]) > 1e-4f || std::fabs(sub_ref[i] - (1.5f * 2.0f * K)) > 1e-4f) {
+            return fail("matmul sub-slice numerical mismatch");
+        }
+    }
+
     std::printf(
         "PASS: jxvgpu_abi_tests (ABI %u.%u.%u, compiler=%s, std=%s, profile=%s)\n",
         info.abi_major,

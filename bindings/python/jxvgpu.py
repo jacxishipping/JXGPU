@@ -65,6 +65,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.jxvgpu_sdk_version.argtypes = []
     lib.jxvgpu_sdk_version.restype = _VersionC
 
+    lib.jxvgpu_last_error.argtypes = []
+    lib.jxvgpu_last_error.restype = ctypes.c_char_p
+
     lib.jxvgpu_discover_host_json.argtypes = []
     lib.jxvgpu_discover_host_json.restype = ctypes.c_void_p
 
@@ -144,6 +147,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.jxvgpu_queue_synchronize.restype = ctypes.c_int32
 
 
+def _check_status(lib: ctypes.CDLL, fn_name: str, status: int) -> None:
+    if status != 0:
+        raw = lib.jxvgpu_last_error()
+        detail = f": {raw.decode('utf-8', errors='replace')}" if raw else ""
+        raise RuntimeError(f"{fn_name} failed with status {status}{detail}")
+
+
 class Buffer:
     def __init__(self, lib: ctypes.CDLL, handle: ctypes.c_void_p) -> None:
         self._lib = lib
@@ -152,14 +162,12 @@ class Buffer:
     def write_f32(self, values: Sequence[float]) -> None:
         arr = (ctypes.c_float * len(values))(*values)
         status = self._lib.jxvgpu_buffer_write_f32(self._handle, arr, len(values))
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_buffer_write_f32 failed with status {status}")
+        _check_status(self._lib, "jxvgpu_buffer_write_f32", status)
 
     def read_f32(self, count: int) -> List[float]:
         arr = (ctypes.c_float * count)()
         status = self._lib.jxvgpu_buffer_read_f32(self._handle, arr, count)
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_buffer_read_f32 failed with status {status}")
+        _check_status(self._lib, "jxvgpu_buffer_read_f32", status)
         return [arr[i] for i in range(count)]
 
     def close(self) -> None:
@@ -180,20 +188,17 @@ class CommandQueue:
         status = self._lib.jxvgpu_queue_vec_add_f32(
             self._handle, a._handle, b._handle, out._handle, elements
         )
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_queue_vec_add_f32 failed with status {status}")
+        _check_status(self._lib, "jxvgpu_queue_vec_add_f32", status)
 
     def matmul_f32(self, a: Buffer, b: Buffer, c: Buffer, m: int, k: int, n: int) -> None:
         status = self._lib.jxvgpu_queue_matmul_f32(
             self._handle, a._handle, b._handle, c._handle, m, k, n
         )
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_queue_matmul_f32 failed with status {status}")
+        _check_status(self._lib, "jxvgpu_queue_matmul_f32", status)
 
     def synchronize(self) -> None:
         status = self._lib.jxvgpu_queue_synchronize(self._handle)
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_queue_synchronize failed with status {status}")
+        _check_status(self._lib, "jxvgpu_queue_synchronize", status)
 
     def close(self) -> None:
         if self._handle:
@@ -216,8 +221,7 @@ class Device:
         status = self._lib.jxvgpu_device_create_cpu(
             max_threads, memory_budget_bytes, ctypes.byref(handle)
         )
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_device_create_cpu failed with status {status}")
+        _check_status(self._lib, "jxvgpu_device_create_cpu", status)
         self._handle = handle
 
     @staticmethod
@@ -242,8 +246,7 @@ class Device:
     def info(self) -> Dict[str, object]:
         out = _DeviceInfoC()
         status = self._lib.jxvgpu_device_get_info(self._handle, ctypes.byref(out))
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_device_get_info failed with status {status}")
+        _check_status(self._lib, "jxvgpu_device_get_info", status)
         return {
             "is_physical_gpu": bool(out.is_physical_gpu),
             "cuda_compatible": bool(out.cuda_compatible),
@@ -255,15 +258,13 @@ class Device:
     def allocate(self, size_bytes: int) -> Buffer:
         buf = ctypes.c_void_p()
         status = self._lib.jxvgpu_buffer_allocate(self._handle, size_bytes, ctypes.byref(buf))
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_buffer_allocate failed with status {status}")
+        _check_status(self._lib, "jxvgpu_buffer_allocate", status)
         return Buffer(self._lib, buf)
 
     def create_command_queue(self) -> CommandQueue:
         q = ctypes.c_void_p()
         status = self._lib.jxvgpu_queue_create(self._handle, ctypes.byref(q))
-        if status != 0:
-            raise RuntimeError(f"jxvgpu_queue_create failed with status {status}")
+        _check_status(self._lib, "jxvgpu_queue_create", status)
         return CommandQueue(self._lib, q)
 
     def close(self) -> None:

@@ -52,6 +52,7 @@ impl ParallelExecutor {
             config,
             priority_queue,
             steal_ring,
+            queued_tasks: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             active_workers: AtomicUsize::new(0),
             completed_tasks: AtomicU64::new(0),
@@ -90,6 +91,26 @@ impl ParallelExecutor {
             return Err(JxError::Device("executor is shutting down".into()));
         }
 
+        let max_depth = self.shared.priority_queue.max_depth();
+        // Reserve a unified queue slot atomically across both `steal_ring` and `priority_queue`
+        // so `TaskPriority::Normal` cannot bypass backpressure.
+        loop {
+            let cur = self.shared.queued_tasks.load(Ordering::Acquire);
+            if cur >= max_depth {
+                return Err(JxError::ResourceLimitExceeded(format!(
+                    "scheduler work queue full (depth {cur}/{max_depth}) — backpressure active"
+                )));
+            }
+            if self
+                .shared
+                .queued_tasks
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
         let id: TaskId = self.next_task_id.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
         let handle = TaskHandle::new(id, token);
@@ -105,15 +126,14 @@ impl ParallelExecutor {
             job: Box::new(job),
         };
 
-        // Normal priority tasks can use the lock-free work-stealing injector when queue has headroom;
+        // Normal priority tasks use the lock-free work-stealing injector;
         // High/Low priority tasks use the strict priority queue.
-        if priority == TaskPriority::Normal
-            && self.shared.priority_queue.depth() < self.shared.priority_queue.max_depth()
-        {
+        if priority == TaskPriority::Normal {
             self.shared.steal_ring.push_global(task);
             self.shared.priority_queue.notify_all();
-        } else {
-            self.shared.priority_queue.push(task)?;
+        } else if let Err(e) = self.shared.priority_queue.push(task) {
+            self.shared.queued_tasks.fetch_sub(1, Ordering::AcqRel);
+            return Err(e);
         }
 
         Ok(handle)
@@ -135,14 +155,35 @@ impl ParallelExecutor {
             return body(0, total_items);
         }
 
+        /// RAII guard guaranteeing every already-submitted chunk is waited to completion
+        /// before `parallel_for` returns (even on partial submit error or panic), preventing UAF
+        /// in callers that partition borrowed slices across worker threads.
+        struct JoinAllGuard {
+            handles: Vec<TaskHandle>,
+        }
+
+        impl Drop for JoinAllGuard {
+            fn drop(&mut self) {
+                for h in &self.handles {
+                    h.cancel();
+                }
+                for h in self.handles.drain(..) {
+                    let _ = h.wait();
+                }
+            }
+        }
+
         let shared_body = Arc::new(body);
-        let mut handles = Vec::with_capacity(num_chunks);
+        let mut guard = JoinAllGuard {
+            handles: Vec::with_capacity(num_chunks),
+        };
+        let mut first_err: Option<JxError> = None;
 
         for chunk_idx in 0..num_chunks {
             let start = chunk_idx * step;
             let end = (start + step).min(total_items);
             let f = Arc::clone(&shared_body);
-            let h = self.submit(
+            match self.submit(
                 format!("parallel_chunk_{chunk_idx}"),
                 TaskPriority::Normal,
                 None,
@@ -152,12 +193,19 @@ impl ParallelExecutor {
                     }
                     f(start, end)
                 },
-            )?;
-            handles.push(h);
+            ) {
+                Ok(h) => guard.handles.push(h),
+                Err(e) => {
+                    first_err = Some(e);
+                    for h in &guard.handles {
+                        h.cancel();
+                    }
+                    break;
+                }
+            }
         }
 
-        let mut first_err: Option<JxError> = None;
-        for h in handles {
+        for h in guard.handles.drain(..) {
             if let Err(e) = h.wait() {
                 if first_err.is_none() {
                     first_err = Some(e);
@@ -184,7 +232,7 @@ impl ParallelExecutor {
             policy: self.shared.config.policy,
             num_workers: self.shared.config.num_workers,
             active_workers: self.shared.active_workers.load(Ordering::Relaxed),
-            queue_depth: self.shared.priority_queue.depth(),
+            queue_depth: self.shared.queued_tasks.load(Ordering::Acquire),
             max_queue_depth: self.shared.priority_queue.max_depth(),
             completed_tasks: self.shared.completed_tasks.load(Ordering::Relaxed),
             failed_tasks: self.shared.failed_tasks.load(Ordering::Relaxed),
@@ -305,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_task_cancellation_and_backpressure() {
+    fn supports_task_cancellation_and_normal_backpressure() {
         let mut cfg = SchedulerConfig::for_workers(1, SchedulingPolicy::Balanced);
         cfg.max_queue_depth = 2;
         let exec = Arc::new(ParallelExecutor::new(cfg));
@@ -318,5 +366,83 @@ mod tests {
             .expect("submit");
         assert!(h.wait().is_err());
         assert_eq!(exec.metrics().cancelled_tasks, 1);
+
+        // Hold the sole worker busy so the next Normal tasks remain queued and trigger real backpressure.
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let running = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        let g1 = Arc::clone(&gate);
+        let r1 = Arc::clone(&running);
+        let blocker = exec
+            .submit("blocker", TaskPriority::Normal, None, move |_| {
+                {
+                    let mut started = r1.0.lock().unwrap();
+                    *started = true;
+                    r1.1.notify_all();
+                }
+                let mut released = g1.0.lock().unwrap();
+                while !*released {
+                    released = g1.1.wait(released).unwrap();
+                }
+                Ok(())
+            })
+            .expect("blocker");
+
+        {
+            let mut started = running.0.lock().unwrap();
+            while !*started {
+                started = running.1.wait(started).unwrap();
+            }
+        }
+
+        // Fill queue to max_queue_depth = 2 with Normal tasks.
+        let q1 = exec
+            .submit("q1", TaskPriority::Normal, None, |_| Ok(()))
+            .expect("q1");
+        let q2 = exec
+            .submit("q2", TaskPriority::Normal, None, |_| Ok(()))
+            .expect("q2");
+        assert_eq!(exec.metrics().queue_depth, 2);
+
+        // 3rd Normal task MUST fail with backpressure (JXV-H03).
+        let overflow = exec.submit("overflow", TaskPriority::Normal, None, |_| Ok(()));
+        assert!(matches!(overflow, Err(JxError::ResourceLimitExceeded(_))));
+
+        // Release blocker and verify all queued tasks finish cleanly.
+        {
+            let mut released = gate.0.lock().unwrap();
+            *released = true;
+            gate.1.notify_all();
+        }
+        blocker.wait().expect("blocker done");
+        q1.wait().expect("q1 done");
+        q2.wait().expect("q2 done");
+        assert_eq!(exec.metrics().queue_depth, 0);
+    }
+
+    #[test]
+    fn parallel_for_joins_already_submitted_chunks_on_partial_submit_error() {
+        // JXV-C02 regression: if submit fails mid-loop due to backpressure, already-running
+        // chunks MUST finish before `parallel_for` returns Err (preventing raw-pointer UAF).
+        let mut cfg = SchedulerConfig::for_workers(2, SchedulingPolicy::Balanced);
+        cfg.max_queue_depth = 2;
+        let exec = Arc::new(ParallelExecutor::new(cfg));
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_clone = Arc::clone(&in_flight);
+
+        let res = exec.parallel_for(20, 1, move |_, _| {
+            in_flight_clone.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(15));
+            in_flight_clone.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        assert!(res.is_err(), "expected backpressure error on 20 chunks with depth=2");
+        assert_eq!(
+            in_flight.load(Ordering::SeqCst),
+            0,
+            "all launched chunks must complete before parallel_for returns"
+        );
     }
 }
