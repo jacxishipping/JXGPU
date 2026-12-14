@@ -12,6 +12,10 @@ members = [
     "crates/jxvgpu-runtime",
     "crates/jxvgpu-api",
     "crates/jxvgpu-cli",
+    "distributed/protocol",
+    "distributed/transport",
+    "distributed/worker",
+    "distributed/coordinator",
 ]
 
 [workspace.package]
@@ -34,6 +38,10 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 crossbeam-deque = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 jxvgpu-core = { path = "crates/jxvgpu-core" }
 jxvgpu-device = { path = "crates/jxvgpu-device" }
@@ -44,6 +52,10 @@ jxvgpu-tensor = { path = "crates/jxvgpu-tensor" }
 jxvgpu-ai = { path = "crates/jxvgpu-ai" }
 jxvgpu-monitor = { path = "crates/jxvgpu-monitor" }
 jxvgpu-runtime = { path = "crates/jxvgpu-runtime" }
+jxvgpu-dist-protocol = { path = "distributed/protocol" }
+jxvgpu-dist-transport = { path = "distributed/transport" }
+jxvgpu-dist-worker = { path = "distributed/worker" }
+jxvgpu-dist-coordinator = { path = "distributed/coordinator" }
 
 [profile.release]
 opt-level = 3
