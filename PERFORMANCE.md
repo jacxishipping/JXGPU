@@ -1,0 +1,60 @@
+# JX-VGPU Performance Baseline & Benchmarking Plan
+
+## 1. Honesty & Reproducibility Policy
+
+- **Never fabricate or extrapolate performance figures.**
+- Every published benchmark result MUST record:
+  1. CPU model, physical/logical core count, detected SIMD ISA set, cache hierarchy, and RAM capacity.
+  2. OS version, kernel version, compiler versions (`rustc`, MSVC/Clang/GCC), and build profile (`release` portable vs native).
+  3. Thread count, data type, exact workload dimensions, warm-up iterations, and measurement iterations.
+  4. Absolute latency / throughput (e.g., GFLOP/s, GB/s, tokens/sec) AND relative speedup against baselines.
+  5. Numerical accuracy (max absolute error / relative L2 error vs FP64 or FP32 scalar reference).
+- A CPU virtual compute implementation is NOT considered successful merely because it beats an unoptimized single-threaded scalar loop.
+
+## 2. Reference Host Hardware (Initial Development Baseline)
+
+Measured directly on the current development host during Phase 0:
+- **CPU**: Intel(R) Xeon(R) Platinum 8259CL @ 2.50GHz (4 physical cores, 8 logical processors)
+- **RAM**: ~31.54 GiB total visible host RAM
+- **OS**: Microsoft Windows Server 2025 Datacenter (`10.0.26100`, `x86_64`)
+- **Toolchains**: `rustc 1.100.1 (x86_64-pc-windows-msvc)`, MSVC `14.52.37025`
+
+*(Exact runtime-detected SIMD flags, cache sizes, and NUMA topology are reported live by `jxvgpu doctor`.)*
+
+## 3. Planned Benchmark Suite Matrix
+
+| Benchmark Category | Workload Sizes | Primary Metrics | Reference Baselines | Target Phase |
+| --- | --- | --- | --- | --- |
+| Vector Add / Mul / Dot (FP32) | 1K, 64K, 1M, 16M elems | GB/s, latency (us) | Scalar 1T, SIMD 1T, Parallel SIMD | Phases 2–3 |
+| Dense GEMM (FP32) | 128³, 512³, 1024³, 2048³, 4096×1024×4096 | GFLOP/s, efficiency vs peak | Naive 1T, Blocked MT, OpenBLAS / BLIS / oneDNN | Phases 3–4 |
+| Quantized GEMV / GEMM (`Q8_0`, `Q4_0`) | LLM decode (`M=1`) & prefill (`M=128..512`) | GFLOP/s, effective GB/s | Reference dequant+FP32, `llama.cpp` | Phase 5 |
+| Reduction / Softmax / RMSNorm / GELU | 1K, 32K, 128K | GB/s, max abs error | Scalar FP64 reference | Phases 3–4 |
+| Memory Allocator & Pool | 4KB, 1MB, 64MB alloc/free cycles | ns/op, fragmentation ratio | System `malloc`/aligned alloc | Phase 2 |
+| Scheduler Overhead | 1..100K micro-tasks | dispatch latency (ns), scaling | Direct call, Rayon baseline | Phase 2 |
+| End-to-End LLM Inference | Identical GGUF model, quant, ctx | prompt tok/s, gen tok/s, RSS | `llama.cpp` on identical host | Phase 5 |
+
+## 4. Dispatch Threshold Calibration Rules
+
+Multithreading adds wakeup and synchronization overhead. Before setting any parallel dispatch threshold `T_mt`, benchmarks MUST measure crossover points across small/medium/large inputs on target hardware so small kernels execute single-threaded with zero thread-pool penalty.
+
+## 5. Measured Phase 3 Baseline Results (2026-12-13)
+
+- **Host:** `Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz` (4 physical / 8 logical cores, SMT enabled, L1d=32 KiB, L2=1024 KiB, L3=36608 KiB)
+- **OS & Toolchain:** Windows Server 2025 Datacenter (`x86_64`), `rustc 1.100.1`, MSVC `19.52.37029.0`, `--release` profile (`ABI 0.2.0`)
+- **Command:** `cargo run --release -p jxvgpu-cli -- benchmark` and `cargo run --release -p jxvgpu-cli -- benchmark matmul --dim 512`
+
+| Workload | Dimensions | Backend | Threads | Mean Latency (us) | Throughput | Speedup vs Scalar 1T | Max Abs Error |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `vector_add_f32` | `N=1,048,576` (12 MiB) | Scalar (1T Reference) | 1 | 547.2 | 22.99 GB/s | 1.00x | `0.00e0` |
+| `vector_add_f32` | `N=1,048,576` (12 MiB) | AVX-512 (1T SIMD) | 1 | 587.0 | 21.44 GB/s | 0.93x (DRAM BW bound) | `0.00e0` |
+| `vector_add_f32` | `N=1,048,576` (12 MiB) | AVX-512 (8T Parallel) | 8 | 266.8 | **47.16 GB/s** | **2.05x** | `0.00e0` |
+| `matmul_f32` | `256×256×256` | Scalar Tiled (1T Reference) | 1 | 3529.9 | 9.51 GFLOP/s | 1.00x | `0.00e0` |
+| `matmul_f32` | `256×256×256` | AVX2+FMA Tiled (1T) | 1 | 3004.1 | 11.17 GFLOP/s | 1.18x | `2.38e-6` |
+| `matmul_f32` | `256×256×256` | AVX-512F Tiled (1T) | 1 | 2886.2 | 11.63 GFLOP/s | 1.22x | `2.38e-6` |
+| `matmul_f32` | `256×256×256` | AVX-512 Tiled (8T Parallel) | 8 | 865.6 | **38.76 GFLOP/s** | **4.08x** | `2.38e-6` |
+| `matmul_f32` | `512×512×512` | Scalar Tiled (1T Reference) | 1 | 33266.9 | 8.07 GFLOP/s | 1.00x | `0.00e0` |
+| `matmul_f32` | `512×512×512` | AVX2+FMA Tiled (1T) | 1 | 15772.6 | 17.02 GFLOP/s | 2.11x | `4.77e-6` |
+| `matmul_f32` | `512×512×512` | AVX-512F Tiled (1T) | 1 | 12429.1 | 21.60 GFLOP/s | 2.68x | `4.77e-6` |
+| `matmul_f32` | `512×512×512` | AVX-512 Tiled (8T Parallel) | 8 | 2887.6 | **92.96 GFLOP/s** | **11.52x** | `4.77e-6` |
+| `tensor_pipeline` | `[2, 128, 256]` (Batched MatMul + Broadcast Bias + RMSNorm) | Scalar Tensor (1T Reference) | 1 | 7265.7 | 4.62 GFLOP/s | 1.00x | `0.00e0` |
+| `tensor_pipeline` | `[2, 128, 256]` (Batched MatMul + Broadcast Bias + RMSNorm) | AVX-512 Tensor (8T Parallel) | 8 | 3267.9 | **10.27 GFLOP/s** | **2.22x** | `9.54e-7` |

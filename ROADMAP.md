@@ -1,0 +1,58 @@
+# JX-VGPU Development Roadmap
+
+JX-VGPU is executed in controlled, testable milestones. No phase is marked complete until its implementation compiles cleanly and passes its verification suite.
+
+## Phase 0 — Research and Architecture [COMPLETED]
+- [x] Repository & toolchain audit (Windows MSVC + Rust stable + CMake/Ninja)
+- [x] System architecture (`ARCHITECTURE.md`) & ADR-001
+- [x] CPU ISA capability matrix (`docs/architecture/cpu-capability-matrix.md`)
+- [x] Rust <-> C++20 C ABI specification (`docs/architecture/rust-cpp-c-abi.md`)
+- [x] Competitive math/inference library evaluation (`docs/architecture/competitive-analysis.md`)
+- [x] Security threat model (`SECURITY.md`)
+- [x] Performance baseline & benchmarking methodology (`PERFORMANCE.md`)
+- [x] Compatibility boundary matrix (`COMPATIBILITY.md`)
+
+## Phase 1 — Native Runtime Foundation [COMPLETED]
+- [x] Rust workspace (`jxvgpu-core`, `jxvgpu-device`, `jxvgpu-runtime`, `jxvgpu-cli`)
+- [x] C++20 kernel library (`cpp/`) + `CMakeLists.txt` + C ABI integration
+- [x] Module A: Real CPU, topology, SMT, SIMD, cache, NUMA, frequency, RAM & affinity detection
+- [x] Module B: Virtual Device Manager (`JX-VGPU-CPU-0`), context isolation, non-oversubscription resource quotas
+- [x] Configuration system & structured error handling
+- [x] CLI foundation (`jxvgpu --version`, `doctor`, `device list`, `device info`, `config show`)
+- [x] Unit, FFI boundary, and integration test suite
+
+## Phase 2 — Virtual Memory and Execution [COMPLETED]
+- [x] Module C (`jxvgpu-memory`): aligned host RAM allocator, slab memory pools, reference-counted buffers, `allocate`/`free`/`copy`/`fill`/`map`/`unmap`/`synchronize`, quotas, pressure & fragmentation tracking
+- [x] Module F (`jxvgpu-scheduler`): work-stealing executor, bounded command queues, priority, cancellation, timeouts, policies (`Throughput`, `Latency`, `Balanced`, `EnergyConscious`), affinity
+- [x] Baseline scalar compute kernels & queue synchronization tests
+
+## Phase 3 — CPU Acceleration [COMPLETED]
+- [x] Module E (`jxvgpu-kernels::simd`): runtime dispatcher, isolated C++20 translation units for AVX2+FMA, AVX-512, ARM NEON, and scalar fallback
+- [x] Module D: vector ops, dot product, reduction, cache-tiled GEMM, matrix transpose, softmax, ReLU, GELU, LayerNorm, RMSNorm, INT8 quantization/dequantization, tensor copy
+- [x] Workload-size dispatch threshold calibration & comparative benchmark suite (`jxvgpu benchmark`)
+
+## Phase 4 — Tensor Engine [COMPLETED]
+- [x] Module G (`jxvgpu-tensor`): `Tensor`, `Shape`, `Strides`, `DType` (FP32, FP16, BF16, INT8, INT4), contiguous/non-contiguous views, broadcasting, numerical accuracy tests
+- [x] CLI tensor pipeline benchmark (`jxvgpu benchmark tensor`) and `jxvgpu doctor` tensor verification
+
+## Phase 5 — AI Inference Backend
+- [ ] Module H (`jxvgpu-ai`): GGUF parser & architecture validator, RMSNorm, RoPE, attention, KV cache, quantized matmul, batch inference
+- [ ] Comparative benchmarks against `llama.cpp` on identical models/quantization/hardware
+- [ ] Optional JXAI adapter behind feature flag
+
+## Phase 6 — SDK, API, Monitoring & Full CLI
+- [ ] `jxvgpu-api`: versioned Rust SDK, full C ABI, C++ SDK, Python (PyO3) bindings
+- [ ] `jxvgpu-monitor`: live telemetry & terminal monitor (`jxvgpu monitor`)
+- [ ] Complete `jxvgpu benchmark *` and `config set` CLI commands
+
+## Phase 7 — Distributed CPU Computing
+- [ ] `distributed/`: Master Coordinator, Worker daemon, mTLS mutual auth, signed worker identities, allowlisted task protocol, coarse-grained workload partitioning, heartbeats & worker failure recovery
+
+## Phase 8 — Compatibility Expansion
+- [ ] Research & evaluate OpenCL interoperability, SPIR-V compute translation, and selected API compatibility layers without compromising core runtime stability
+
+## Phase 9 — Production Hardening
+- [ ] Security audit, ASan/UBSan/TSan CI, concurrency/stress/soak tests, cross-platform GitHub Actions, SBOM, signed artifacts
+
+## Phase 10 — Production Release
+- [ ] Windows installer, Linux packages, portable CLI, SDK packages, full documentation & verified upgrade/rollback paths

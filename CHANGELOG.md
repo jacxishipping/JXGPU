@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to JX-VGPU will be documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added — Phase 0 (Research & Architecture)
+- System architecture specification (`ARCHITECTURE.md`) and ADR-001 (`docs/architecture/adr-001-workspace-and-abi.md`).
+- CPU ISA capability matrix and runtime dispatch safety specification (`docs/architecture/cpu-capability-matrix.md`).
+- Rust <-> C++20 C11 ABI specification (`docs/architecture/rust-cpp-c-abi.md`).
+- Competitive math and AI inference library analysis (`docs/architecture/competitive-analysis.md`).
+- Phased engineering roadmap (`ROADMAP.md`), security threat model (`SECURITY.md`), performance baseline plan (`PERFORMANCE.md`), and compatibility matrix (`COMPATIBILITY.md`).
+
+### Added — Phase 1 (Native Runtime Foundation)
+- Rust workspace (`jxvgpu-core`, `jxvgpu-device`, `jxvgpu-runtime`, `jxvgpu-cli`) and C++20 kernel library (`cpp/` + `CMakeLists.txt`).
+- Module A (`jxvgpu-core::cpu`): live host CPU model/vendor, physical/logical core topology, SMT, runtime SIMD detection, cache hierarchy, frequency, NUMA topology, affinity, and System RAM detection on Windows and Linux.
+- Safe Rust C ABI bridge (`jxvgpu-core::ffi`) with version handshake and baseline C++20 scalar kernels (`vec_add_f32_scalar`, `dot_f32_scalar`).
+- Module B (`jxvgpu-device`): Virtual Device Manager (`JX-VGPU-CPU-0`), context isolation, health monitoring, and non-oversubscription CPU thread & host RAM resource quotas.
+- `jxvgpu` CLI supporting `--version`, `doctor [--json]`, `device list [--json]`, `device info [id] [--json]`, and `config show`.
+
+### Added — Phase 2 (Virtual Memory and Execution)
+- Module C (`jxvgpu-memory`): 64-byte and 4096-byte aligned host RAM `AlignedBlock` allocator, segregated power-of-two `MemoryPool`, reference-counted `DeviceBuffer` (`allocate`, `free`, `copy`, `fill`, `map`, `unmap`, `synchronize`), `TensorStorage`, `MemoryTracker`, and `MemoryPolicy` with quota and pressure management.
+- Module F (`jxvgpu-scheduler`): lock-free `WorkStealingRing`, 3-tier `PriorityWorkQueue` with backpressure, cooperative `CancellationToken`, execution timeouts, panic-isolated worker threads, core affinity pinning, and `CommandQueue`.
+
+### Added — Phase 3 (CPU Acceleration & Compute Kernels)
+- Module E (`jxvgpu-kernels::simd` + `cpp/kernels/`): isolated C++20 translation units for Scalar, AVX2+FMA (`/arch:AVX2` / `-mavx2 -mfma`), and AVX-512F (`/arch:AVX512` / `-mavx512f`), plus workload-size-aware `SimdDispatcher`.
+- Module D (`jxvgpu-kernels::kernels`): all 14 core compute kernels (vector add, vector mul, reduction, cache-blocked SIMD matmul, transpose, dot product, softmax, ReLU, GELU, LayerNorm, RMSNorm, INT8 quantization, INT8 dequantization, tensor copy).
+- CLI extensions: `jxvgpu memory status`, `jxvgpu kernel list`, `jxvgpu benchmark [vector|matmul]`.
+
+### Added — Phase 4 (Tensor Computation Engine)
+- Module G (`jxvgpu-tensor`): `Shape`, `Strides`, `TensorLayout`, `DType` (`F32`, `F16`, `BF16`, `I8`, `I4`), `TensorBackend` with explicit hardware vs software conversion reporting, zero-copy views (`transpose`, `slice_dim`, `broadcast_to`, `reshape`), NumPy-style broadcasting arithmetic, 2D & batched N-D `matmul`, axis reductions, `relu`, `gelu`, `softmax_last_dim`, `layer_norm`, and `rms_norm`.
+- CLI extension: `jxvgpu benchmark tensor` and `tensor_engine` health check in `jxvgpu doctor`.
