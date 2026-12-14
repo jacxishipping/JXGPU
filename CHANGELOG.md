@@ -50,3 +50,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `distributed/worker`: sandboxed remote CPU compute worker with mTLS+Ed25519 registration, capability advertisement, heartbeats, and allowlisted kernel execution.
 - `distributed/coordinator`: `ClusterCoordinator` with worker admission allowlists, audit logging, coarse-grained distributed MatMul partitioning, and automatic task reassignment when a worker disconnects mid-job.
 - CLI extensions: `jxvgpu server start`, `jxvgpu server status`, `jxvgpu worker status`.
+
+### Added — Phases 8 & 9 (Compatibility Research, Production Hardening & Release Packaging)
+- Phase 8 GPU compatibility research strategy (`docs/architecture/gpu-compatibility-strategy.md`).
+- High-concurrency memory pooling + parallel SIMD stress test suite (`crates/jxvgpu-runtime/tests/stress_concurrency.rs`).
+- Cross-platform GitHub Actions CI (`ubuntu-latest` + `windows-latest`, including Linux C++20 ASan/UBSan) and tagged release packaging workflows (`.github/workflows/ci.yml`, `release.yml`).
+- Portable release packaging scripts with SBOM (`Cargo.lock`) and SHA-256 checksum generation (`scripts/package-release.ps1`, `scripts/package-release.sh`).
+- Complete documentation set: `LICENSE` (MIT/Apache-2.0), `INSTALLATION.md`, `BENCHMARKING.md`, and `TROUBLESHOOTING.md`.

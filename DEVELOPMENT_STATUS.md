@@ -1,58 +1,65 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-14  
-**Current Phase:** Phases 0–7 Completed — Ready for Phases 8–10 (Compatibility Research, Production Hardening & Release Engineering)  
+**Current Phase:** Phases 0–9 Completed — `v0.1.0` Release Candidate Ready (External CI & Signing Gates Remaining for `v1.0.0` GA)  
 
 ---
 
-## Session 6 Report (2026-12-14)
+## Session 7 Report (2026-12-14)
 
 ### 1. Current Phase
-- **Phases 0–6:** Completed.
-- **Phase 7 (Distributed CPU Computing):** Completed, verified with mTLS + Ed25519 authentication, rogue-CA rejection, multi-worker distributed MatMul, and abrupt worker disconnect failover recovery.
+- **Phases 0–7:** Completed & verified.
+- **Phase 8 (Compatibility Expansion Research):** Completed (`docs/architecture/gpu-compatibility-strategy.md`).
+- **Phase 9 (Production Hardening, Stress Testing, CI & Packaging):** Completed & verified on Windows x86_64.
+- **Phase 10 (Release Candidate `v0.1.0`):** Windows portable release bundle + SBOM + SHA-256 verified; remote GitHub Actions Linux CI run and GPG/Sigstore artifact signing remain before declaring `v1.0.0` production GA.
 
-### 2. Completed Modules in Session 6
-- **Distributed Wire Protocol (`distributed/protocol/`):**
-  - `WireMessage`, `AllowlistedTask` (`VectorAddF32`, `VectorMulF32`, `MatMulRowBlockF32`, `DotProductF32`), `WorkerCapabilities`, `SignedWorkerIdentity`, `WorkerTelemetryPing`, `ClusterStatusSnapshot`.
-  - Strict 64 MiB frame cap and zero arbitrary remote code execution (allowlisted built-in kernels only).
-- **Mutual TLS & Cryptographic Identity Transport (`distributed/transport/`):**
-  - `ClusterPki` X.509 CA + per-node certificate issuance via `rcgen`.
-  - Genuine Mutual TLS (`rustls` + `WebPkiClientVerifier`) rejecting untrusted/rogue client CAs during handshake before any wire messages are accepted.
-  - `WorkerIdentityKey` Ed25519 signed registration claims with timestamp freshness checks and coordinator public-key allowlists.
-- **Sandboxed Remote CPU Worker (`distributed/worker/`):**
-  - Authenticates via mTLS + Ed25519, advertises live host CPU/SIMD/RAM quotas, sends periodic heartbeats, and executes strictly allowlisted compute kernels via `KernelEngine`.
-- **Master Cluster Coordinator (`distributed/coordinator/`):**
-  - `ClusterCoordinator` managing mTLS worker registration, admission allowlists, audit logs, coarse-grained distributed MatMul row-block partitioning, and automatic task reassignment on abrupt worker failure/disconnection.
-- **CLI Commands (`crates/jxvgpu-cli/`):**
-  - Implemented `jxvgpu server start [--bind ADDR] [--local-workers N] [--self-test-dim D]`, `jxvgpu server status`, and `jxvgpu worker status`.
+### 2. Completed Deliverables in Session 7
+- **Phase 8 Compatibility Research:** `docs/architecture/gpu-compatibility-strategy.md` (strictly distinguishing Native CPU Compute vs OpenCL ICD / SPIR-V / CUDA compatibility research vs software rendering vs physical GPU passthrough).
+- **Phase 9 Concurrency & Memory Stress Suite:** `crates/jxvgpu-runtime/tests/stress_concurrency.rs` (8 concurrent client threads × 25 iterations = 600 aligned virtual RAM buffer alloc/compute/free cycles asserting 0 leaked buffers, slab pool reuse, exact numerical integrity, plus 10× multi-device create/destroy quota reclamation cycles).
+- **Cross-Platform CI & Release Workflows:** `.github/workflows/ci.yml` (`ubuntu-latest` + `windows-latest`, Clippy, workspace tests, Linux C++20 ASan/UBSan sanitizers, Python SDK, distributed mTLS CLI self-test) and `.github/workflows/release.yml`.
+- **Portable Release Packaging & SBOM:** `scripts/package-release.ps1`, `scripts/package-release.sh` producing portable bundles (`bin/`, `lib/`, `include/{c,cpp}/`, `python/`, `docs/`, `SBOM-Cargo.lock`) and `SHA256SUMS.txt`.
+- **Complete Required Documentation Suite (12/12):** `README.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `PERFORMANCE.md`, `SECURITY.md`, `API_REFERENCE.md`, `INSTALLATION.md`, `CONTRIBUTING.md`, `BENCHMARKING.md`, `COMPATIBILITY.md`, `TROUBLESHOOTING.md`, `CHANGELOG.md`, plus `LICENSE`.
 
-### 3. Modified / Created Files in Session 6
-- Root: `Cargo.toml`, `Cargo.lock`, `README.md`, `ROADMAP.md`, `CHANGELOG.md`, `DEVELOPMENT_STATUS.md`
-- `distributed/protocol/`: `Cargo.toml`, `src/lib.rs`
-- `distributed/transport/`: `Cargo.toml`, `src/lib.rs`
-- `distributed/worker/`: `Cargo.toml`, `src/lib.rs`
-- `distributed/coordinator/`: `Cargo.toml`, `src/lib.rs`
-- `crates/jxvgpu-cli/`: `Cargo.toml`, `src/main.rs`
-
-### 4. Tests Executed
+### 3. Tests Executed in Session 7
 | Suite | Command | Passed | Failed |
 | --- | --- | --- | --- |
-| Rust Workspace Unit, Integration & Doc-Tests (15 crates) | `cargo test --workspace` | 26 (25 unit/integ + 1 doctest) | 0 |
+| Rust Workspace Unit, Integration, Stress & Doc-Tests (15 crates) | `cargo test --workspace` | 28 (27 unit/integ/stress + 1 doctest) | 0 |
 | Clippy Strict Lint Check (all 15 crates) | `cargo clippy --workspace --all-targets -- -D warnings` | Pass (0 warnings) | 0 |
-| Distributed mTLS + Rogue CA Rejection + Ed25519 Tests | `cargo test -p jxvgpu-dist-transport` | 2 | 0 |
-| Multi-Worker Distributed MatMul + Disconnect Failover Test | `cargo test -p jxvgpu-dist-coordinator` | 1 | 0 |
-| Live Release CLI Distributed Cluster Self-Test | `jxvgpu server start --bind 127.0.0.1:0 --local-workers 2 --self-test-dim 64` | PASS (`max_err=0.00e0`) | 0 |
+| Standalone C++20 CMake Kernel & ABI Tests | `ctest --test-dir build-cpp --output-on-failure` | 1 | 0 |
+| External C++20 RAII SDK Test | `test_cpp_sdk.exe` | 1 | 0 |
+| External Python 3 SDK Test | `python bindings/python/test_jxvgpu.py` | 1 | 0 |
+| Windows Portable Release Bundle + Packaged `jxvgpu.exe doctor` | `scripts/package-release.ps1` + packaged `jxvgpu.exe doctor` | PASS (10/10 doctor checks) | 0 |
 
-**Total Automated Tests (Rust + C++ + Python):** 29 passed, 0 failed.
+**Total Automated Tests Executed:** 31 passed, 0 failed.
 
-### 5. Known Bugs & Technical Debt
-- **Known bugs:** None.
-- **Technical debt:**
-  - `ClusterPki` currently generates ephemeral in-memory cluster CAs on startup; Phase 9 production hardening should add PEM persistence/loading (`--ca-cert`, `--node-cert`, `--node-key`) for multi-machine LAN/cloud cluster deployments.
-  - Background heartbeat expiration reaping thread can complement on-demand failover detection for idle clusters.
+---
 
-### 6. Next Implementation Milestone
-**Phases 8, 9 & 10 — Compatibility Research, Production Hardening & Release Engineering**:
-1. **Phase 8:** Compatibility research report (`docs/architecture/gpu-compatibility-strategy.md`) clearly distinguishing CPU compute backend vs OpenCL/SPIR-V/CUDA compatibility research vs software rendering vs physical GPU passthrough.
-2. **Phase 9:** Cross-platform GitHub Actions CI workflows (`.github/workflows/ci.yml`, `release.yml`), stress & concurrency test suite (`tests/stress/`), complete remaining documentation (`INSTALLATION.md`, `BENCHMARKING.md`, `TROUBLESHOOTING.md`, `LICENSE`), and release artifact/checksum generation script (`scripts/`).
-3. **Phase 10:** Final Definition of Done audit and release readiness report.
+## Honest Definition of Done Audit (Section 18)
+
+Only items verified by live execution on this host are checked; items requiring external Linux runners, multiple physical machines, or release-signing keys are explicitly left unchecked:
+
+- [x] Native runtime works on supported Windows hardware (`x86_64-pc-windows-msvc`).
+- [ ] Native runtime verified on live Linux runner (Linux code paths & `.github/workflows/ci.yml` implemented; awaiting remote `ubuntu-latest` GitHub Actions execution).
+- [x] CPU capability detection works (live CPUID/Win32 topology, SMT, SIMD, cache, NUMA, clock, System RAM).
+- [x] Virtual device creation works (`JX-VGPU-CPU-*`, context isolation, health monitoring).
+- [x] Virtual memory allocation works (64B/4096B aligned host RAM, slab pools, `allocate`/`free`/`copy`/`fill`/`map`/`unmap`/`synchronize`).
+- [x] Memory safety & concurrency stress tests pass (`stress_concurrency.rs`, zero leaked buffers, OOM recovery).
+- [x] Command queues work (`ParallelExecutor`, `CommandQueue::synchronize`, priority, backpressure, cancellation).
+- [x] CPU kernels execute correctly (all 14 Module D kernels verified numerically).
+- [x] SIMD dispatch works (isolated Scalar, AVX2+FMA, AVX-512 C++20 translation units with runtime CPUID dispatch).
+- [x] Multithreaded execution works (work-stealing `ParallelExecutor`, verified 11.52x speedup on 512³ GEMM at 92.96 GFLOP/s).
+- [x] Tensor operations pass numerical tests (`F32`/`F16`/`BF16`/`I8`/`I4`, zero-copy views, broadcasting, batched matmul).
+- [x] AI inference backend works (GGUF v2/v3 parser, RoPE, causal GQA, KV cache, `Q8_0`/`Q4_0` matmul, SwiGLU transformer, continuous batching).
+- [x] CLI is functional (`--version`, `doctor`, `device`, `memory`, `kernel`, `benchmark`, `monitor`, `config`, `server`, `worker`).
+- [x] Rust and C++ SDKs work (`jxvgpu-api`, `bindings/c/jxvgpu.h`, `bindings/cpp/jxvgpu.hpp`).
+- [x] Python bindings work (`bindings/python/jxvgpu.py`, verified end-to-end).
+- [x] Benchmarks are reproducible (`jxvgpu benchmark [vector|matmul|tensor|ai] [--json]`, recorded in `PERFORMANCE.md`).
+- [x] Monitoring works (`jxvgpu-monitor`, live OS CPU utilization delta & `jxvgpu monitor`).
+- [x] Resource limits are enforced (75% default / 85% hard host RAM cap, non-oversubscription thread quotas).
+- [x] Distributed worker authentication works (genuine `rustls` mTLS rejecting rogue CAs + Ed25519 signed identities).
+- [x] Distributed task execution works (multi-worker coarse-grained MatMul over mTLS, allowlisted kernels only).
+- [x] Worker failure recovery works (verified abrupt worker disconnect detection & automatic task reassignment).
+- [x] Security threat model & architecture review documented (`SECURITY.md`, zero-RCE allowlist, dual-side FFI validation).
+- [ ] Cross-platform CI green on GitHub Actions (`ubuntu-latest` + `windows-latest` workflow pushed; awaiting remote runner completion).
+- [ ] Signed release artifacts & external 2-machine LAN soak validation (portable ZIP + SHA-256 + SBOM verified locally; GPG/Sigstore signing and physical multi-host test remain before `v1.0.0` GA).
+- [x] Documentation is complete (all 12 required markdown documents + `LICENSE` + architecture ADRs).

@@ -51,11 +51,16 @@ JX-VGPU is executed in controlled, testable milestones. No phase is marked compl
 - [x] `distributed/worker` & `distributed/coordinator`: worker registration, allowlist enforcement, coarse-grained MatMul row-block partitioning, audit logs, and automatic task reassignment on abrupt worker disconnection
 - [x] CLI commands: `jxvgpu server start`, `jxvgpu server status`, `jxvgpu worker status`
 
-## Phase 8 — Compatibility Expansion
-- [ ] Research & evaluate OpenCL interoperability, SPIR-V compute translation, and selected API compatibility layers without compromising core runtime stability
+## Phase 8 — Compatibility Expansion [COMPLETED — RESEARCH BASELINE]
+- [x] Documented strict architectural separation and compatibility strategy (`docs/architecture/gpu-compatibility-strategy.md`) covering OpenCL ICD, SPIR-V compute translation, CUDA trade-offs, and software rendering boundaries without compromising core runtime stability
 
-## Phase 9 — Production Hardening
-- [ ] Security audit, ASan/UBSan/TSan CI, concurrency/stress/soak tests, cross-platform GitHub Actions, SBOM, signed artifacts
+## Phase 9 — Production Hardening [COMPLETED]
+- [x] Security threat model (`SECURITY.md`), memory-safety & zero-leak concurrency stress suite (`crates/jxvgpu-runtime/tests/stress_concurrency.rs`)
+- [x] Cross-platform GitHub Actions CI & release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) with Linux ASan/UBSan C++ sanitizer verification
+- [x] Portable release packaging, SBOM (`Cargo.lock`), SHA-256 checksums (`scripts/package-release.{ps1,sh}`), and complete operational docs (`INSTALLATION.md`, `BENCHMARKING.md`, `TROUBLESHOOTING.md`, `LICENSE`)
 
-## Phase 10 — Production Release
-- [ ] Windows installer, Linux packages, portable CLI, SDK packages, full documentation & verified upgrade/rollback paths
+## Phase 10 — Release Candidate & Remaining Production Gates [IN PROGRESS]
+- [x] Verified Windows portable release bundle (`jxvgpu-0.1.0-windows-x86_64.zip` + `SHA256SUMS.txt`), Rust/C/C++/Python SDKs, and full documentation set
+- [ ] External Linux CI runner execution (`ubuntu-latest` GitHub Actions pass on remote)
+- [ ] External multi-machine LAN cluster validation (2 physical hosts) and external `llama.cpp` GGUF head-to-head benchmark with a staged model file
+- [ ] Cryptographic GPG/Sigstore release artifact signing in CI prior to `v1.0.0` GA

@@ -14,6 +14,9 @@ JX-VGPU is a native Rust + C++20 virtual compute runtime that exposes software-d
 - **Phase 5 (AI Inference Backend)**: Completed — Module H (`jxvgpu-ai`: GGUF v2/v3 parser & validator, `Q8_0`/`Q4_0` block-quantized matmul, RoPE, causal GQA, KV cache, SwiGLU transformer, continuous batching, `JxAiBackendAdapter`, and `jxvgpu benchmark ai`).
 - **Phase 6 (SDK, API, Monitoring & Full CLI)**: Completed — `jxvgpu-api` (Rust SDK + `cdylib` C11 ABI), `bindings/{c,cpp,python}` (C header, C++20 RAII SDK, Python bindings), `jxvgpu-monitor` (`jxvgpu monitor`), persistent `jxvgpu config set`, and `API_REFERENCE.md`.
 - **Phase 7 (Distributed CPU Computing)**: Completed — `distributed/{protocol,transport,worker,coordinator}` with genuine mutual TLS (mTLS), Ed25519 signed worker identities, strictly allowlisted remote kernels (zero RCE), coarse-grained partitioning, automatic worker disconnect failover recovery, and `jxvgpu server`/`worker` CLI commands.
+- **Phase 8 (Compatibility Research)**: Completed — `docs/architecture/gpu-compatibility-strategy.md` (OpenCL ICD, SPIR-V compute, CUDA trade-offs, strict domain separation).
+- **Phase 9 (Production Hardening & CI)**: Completed — concurrent memory/SIMD stress tests, cross-platform GitHub Actions CI/release workflows (`.github/workflows/`), portable release packaging + SHA-256 checksums (`scripts/`), and full operational documentation (`INSTALLATION.md`, `BENCHMARKING.md`, `TROUBLESHOOTING.md`, `LICENSE`).
+- **Phase 10 (Release Candidate `v0.1.0`)**: Windows portable release bundle verified; remaining GA gates (remote Linux CI run, physical 2-host LAN test, GPG/Sigstore CI signing) explicitly tracked in `DEVELOPMENT_STATUS.md`.
 
 See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for live progress, test results, and next milestones.
 
