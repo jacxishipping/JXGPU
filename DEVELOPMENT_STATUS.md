@@ -1,60 +1,58 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-14  
-**Current Phase:** Phases 0, 1, 2, 3, 4, 5 & 6 Completed — Ready for Phase 7 (Distributed CPU Computing)  
+**Current Phase:** Phases 0–7 Completed — Ready for Phases 8–10 (Compatibility Research, Production Hardening & Release Engineering)  
 
 ---
 
-## Session 5 Report (2026-12-14)
+## Session 6 Report (2026-12-14)
 
 ### 1. Current Phase
-- **Phases 0–5:** Completed.
-- **Phase 6 (SDK, API, Monitoring & Full CLI):** Completed, verified across Rust, C, C++20, Python, and CLI, and pushed to `origin/main`.
+- **Phases 0–6:** Completed.
+- **Phase 7 (Distributed CPU Computing):** Completed, verified with mTLS + Ed25519 authentication, rogue-CA rejection, multi-worker distributed MatMul, and abrupt worker disconnect failover recovery.
 
-### 2. Completed Modules in Session 5
-- **Monitoring & Diagnostics (`crates/jxvgpu-monitor/`):**
-  - Live OS CPU time sampling (`GetSystemTimes` on Windows, `/proc/stat` on Linux) computing measured CPU utilization deltas; honestly reports unavailable sensors (`Thermal : unavailable` on Windows Server VM).
-  - Atomic `KernelTelemetryCounters`, `DeviceTelemetry`, `TelemetrySnapshot`, `TelemetryCollector`, and terminal frame formatter.
-- **Versioned Public SDK & C ABI (`crates/jxvgpu-api/`):**
-  - Rust SDK (`JxVgpu`, `VirtualDeviceHandle`, `VirtualCommandQueue`, `ComputeKernel`) with semantic versioning (`0.1.0`) and compile-tested doc examples.
-  - Exported C11 ABI (`cdylib`: `jxvgpu_api.dll` / `.so` / `.dylib`) with panic-safe `extern "C"` wrappers (`jxvgpu_sdk_version`, `jxvgpu_discover_host_json`, device, buffer, and command queue operations).
-- **External Language Bindings (`bindings/`):**
-  - `bindings/c/jxvgpu.h`: Public C11 SDK header.
-  - `bindings/cpp/jxvgpu.hpp` & `test_cpp_sdk.cpp`: Header-only C++20 RAII SDK (`jxvgpu::Device`, `jxvgpu::Buffer`, `jxvgpu::CommandQueue`) compiled with MSVC `/std:c++20 /W4 /WX` and verified end-to-end.
-  - `bindings/python/jxvgpu.py` & `test_jxvgpu.py`: Zero-dependency Python 3 bindings verified end-to-end against `jxvgpu_api.dll`.
-- **CLI & Persistent Configuration (`crates/jxvgpu-core/`, `crates/jxvgpu-runtime/`, `crates/jxvgpu-cli/`):**
-  - Added `jxvgpu monitor [--samples N] [--interval-ms MS] [--json]`.
-  - Added validated persistent configuration (`RuntimeConfig::{load_from_path, save_to_path, set_key}`) and `jxvgpu config set <KEY> <VALUE>`.
-- **Documentation:** Created [API_REFERENCE.md](API_REFERENCE.md).
+### 2. Completed Modules in Session 6
+- **Distributed Wire Protocol (`distributed/protocol/`):**
+  - `WireMessage`, `AllowlistedTask` (`VectorAddF32`, `VectorMulF32`, `MatMulRowBlockF32`, `DotProductF32`), `WorkerCapabilities`, `SignedWorkerIdentity`, `WorkerTelemetryPing`, `ClusterStatusSnapshot`.
+  - Strict 64 MiB frame cap and zero arbitrary remote code execution (allowlisted built-in kernels only).
+- **Mutual TLS & Cryptographic Identity Transport (`distributed/transport/`):**
+  - `ClusterPki` X.509 CA + per-node certificate issuance via `rcgen`.
+  - Genuine Mutual TLS (`rustls` + `WebPkiClientVerifier`) rejecting untrusted/rogue client CAs during handshake before any wire messages are accepted.
+  - `WorkerIdentityKey` Ed25519 signed registration claims with timestamp freshness checks and coordinator public-key allowlists.
+- **Sandboxed Remote CPU Worker (`distributed/worker/`):**
+  - Authenticates via mTLS + Ed25519, advertises live host CPU/SIMD/RAM quotas, sends periodic heartbeats, and executes strictly allowlisted compute kernels via `KernelEngine`.
+- **Master Cluster Coordinator (`distributed/coordinator/`):**
+  - `ClusterCoordinator` managing mTLS worker registration, admission allowlists, audit logs, coarse-grained distributed MatMul row-block partitioning, and automatic task reassignment on abrupt worker failure/disconnection.
+- **CLI Commands (`crates/jxvgpu-cli/`):**
+  - Implemented `jxvgpu server start [--bind ADDR] [--local-workers N] [--self-test-dim D]`, `jxvgpu server status`, and `jxvgpu worker status`.
 
-### 3. Modified / Created Files in Session 5
-- Root: `Cargo.toml`, `Cargo.lock`, `API_REFERENCE.md`, `README.md`, `ROADMAP.md`, `CHANGELOG.md`, `DEVELOPMENT_STATUS.md`
-- `crates/jxvgpu-monitor/`: `Cargo.toml`, `src/lib.rs`
-- `crates/jxvgpu-api/`: `Cargo.toml`, `src/{lib.rs, c_abi.rs}`
-- `bindings/`: `c/jxvgpu.h`, `cpp/{jxvgpu.hpp, test_cpp_sdk.cpp}`, `python/{jxvgpu.py, test_jxvgpu.py}`
-- `crates/jxvgpu-core/`: `Cargo.toml`, `src/config.rs`
-- `crates/jxvgpu-runtime/`: `Cargo.toml`, `src/lib.rs`
+### 3. Modified / Created Files in Session 6
+- Root: `Cargo.toml`, `Cargo.lock`, `README.md`, `ROADMAP.md`, `CHANGELOG.md`, `DEVELOPMENT_STATUS.md`
+- `distributed/protocol/`: `Cargo.toml`, `src/lib.rs`
+- `distributed/transport/`: `Cargo.toml`, `src/lib.rs`
+- `distributed/worker/`: `Cargo.toml`, `src/lib.rs`
+- `distributed/coordinator/`: `Cargo.toml`, `src/lib.rs`
 - `crates/jxvgpu-cli/`: `Cargo.toml`, `src/main.rs`
 
 ### 4. Tests Executed
 | Suite | Command | Passed | Failed |
 | --- | --- | --- | --- |
-| Rust Workspace Unit, Integration & Doc-Tests (11 crates) | `cargo test --workspace` | 22 (21 unit/integ + 1 doctest) | 0 |
-| Clippy Strict Lint Check | `cargo clippy --workspace --all-targets -- -D warnings` | Pass (0 warnings) | 0 |
-| C++20 Native Kernel C ABI Tests | `ctest --test-dir build-cpp --output-on-failure` | 1 | 0 |
-| C++20 External RAII SDK Test (MSVC `/std:c++20 /W4 /WX`) | `cl ... bindings/cpp/test_cpp_sdk.cpp target/release/jxvgpu_api.dll.lib && test_cpp_sdk.exe` | 1 | 0 |
-| Python 3 SDK End-to-End Test (`vec_add` + `matmul`) | `python bindings/python/test_jxvgpu.py` | 1 | 0 |
-| Live CLI Verification (`monitor`, `config set`, `config show`) | `jxvgpu monitor --samples 2`, `jxvgpu config set/show` | All exit 0 | 0 |
+| Rust Workspace Unit, Integration & Doc-Tests (15 crates) | `cargo test --workspace` | 26 (25 unit/integ + 1 doctest) | 0 |
+| Clippy Strict Lint Check (all 15 crates) | `cargo clippy --workspace --all-targets -- -D warnings` | Pass (0 warnings) | 0 |
+| Distributed mTLS + Rogue CA Rejection + Ed25519 Tests | `cargo test -p jxvgpu-dist-transport` | 2 | 0 |
+| Multi-Worker Distributed MatMul + Disconnect Failover Test | `cargo test -p jxvgpu-dist-coordinator` | 1 | 0 |
+| Live Release CLI Distributed Cluster Self-Test | `jxvgpu server start --bind 127.0.0.1:0 --local-workers 2 --self-test-dim 64` | PASS (`max_err=0.00e0`) | 0 |
 
-**Total Automated Tests:** 25 passed, 0 failed.
+**Total Automated Tests (Rust + C++ + Python):** 29 passed, 0 failed.
 
 ### 5. Known Bugs & Technical Debt
 - **Known bugs:** None.
-- **Technical debt:** Python bindings currently load the native C ABI via `ctypes` for zero-build-dependency portability on Python 3.15; an optional PyO3/maturin wheel wrapper can be added alongside it in Phase 10 packaging if direct NumPy buffer-protocol zero-copy is required.
+- **Technical debt:**
+  - `ClusterPki` currently generates ephemeral in-memory cluster CAs on startup; Phase 9 production hardening should add PEM persistence/loading (`--ca-cert`, `--node-cert`, `--node-key`) for multi-machine LAN/cloud cluster deployments.
+  - Background heartbeat expiration reaping thread can complement on-demand failover detection for idle clusters.
 
 ### 6. Next Implementation Milestone
-**Phase 7 — Distributed CPU Computing (`distributed/`)**:
-1. Implement `distributed/protocol` (explicit serialized task envelopes, allowlisted kernel IDs — zero arbitrary remote code execution — worker capability advertisement, heartbeats).
-2. Implement `distributed/transport` (TLS/mTLS authenticated transport & signed worker identity tokens).
-3. Implement `distributed/coordinator` and `distributed/worker` (worker registration, health checks, coarse-grained workload partitioning, result collection, and automatic worker disconnection recovery).
-4. Wire `jxvgpu server start`, `jxvgpu server status`, and `jxvgpu worker status` CLI commands and multi-node fault-tolerance integration tests.
+**Phases 8, 9 & 10 — Compatibility Research, Production Hardening & Release Engineering**:
+1. **Phase 8:** Compatibility research report (`docs/architecture/gpu-compatibility-strategy.md`) clearly distinguishing CPU compute backend vs OpenCL/SPIR-V/CUDA compatibility research vs software rendering vs physical GPU passthrough.
+2. **Phase 9:** Cross-platform GitHub Actions CI workflows (`.github/workflows/ci.yml`, `release.yml`), stress & concurrency test suite (`tests/stress/`), complete remaining documentation (`INSTALLATION.md`, `BENCHMARKING.md`, `TROUBLESHOOTING.md`, `LICENSE`), and release artifact/checksum generation script (`scripts/`).
+3. **Phase 10:** Final Definition of Done audit and release readiness report.

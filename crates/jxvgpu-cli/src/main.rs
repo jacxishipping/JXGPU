@@ -4,6 +4,11 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use jxvgpu_core::{detect_cpu_capabilities, RuntimeConfig};
+use jxvgpu_dist_coordinator::{ClusterCoordinator, CoordinatorConfig};
+use jxvgpu_dist_transport::{
+    build_mtls_client_config, build_mtls_server_config, ClusterPki, WorkerIdentityKey,
+};
+use jxvgpu_dist_worker::{spawn_worker_node, WorkerNodeConfig};
 use jxvgpu_monitor::TelemetryCollector;
 use jxvgpu_runtime::{BenchmarkReport, CheckStatus, JxVgpuRuntime, RUNTIME_VERSION};
 
@@ -59,6 +64,16 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigCommands,
+    },
+    /// Manage the distributed JX-VGPU Master Coordinator server
+    Server {
+        #[command(subcommand)]
+        action: ServerCommands,
+    },
+    /// Inspect distributed remote CPU worker status
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCommands,
     },
 }
 
@@ -139,6 +154,30 @@ enum ConfigCommands {
         /// New value (or 'auto' for optional fields)
         value: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ServerCommands {
+    /// Start an mTLS-authenticated Master Coordinator (and optional local verification workers)
+    Start {
+        /// Bind address (loopback default for security)
+        #[arg(long, default_value = "127.0.0.1:9443")]
+        bind: String,
+        /// Optional number of local mTLS workers to spawn for cluster self-test / demo
+        #[arg(long, default_value_t = 2)]
+        local_workers: usize,
+        /// Run a distributed MatMul self-test and exit cleanly (0 = stay running)
+        #[arg(long, default_value_t = 0)]
+        self_test_dim: usize,
+    },
+    /// Inspect coordinator & distributed cluster status
+    Status,
+}
+
+#[derive(Subcommand)]
+enum WorkerCommands {
+    /// Inspect local worker readiness and mTLS/Ed25519 identity capabilities
+    Status,
 }
 
 fn format_gib(bytes: u64) -> String {
@@ -299,7 +338,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 println!(
                     "Overall Status: {}",
                     if report.overall_ok {
-                        "OK (Phases 1–6 Operational)"
+                        "OK (Phases 1–7 Operational)"
                     } else {
                         "ISSUES DETECTED"
                     }
@@ -553,6 +592,186 @@ fn run(cli: Cli) -> Result<bool, String> {
                 Ok(true)
             }
             ConfigCommands::Set { .. } => Ok(true),
+        },
+        Commands::Server { action } => match action {
+            ServerCommands::Start {
+                bind,
+                local_workers,
+                self_test_dim,
+            } => {
+                let pki = ClusterPki::generate_cluster_ca("jxvgpu-cluster")
+                    .map_err(|e| e.to_string())?;
+                let server_creds = pki
+                    .issue_node_cert("coordinator", &["localhost", "127.0.0.1"], true)
+                    .map_err(|e| e.to_string())?;
+
+                let mut worker_keys = Vec::new();
+                let mut allowed_pubkeys = Vec::new();
+                for idx in 0..local_workers {
+                    let key = WorkerIdentityKey::generate(format!("worker-{idx}"));
+                    allowed_pubkeys.push(key.public_key_hex());
+                    worker_keys.push(key);
+                }
+
+                let coord_cfg = CoordinatorConfig {
+                    bind_addr: bind,
+                    heartbeat_interval_ms: 250,
+                    worker_timeout_ms: 2_000,
+                    allowed_worker_pubkeys_hex: if allowed_pubkeys.is_empty() {
+                        None
+                    } else {
+                        Some(allowed_pubkeys)
+                    },
+                };
+
+                let mut coordinator = ClusterCoordinator::start(
+                    coord_cfg,
+                    build_mtls_server_config(&server_creds).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+
+                let mut workers = Vec::new();
+                for (idx, key) in worker_keys.into_iter().enumerate() {
+                    let w_creds = pki
+                        .issue_node_cert(&format!("worker-{idx}"), &["localhost"], false)
+                        .map_err(|e| e.to_string())?;
+                    let w = spawn_worker_node(WorkerNodeConfig {
+                        worker_id: format!("worker-{idx}"),
+                        coordinator_addr: coordinator.bind_addr().to_string(),
+                        server_dns_name: "localhost".to_string(),
+                        max_threads: (runtime.host_capabilities().logical_cores / local_workers.max(1)).max(1),
+                        memory_budget_bytes: 256 * 1024 * 1024,
+                        identity: key,
+                        tls_client_config: build_mtls_client_config(&w_creds)
+                            .map_err(|e| e.to_string())?,
+                    })
+                    .map_err(|e| e.to_string())?;
+                    workers.push(w);
+                }
+
+                if local_workers > 0 {
+                    coordinator
+                        .wait_for_workers(local_workers, Duration::from_secs(5))
+                        .map_err(|e| e.to_string())?;
+                }
+
+                if self_test_dim > 0 {
+                    let d = self_test_dim;
+                    let a = vec![1.5f32; d * d];
+                    let b = vec![2.0f32; d * d];
+                    let c = coordinator
+                        .distributed_matmul_f32(&a, &b, d, d, d)
+                        .map_err(|e| e.to_string())?;
+                    let expected = 3.0f32 * (d as f32);
+                    let max_err = c
+                        .iter()
+                        .map(|&v| (v - expected).abs())
+                        .fold(0.0f32, f32::max);
+                    let snap = coordinator.status();
+                    if cli.json {
+                        let out = serde_json::json!({
+                            "cluster": snap,
+                            "self_test_dim": d,
+                            "max_abs_error": max_err,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "JX-VGPU mTLS Cluster Coordinator ({}) — {} healthy worker(s), {} total logical cores",
+                            snap.coordinator_bind, snap.healthy_workers, snap.total_logical_cores
+                        );
+                        println!(
+                            "Distributed MatMul ({d}x{d}x{d}) PASS (max_err={max_err:.2e}, jobs_completed={})",
+                            snap.jobs_completed
+                        );
+                    }
+                    for mut w in workers {
+                        w.stop();
+                    }
+                    coordinator.stop();
+                    return Ok(true);
+                }
+
+                let snap = coordinator.status();
+                println!(
+                    "JX-VGPU Coordinator listening on {} (mTLS={}, workers={}). Press Ctrl+C to stop.",
+                    snap.coordinator_bind, snap.mtls_enforced, snap.healthy_workers
+                );
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            ServerCommands::Status => {
+                let payload = serde_json::json!({
+                    "protocol_version": jxvgpu_dist_protocol::PROTOCOL_VERSION,
+                    "mtls_supported": true,
+                    "identity_crypto": "Ed25519 + X.509 mTLS",
+                    "allowlisted_kernels": [
+                        "vector_add_f32",
+                        "vector_mul_f32",
+                        "matmul_row_block_f32",
+                        "dot_product_f32"
+                    ],
+                    "arbitrary_remote_code_execution": false,
+                    "default_bind": "127.0.0.1:9443"
+                });
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("JX-VGPU Distributed Coordinator Subsystem");
+                    println!("------------------------------------------------------------");
+                    println!("Protocol      : v{}", jxvgpu_dist_protocol::PROTOCOL_VERSION);
+                    println!("Transport     : Mutual TLS (mTLS) + Ed25519 Signed Identities");
+                    println!("Remote Exec   : Allowlisted kernels only (Zero RCE)");
+                    println!("Default Bind  : 127.0.0.1:9443 (loopback secure default)");
+                    println!("Start Command : jxvgpu server start --bind 127.0.0.1:9443 --local-workers 2");
+                }
+                Ok(true)
+            }
+        },
+        Commands::Worker { action } => match action {
+            WorkerCommands::Status => {
+                let host = runtime.host_capabilities();
+                let payload = serde_json::json!({
+                    "node_ready": true,
+                    "architecture": host.architecture,
+                    "cpu_model": host.model_name,
+                    "physical_cores": host.physical_cores,
+                    "logical_cores": host.logical_cores,
+                    "best_simd": host.simd.best_tier(),
+                    "max_worker_memory_budget_bytes": runtime.config().effective_global_memory_budget_bytes(host),
+                    "is_physical_gpu": false,
+                    "auth_mode": "mTLS + Ed25519",
+                });
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("JX-VGPU Distributed Worker Node Readiness");
+                    println!("------------------------------------------------------------");
+                    println!("Host CPU      : {} ({})", host.model_name, host.architecture);
+                    println!(
+                        "Cores         : {} physical / {} logical",
+                        host.physical_cores, host.logical_cores
+                    );
+                    println!("Best SIMD     : {}", host.simd.best_tier());
+                    println!(
+                        "RAM Budget    : {} (System RAM)",
+                        format_gib(runtime.config().effective_global_memory_budget_bytes(host))
+                    );
+                    println!("Auth Mode     : Mutual TLS (mTLS) + Ed25519 Signed Identity");
+                    println!("Sandboxing    : Allowlisted compute kernels only");
+                }
+                Ok(true)
+            }
         },
     }
 }

@@ -43,3 +43,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - External language bindings: C11 header (`bindings/c/jxvgpu.h`), C++20 RAII SDK (`bindings/cpp/jxvgpu.hpp`), and Python 3 SDK (`bindings/python/jxvgpu.py`) with live verification tests.
 - CLI extensions: `jxvgpu monitor [--samples N] [--interval-ms MS] [--json]` and persistent validated `jxvgpu config set <KEY> <VALUE>`.
 - Complete `API_REFERENCE.md`.
+
+### Added — Phase 7 (Distributed CPU Computing)
+- `distributed/protocol`: versioned framed wire protocol (`WireMessage`, `AllowlistedTask`, `WorkerCapabilities`, `ClusterStatusSnapshot`) with 64 MiB frame cap and zero arbitrary remote code execution.
+- `distributed/transport`: `ClusterPki` X.509 CA + mutual TLS (`rustls` + `WebPkiClientVerifier`), `WorkerIdentityKey` Ed25519 registration signatures, and framed mTLS I/O.
+- `distributed/worker`: sandboxed remote CPU compute worker with mTLS+Ed25519 registration, capability advertisement, heartbeats, and allowlisted kernel execution.
+- `distributed/coordinator`: `ClusterCoordinator` with worker admission allowlists, audit logging, coarse-grained distributed MatMul partitioning, and automatic task reassignment when a worker disconnects mid-job.
+- CLI extensions: `jxvgpu server start`, `jxvgpu server status`, `jxvgpu worker status`.

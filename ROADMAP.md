@@ -45,8 +45,11 @@ JX-VGPU is executed in controlled, testable milestones. No phase is marked compl
 - [x] `jxvgpu-monitor`: real-time OS CPU utilization, RAM, worker pool, queue depth, and kernel telemetry + terminal monitor (`jxvgpu monitor`)
 - [x] Complete `jxvgpu benchmark [vector|matmul|tensor|ai]`, persistent `jxvgpu config set`, and `API_REFERENCE.md`
 
-## Phase 7 — Distributed CPU Computing
-- [ ] `distributed/`: Master Coordinator, Worker daemon, mTLS mutual auth, signed worker identities, allowlisted task protocol, coarse-grained workload partitioning, heartbeats & worker failure recovery
+## Phase 7 — Distributed CPU Computing [COMPLETED]
+- [x] `distributed/protocol`: versioned framed wire protocol, strictly allowlisted remote compute kernels (zero RCE), hardware capability advertisement, heartbeats, cluster status snapshots
+- [x] `distributed/transport`: mutual TLS (`rustls` + `rcgen` Cluster CA + `WebPkiClientVerifier`) and Ed25519 signed worker identity verification
+- [x] `distributed/worker` & `distributed/coordinator`: worker registration, allowlist enforcement, coarse-grained MatMul row-block partitioning, audit logs, and automatic task reassignment on abrupt worker disconnection
+- [x] CLI commands: `jxvgpu server start`, `jxvgpu server status`, `jxvgpu worker status`
 
 ## Phase 8 — Compatibility Expansion
 - [ ] Research & evaluate OpenCL interoperability, SPIR-V compute translation, and selected API compatibility layers without compromising core runtime stability

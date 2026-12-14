@@ -13,6 +13,7 @@ JX-VGPU is a native Rust + C++20 virtual compute runtime that exposes software-d
 - **Phase 4 (Tensor Computation Engine)**: Completed — Module G (`jxvgpu-tensor`: N-D `Tensor`, `Shape`, `Strides`, `TensorLayout`, `DType` `F32`/`F16`/`BF16`/`I8`/`I4`, zero-copy transpose/slice/broadcast views, batched matmul, reductions, activations, normalizations, and `jxvgpu benchmark tensor`).
 - **Phase 5 (AI Inference Backend)**: Completed — Module H (`jxvgpu-ai`: GGUF v2/v3 parser & validator, `Q8_0`/`Q4_0` block-quantized matmul, RoPE, causal GQA, KV cache, SwiGLU transformer, continuous batching, `JxAiBackendAdapter`, and `jxvgpu benchmark ai`).
 - **Phase 6 (SDK, API, Monitoring & Full CLI)**: Completed — `jxvgpu-api` (Rust SDK + `cdylib` C11 ABI), `bindings/{c,cpp,python}` (C header, C++20 RAII SDK, Python bindings), `jxvgpu-monitor` (`jxvgpu monitor`), persistent `jxvgpu config set`, and `API_REFERENCE.md`.
+- **Phase 7 (Distributed CPU Computing)**: Completed — `distributed/{protocol,transport,worker,coordinator}` with genuine mutual TLS (mTLS), Ed25519 signed worker identities, strictly allowlisted remote kernels (zero RCE), coarse-grained partitioning, automatic worker disconnect failover recovery, and `jxvgpu server`/`worker` CLI commands.
 
 See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for live progress, test results, and next milestones.
 
@@ -49,6 +50,11 @@ JXGPU/
 │   ├── c/                      # Public C11 ABI header (`jxvgpu.h`)
 │   ├── cpp/                    # C++20 RAII SDK (`jxvgpu.hpp`) + standalone test
 │   └── python/                 # Python 3 bindings (`jxvgpu.py`) + test suite
+├── distributed/
+│   ├── protocol/               # Versioned allowlisted task & wire protocol
+│   ├── transport/              # Mutual TLS (mTLS) + Ed25519 signed worker identities
+│   ├── worker/                 # Sandboxed remote CPU worker daemon
+│   └── coordinator/            # Cluster coordinator, partitioning & failover recovery
 └── docs/
     └── architecture/           # ADRs, ISA matrix, C ABI spec, competitive analysis
 ```
