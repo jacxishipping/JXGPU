@@ -1,0 +1,322 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use jxvgpu_core::{JxError, JxResult};
+
+use crate::policy::{SchedulerConfig, SchedulingPolicy};
+use crate::task::{
+    CancellationToken, QueuedTask, TaskHandle, TaskId, TaskPriority, TaskReceipt,
+};
+use crate::work_queue::PriorityWorkQueue;
+use crate::work_stealing::WorkStealingRing;
+use crate::worker::{spawn_worker_thread, SharedWorkerContext};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutorMetrics {
+    pub policy: SchedulingPolicy,
+    pub num_workers: usize,
+    pub active_workers: usize,
+    pub queue_depth: usize,
+    pub max_queue_depth: usize,
+    pub completed_tasks: u64,
+    pub failed_tasks: u64,
+    pub cancelled_tasks: u64,
+}
+
+/// Multithreaded work-stealing execution engine for a virtual compute device.
+pub struct ParallelExecutor {
+    shared: Arc<SharedWorkerContext>,
+    next_task_id: AtomicU64,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for ParallelExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParallelExecutor")
+            .field("metrics", &self.metrics())
+            .finish()
+    }
+}
+
+impl ParallelExecutor {
+    pub fn new(config: SchedulerConfig) -> Self {
+        let num_workers = config.num_workers.max(1);
+        let priority_queue = Arc::new(PriorityWorkQueue::new(config.max_queue_depth));
+        let (steal_ring, local_deques) = WorkStealingRing::new(num_workers);
+
+        let shared = Arc::new(SharedWorkerContext {
+            config,
+            priority_queue,
+            steal_ring,
+            shutdown: AtomicBool::new(false),
+            active_workers: AtomicUsize::new(0),
+            completed_tasks: AtomicU64::new(0),
+            failed_tasks: AtomicU64::new(0),
+            cancelled_tasks: AtomicU64::new(0),
+        });
+
+        let mut handles = Vec::with_capacity(num_workers);
+        for (idx, deque) in local_deques.into_iter().enumerate() {
+            handles.push(spawn_worker_thread(idx, deque, Arc::clone(&shared)));
+        }
+
+        Self {
+            shared,
+            next_task_id: AtomicU64::new(1),
+            workers: Mutex::new(handles),
+        }
+    }
+
+    pub fn num_workers(&self) -> usize {
+        self.shared.config.num_workers
+    }
+
+    /// Submits an asynchronous compute job with priority and optional timeout.
+    pub fn submit<F>(
+        &self,
+        name: impl Into<String>,
+        priority: TaskPriority,
+        timeout: Option<Duration>,
+        job: F,
+    ) -> JxResult<TaskHandle>
+    where
+        F: FnOnce(&CancellationToken) -> JxResult<()> + Send + 'static,
+    {
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            return Err(JxError::Device("executor is shutting down".into()));
+        }
+
+        let id: TaskId = self.next_task_id.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        let handle = TaskHandle::new(id, token);
+        let effective_timeout = timeout.or(self.shared.config.default_timeout);
+
+        let task = QueuedTask {
+            id,
+            name: name.into(),
+            priority,
+            enqueued_at: Instant::now(),
+            timeout: effective_timeout,
+            handle: handle.clone(),
+            job: Box::new(job),
+        };
+
+        // Normal priority tasks can use the lock-free work-stealing injector when queue has headroom;
+        // High/Low priority tasks use the strict priority queue.
+        if priority == TaskPriority::Normal
+            && self.shared.priority_queue.depth() < self.shared.priority_queue.max_depth()
+        {
+            self.shared.steal_ring.push_global(task);
+            self.shared.priority_queue.notify_all();
+        } else {
+            self.shared.priority_queue.push(task)?;
+        }
+
+        Ok(handle)
+    }
+
+    /// Partitions `[0..total_items)` into `chunk_size` ranges and executes `body(start, end)`
+    /// in parallel across worker threads, waiting for all chunks to complete.
+    pub fn parallel_for<F>(&self, total_items: usize, chunk_size: usize, body: F) -> JxResult<()>
+    where
+        F: Fn(usize, usize) -> JxResult<()> + Send + Sync + 'static,
+    {
+        if total_items == 0 {
+            return Ok(());
+        }
+        let step = chunk_size.max(1);
+        let num_chunks = total_items.div_ceil(step);
+
+        if num_chunks == 1 || self.num_workers() <= 1 {
+            return body(0, total_items);
+        }
+
+        let shared_body = Arc::new(body);
+        let mut handles = Vec::with_capacity(num_chunks);
+
+        for chunk_idx in 0..num_chunks {
+            let start = chunk_idx * step;
+            let end = (start + step).min(total_items);
+            let f = Arc::clone(&shared_body);
+            let h = self.submit(
+                format!("parallel_chunk_{chunk_idx}"),
+                TaskPriority::Normal,
+                None,
+                move |token| {
+                    if token.is_cancelled() {
+                        return Ok(());
+                    }
+                    f(start, end)
+                },
+            )?;
+            handles.push(h);
+        }
+
+        let mut first_err: Option<JxError> = None;
+        for h in handles {
+            if let Err(e) = h.wait() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn create_command_queue(&self, executor: &Arc<Self>) -> CommandQueue {
+        CommandQueue {
+            executor: Arc::clone(executor),
+            in_flight: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn metrics(&self) -> ExecutorMetrics {
+        ExecutorMetrics {
+            policy: self.shared.config.policy,
+            num_workers: self.shared.config.num_workers,
+            active_workers: self.shared.active_workers.load(Ordering::Relaxed),
+            queue_depth: self.shared.priority_queue.depth(),
+            max_queue_depth: self.shared.priority_queue.max_depth(),
+            completed_tasks: self.shared.completed_tasks.load(Ordering::Relaxed),
+            failed_tasks: self.shared.failed_tasks.load(Ordering::Relaxed),
+            cancelled_tasks: self.shared.cancelled_tasks.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if self
+            .shared
+            .shutdown
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.shared.priority_queue.notify_all();
+            if let Ok(mut guard) = self.workers.lock() {
+                for handle in guard.drain(..) {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ParallelExecutor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Ordered command queue recording submitted tasks and synchronizing their completion.
+pub struct CommandQueue {
+    executor: Arc<ParallelExecutor>,
+    in_flight: Mutex<Vec<TaskHandle>>,
+}
+
+impl CommandQueue {
+    pub fn enqueue<F>(&self, name: impl Into<String>, job: F) -> JxResult<TaskHandle>
+    where
+        F: FnOnce(&CancellationToken) -> JxResult<()> + Send + 'static,
+    {
+        self.enqueue_with_priority(name, TaskPriority::Normal, None, job)
+    }
+
+    pub fn enqueue_with_priority<F>(
+        &self,
+        name: impl Into<String>,
+        priority: TaskPriority,
+        timeout: Option<Duration>,
+        job: F,
+    ) -> JxResult<TaskHandle>
+    where
+        F: FnOnce(&CancellationToken) -> JxResult<()> + Send + 'static,
+    {
+        let handle = self.executor.submit(name, priority, timeout, job)?;
+        if let Ok(mut guard) = self.in_flight.lock() {
+            guard.push(handle.clone());
+        }
+        Ok(handle)
+    }
+
+    /// Waits for all queued commands to finish and returns their execution receipts.
+    pub fn synchronize(&self) -> JxResult<Vec<TaskReceipt>> {
+        let handles: Vec<TaskHandle> = {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .map_err(|_| JxError::Device("command queue lock poisoned".into()))?;
+            std::mem::take(&mut *guard)
+        };
+
+        let mut receipts = Vec::with_capacity(handles.len());
+        for handle in handles {
+            receipts.push(handle.wait()?);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Ok(receipts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn parallel_for_and_command_queue_synchronize() {
+        let cfg = SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced);
+        let exec = Arc::new(ParallelExecutor::new(cfg));
+
+        let sum = Arc::new(AtomicUsize::new(0));
+        let sum_clone = Arc::clone(&sum);
+
+        exec.parallel_for(1000, 128, move |start, end| {
+            let local: usize = (start..end).sum();
+            sum_clone.fetch_add(local, Ordering::Relaxed);
+            Ok(())
+        })
+        .expect("parallel_for");
+
+        let expected: usize = (0..1000).sum();
+        assert_eq!(sum.load(Ordering::Relaxed), expected);
+
+        let queue = exec.create_command_queue(&exec);
+        let counter = Arc::new(AtomicUsize::new(0));
+        for i in 0..8 {
+            let c = Arc::clone(&counter);
+            queue
+                .enqueue(format!("job-{i}"), move |_| {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+                .expect("enqueue");
+        }
+        let receipts = queue.synchronize().expect("synchronize");
+        assert_eq!(receipts.len(), 8);
+        assert_eq!(counter.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn supports_task_cancellation_and_backpressure() {
+        let mut cfg = SchedulerConfig::for_workers(1, SchedulingPolicy::Balanced);
+        cfg.max_queue_depth = 2;
+        let exec = Arc::new(ParallelExecutor::new(cfg));
+
+        let h = exec
+            .submit("cancellable", TaskPriority::Low, None, |token| {
+                token.cancel();
+                Ok(())
+            })
+            .expect("submit");
+        assert!(h.wait().is_err());
+        assert_eq!(exec.metrics().cancelled_tasks, 1);
+    }
+}
