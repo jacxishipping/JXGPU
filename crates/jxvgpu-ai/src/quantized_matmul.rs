@@ -428,27 +428,27 @@ impl QuantizedWeightMatrix {
             executor.is_some_and(|e| e.num_workers() > 1) && seq_len * out_f * in_f >= 16_384;
 
         if let (true, Some(exec)) = (use_parallel, executor) {
-            let chunk = out_f.div_ceil(exec.num_workers() * 2).max(8);
+            let chunk = out_f.div_ceil(exec.num_workers() * 2).max(16);
             let pin = SendConstPtr(input.as_ptr());
             let pb = SendConstPtr(all_bytes.as_ptr());
             let pout = SendMutPtr(out.as_mut_ptr());
             let disp = dispatcher.clone();
 
             exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                let rows = o_end - o_start;
+                // SAFETY: `all_bytes` is read-only; chunk `[o_start..o_end)` spans `rows * row_bytes`.
+                let w_chunk = unsafe {
+                    std::slice::from_raw_parts(pb.get().add(o_start * row_bytes), rows * row_bytes)
+                };
                 for s in 0..seq_len {
-                    // SAFETY: `input` and `all_bytes` are read-only; output indices `o_start..o_end` are disjoint;
+                    // SAFETY: `input` is read-only; output slice `out[s * out_f + o_start .. o_end]` is disjoint across workers;
                     // `parallel_for` unconditionally joins all chunks before returning.
                     let x_row =
                         unsafe { std::slice::from_raw_parts(pin.get().add(s * in_f), in_f) };
-                    for o in o_start..o_end {
-                        let w_row = unsafe {
-                            std::slice::from_raw_parts(pb.get().add(o * row_bytes), row_bytes)
-                        };
-                        let acc = dot_weight_row(fmt, w_row, x_row, &disp)?;
-                        unsafe {
-                            *pout.get().add(s * out_f + o) = acc;
-                        }
-                    }
+                    let out_chunk = unsafe {
+                        std::slice::from_raw_parts_mut(pout.get().add(s * out_f + o_start), rows)
+                    };
+                    matvec_weight_chunk(fmt, w_chunk, x_row, out_chunk, row_bytes, &disp)?;
                 }
                 Ok(())
             })
@@ -456,10 +456,55 @@ impl QuantizedWeightMatrix {
             for s in 0..seq_len {
                 let x_row = &input[s * in_f..(s + 1) * in_f];
                 let out_row = &mut out[s * out_f..(s + 1) * out_f];
-                for (o, dst) in out_row.iter_mut().enumerate() {
-                    let w_row = &all_bytes[o * row_bytes..(o + 1) * row_bytes];
-                    *dst = dot_weight_row(fmt, w_row, x_row, dispatcher)?;
+                matvec_weight_chunk(fmt, all_bytes, x_row, out_row, row_bytes, dispatcher)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[inline]
+fn matvec_weight_chunk(
+    fmt: WeightFormat,
+    w_chunk: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    row_bytes: usize,
+    dispatcher: &SimdDispatcher,
+) -> JxResult<()> {
+    match fmt {
+        WeightFormat::F32 => {
+            if (w_chunk.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                // SAFETY: 4-byte aligned and `w_chunk.len() == out.len() * x.len() * 4`.
+                let wf = unsafe {
+                    std::slice::from_raw_parts(w_chunk.as_ptr() as *const f32, out.len() * x.len())
+                };
+                dispatcher.dispatch_matvec_f32(wf, x, out)
+            } else {
+                for (o, dst) in out.iter_mut().enumerate() {
+                    let w_row = &w_chunk[o * row_bytes..(o + 1) * row_bytes];
+                    *dst = dot_weight_row(fmt, w_row, x, dispatcher)?;
                 }
+                Ok(())
+            }
+        }
+        WeightFormat::F16 => {
+            if (w_chunk.as_ptr() as usize).is_multiple_of(2) {
+                dispatcher.dispatch_matvec_f16_f32(w_chunk, x, out)
+            } else {
+                for (o, dst) in out.iter_mut().enumerate() {
+                    let w_row = &w_chunk[o * row_bytes..(o + 1) * row_bytes];
+                    *dst = dot_weight_row(fmt, w_row, x, dispatcher)?;
+                }
+                Ok(())
+            }
+        }
+        WeightFormat::Q8_0 => dispatcher.dispatch_matvec_q8_0_f32(w_chunk, x, out),
+        WeightFormat::Q4_0 => dispatcher.dispatch_matvec_q4_0_f32(w_chunk, x, out),
+        WeightFormat::BF16 | WeightFormat::Q6K => {
+            for (o, dst) in out.iter_mut().enumerate() {
+                let w_row = &w_chunk[o * row_bytes..(o + 1) * row_bytes];
+                *dst = dot_weight_row(fmt, w_row, x, dispatcher)?;
             }
             Ok(())
         }

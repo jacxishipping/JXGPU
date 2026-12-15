@@ -21,22 +21,28 @@ fn main() {
         .join("cpp")
         .join("kernels")
         .join("kernels_avx512.cpp");
+    let cpp_neon_src = repo_root
+        .join("cpp")
+        .join("kernels")
+        .join("kernels_neon.cpp");
 
     println!("cargo:rerun-if-changed={}", cpp_include.join("jxvgpu_kernels_abi.h").display());
     println!("cargo:rerun-if-changed={}", cpp_abi_src.display());
     println!("cargo:rerun-if-changed={}", cpp_scalar_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx2_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx512_src.display());
+    println!("cargo:rerun-if-changed={}", cpp_neon_src.display());
 
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
 
-    // 1. Portable baseline translation units (ABI + scalar kernels)
+    // 1. Portable baseline translation units (ABI + scalar + ARM NEON kernels)
     let mut base = cc::Build::new();
     base.cpp(true)
         .include(&cpp_include)
         .file(&cpp_abi_src)
-        .file(&cpp_scalar_src);
+        .file(&cpp_scalar_src)
+        .file(&cpp_neon_src);
     if is_release {
         base.define("NDEBUG", None);
     }
@@ -76,7 +82,7 @@ fn main() {
             .flag("-Wextra")
             .flag("-Wpedantic");
         if target_arch == "x86_64" {
-            avx2.flag("-mavx2").flag("-mfma");
+            avx2.flag("-mavx2").flag("-mfma").flag("-mf16c");
         }
     }
     avx2.compile("jxvgpu_kernels_avx2");
@@ -107,7 +113,8 @@ fn main() {
                 .flag("-mavx512f")
                 .flag("-mavx512bw")
                 .flag("-mavx512dq")
-                .flag("-mavx512vl");
+                .flag("-mavx512vl")
+                .flag("-mf16c");
         }
     }
     avx512.compile("jxvgpu_kernels_avx512");

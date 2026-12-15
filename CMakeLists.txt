@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(jxvgpu_kernels VERSION 0.2.0 LANGUAGES C CXX)
+project(jxvgpu_kernels VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,7 @@ add_library(jxvgpu_kernels STATIC
     cpp/kernels/kernels_scalar.cpp
     cpp/kernels/kernels_avx2.cpp
     cpp/kernels/kernels_avx512.cpp
+    cpp/kernels/kernels_neon.cpp
 )
 
 target_include_directories(jxvgpu_kernels
@@ -32,8 +33,8 @@ if(MSVC)
 else()
     target_compile_options(jxvgpu_kernels PRIVATE -Wall -Wextra -Wpedantic -Werror)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
-        set_source_files_properties(cpp/kernels/kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-        set_source_files_properties(cpp/kernels/kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl")
+        set_source_files_properties(cpp/kernels/kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+        set_source_files_properties(cpp/kernels/kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mf16c")
     endif()
     if(JXVGPU_ENABLE_SANITIZERS)
         target_compile_options(jxvgpu_kernels PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
