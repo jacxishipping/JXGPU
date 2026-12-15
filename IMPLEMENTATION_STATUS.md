@@ -1,7 +1,7 @@
 # JX-VGPU — Implementation Status Matrix
 
 **Last Updated:** 2026-12-15  
-**Release Candidate Tag:** `v0.2.0-rc.2` (CI Run `#49495761719`: RustSec `cargo-audit`, Linux x86_64 + ASan/UBSan, and Windows x86_64 all green)
+**Release Candidate Tag:** `v0.2.0-rc.3` (C++20 Kernel ABI `0.6.0`, 15M/1.1B/3.2B Llama-3.2 hardware-validated, RustSec `cargo-audit` 0 advisories)
 
 ## Status Taxonomy (Strictly Non-Interchangeable)
 

@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added & Optimized — C++20 Kernel ABI `0.6.0` & Real 1.1B GQA Validation
+## [0.2.0-rc.3] - 2026-12-15
+
+### Added & Optimized — C++20 Kernel ABI `0.6.0`, 1B/3B Pretrained GQA & Llama-3.2 BPE Support
 - Implemented 2-row unrolled C++20 SIMD `jxvgpu_kernel_matvec_q6_k_f32` (`Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C`, `ARM NEON`) eliminating scalar `Q6_K` `lm_head` overhead (**+61%** single-request decode speedup on `TinyLlama-1.1B-Chat-v1.0.Q4_0.gguf`).
 - Implemented genuine batched `jxvgpu_kernel_matmul_q4_0_f32` (`Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C` 2-row × 8-sequence ZMM register-resident micro-kernel, `ARM NEON`) + `_mm_prefetch` software prefetching across `Q8_0`/`Q4_0`/`Q6_K`, achieving **`2.54×` batch `B=8` scaling (`25.2 agg tok/s`)** on `TinyLlama-1.1B` with 100% exact parity.
 - Hardware-validated 1B-class real pretrained GQA inference (`TinyLlama-1.1B-Chat-v1.0.Q4_0.gguf`, 22L, `32Q/4KV` GQA, `Q4_0` + `Q6_K`) to **100% exact token-ID & greedy token parity** against `llama.cpp b13269` (`docs/benchmarks/r10_1b_comparison.{json,md}`).

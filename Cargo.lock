@@ -289,7 +289,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jxvgpu-ai"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "jxvgpu-kernels",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-api"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "jxvgpu-device",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-cli"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "clap",
  "jxvgpu-core",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-core"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "cc",
  "serde",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-device"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "serde",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-dist-coordinator"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "jxvgpu-dist-protocol",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-dist-protocol"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "serde",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-dist-transport"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "ed25519-dalek",
  "jxvgpu-core",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-dist-worker"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "jxvgpu-dist-protocol",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-kernels"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "jxvgpu-memory",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-memory"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "serde",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-monitor"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "jxvgpu-memory",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-runtime"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-ai",
  "jxvgpu-core",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-scheduler"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "crossbeam-deque",
  "jxvgpu-core",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "jxvgpu-tensor"
-version = "0.2.0-rc.2"
+version = "0.2.0-rc.3"
 dependencies = [
  "jxvgpu-core",
  "jxvgpu-kernels",
