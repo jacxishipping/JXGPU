@@ -50,6 +50,33 @@ pub struct SimdCapabilities {
 }
 
 impl SimdCapabilities {
+    /// Returns `true` if `tier` is supported by the detected hardware on `architecture`.
+    /// `SimdTier::Scalar` is universally supported on all architectures.
+    pub fn supports_tier(&self, architecture: &str, tier: SimdTier) -> bool {
+        let is_x86 = architecture == "x86_64" || architecture == "x86";
+        let is_arm64 = architecture == "aarch64";
+        match tier {
+            SimdTier::Scalar => true,
+            SimdTier::Sse2 => is_x86 && self.sse2,
+            SimdTier::Sse42 => is_x86 && self.sse4_2,
+            SimdTier::Avx => is_x86 && self.avx,
+            SimdTier::Avx2 => is_x86 && self.avx2,
+            SimdTier::Avx2Fma => is_x86 && self.avx2 && self.fma,
+            SimdTier::Avx512 => is_x86 && self.avx512,
+            SimdTier::Neon => is_arm64 && self.neon,
+            SimdTier::Sve => is_arm64 && self.sve,
+        }
+    }
+
+    /// Returns `true` if JX-VGPU ships an executable C++20 kernel backend for `tier` AND
+    /// the detected hardware on `architecture` supports it.
+    pub fn supports_executable_tier(&self, architecture: &str, tier: SimdTier) -> bool {
+        matches!(
+            tier,
+            SimdTier::Scalar | SimdTier::Avx2Fma | SimdTier::Avx512 | SimdTier::Neon
+        ) && self.supports_tier(architecture, tier)
+    }
+
     /// Returns the highest-width SIMD tier detected on the current hardware.
     pub fn best_tier(&self) -> SimdTier {
         if self.avx512 {

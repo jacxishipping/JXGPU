@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use jxvgpu_core::{CppKernelBridge, CpuCapabilities, JxResult, SimdTier};
+use jxvgpu_core::{
+    CppKernelBridge, CpuCapabilities, JxError, JxResult, SimdCapabilities, SimdTier,
+};
 
 use crate::simd::{avx2, avx512, neon, scalar, x86};
 
@@ -30,38 +32,96 @@ pub struct DispatchReceipt {
 
 #[derive(Debug, Clone)]
 pub struct SimdDispatcher {
+    architecture: String,
+    detected_simd: SimdCapabilities,
     selected_isa: SimdTier,
     has_f16c: bool,
     max_threads: usize,
 }
 
 impl SimdDispatcher {
+    /// Creates a dispatcher that selects the highest safe executable SIMD tier supported by
+    /// `host`, optionally capped by `ceiling` (safe downgrades only; never upgrades above host).
     pub fn new(host: &CpuCapabilities, ceiling: Option<SimdTier>, max_threads: usize) -> Self {
         let selected_isa = if host.architecture == "x86_64" || host.architecture == "x86" {
             x86::select_x86_tier(&host.simd, ceiling)
         } else if host.architecture == "aarch64" && host.simd.neon {
             match ceiling {
                 Some(SimdTier::Scalar) => SimdTier::Scalar,
-                _ => SimdTier::Neon,
+                None | Some(SimdTier::Neon | SimdTier::Sve) => SimdTier::Neon,
+                Some(_) => SimdTier::Scalar,
             }
         } else {
             SimdTier::Scalar
         };
 
         Self {
+            architecture: host.architecture.clone(),
+            detected_simd: host.simd.clone(),
             selected_isa,
             has_f16c: host.simd.f16c,
             max_threads: max_threads.max(1),
         }
     }
 
-    pub fn with_isa_override(mut self, tier: SimdTier) -> Self {
+    /// Creates a dispatcher with an **explicitly validated** ISA override (R6.1).
+    /// Rejects any requested tier that is unsupported on `host` or lacks an executable kernel
+    /// backend, while allowing safe downgrades (e.g., `AVX-512 -> AVX2+FMA -> Scalar`).
+    pub fn try_new(
+        host: &CpuCapabilities,
+        requested_override: Option<SimdTier>,
+        max_threads: usize,
+    ) -> JxResult<Self> {
+        let base = Self::new(host, None, max_threads);
+        match requested_override {
+            None => Ok(base),
+            Some(tier) => base.with_isa_override(tier),
+        }
+    }
+
+    /// Explicitly overrides the active ISA tier after verifying that the detected CPU supports
+    /// `tier` and an executable kernel backend exists for it. Never permits unsupported ISA execution.
+    pub fn with_isa_override(mut self, tier: SimdTier) -> JxResult<Self> {
+        if !self.detected_simd.supports_tier(&self.architecture, tier) {
+            return Err(JxError::Unsupported(format!(
+                "requested SIMD override {tier} is not supported on detected {} CPU (best supported: {})",
+                self.architecture,
+                self.detected_simd.best_tier()
+            )));
+        }
+        if !self
+            .detected_simd
+            .supports_executable_tier(&self.architecture, tier)
+        {
+            return Err(JxError::Unsupported(format!(
+                "requested SIMD override {tier} has no dedicated executable kernel backend (use Scalar, AVX2+FMA, AVX-512, or ARM NEON)"
+            )));
+        }
         self.selected_isa = tier;
-        self
+        Ok(self)
+    }
+
+    pub fn architecture(&self) -> &str {
+        &self.architecture
+    }
+
+    pub fn detected_simd(&self) -> &SimdCapabilities {
+        &self.detected_simd
     }
 
     pub fn selected_isa(&self) -> SimdTier {
         self.selected_isa
+    }
+
+    /// Returns the exact ISA that will execute for F16C-dependent quantized / FP16 kernels
+    /// (`Q8_0`, `Q4_0`, `F16` matvec), ensuring truthful backend reporting (R6.1).
+    pub fn effective_quant_isa(&self) -> SimdTier {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => SimdTier::Avx512,
+            (SimdTier::Avx2Fma, true) => SimdTier::Avx2Fma,
+            (SimdTier::Neon, _) => SimdTier::Neon,
+            _ => SimdTier::Scalar,
+        }
     }
 
     pub fn max_threads(&self) -> usize {
@@ -260,6 +320,195 @@ impl SimdDispatcher {
             (SimdTier::Avx2Fma, true) => CppKernelBridge::matvec_q4_0_f32_avx2(w_q4_bytes, x, out),
             (SimdTier::Neon, _) => CppKernelBridge::matvec_q4_0_f32_neon(w_q4_bytes, x, out),
             _ => CppKernelBridge::matvec_q4_0_f32_scalar(w_q4_bytes, x, out),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jxvgpu_core::{
+        detect_cpu_capabilities, verify_os_xsave_state, AffinityCapabilities, CacheHierarchy,
+        FrequencyInfo, MemoryCapabilities, NumaTopology,
+    };
+
+    fn synthetic_host(arch: &str, simd: SimdCapabilities) -> CpuCapabilities {
+        CpuCapabilities {
+            architecture: arch.to_string(),
+            os: "test-os".to_string(),
+            vendor: "TestVendor".to_string(),
+            model_name: "Synthetic Test CPU".to_string(),
+            physical_cores: 4,
+            logical_cores: 8,
+            smt_enabled: true,
+            simd,
+            cache: CacheHierarchy::default(),
+            frequency: FrequencyInfo::default(),
+            numa: NumaTopology {
+                node_count: 1,
+                numa_available: false,
+                source: "synthetic".to_string(),
+            },
+            memory: MemoryCapabilities {
+                total_ram: 16 * 1024 * 1024 * 1024,
+                available_ram: 12 * 1024 * 1024 * 1024,
+                memory_kind: "System RAM (Host)".to_string(),
+            },
+            affinity: AffinityCapabilities {
+                supported: true,
+                process_affinity_mask: None,
+                system_affinity_mask: None,
+            },
+        }
+    }
+
+    #[test]
+    fn hardware_independent_dispatch_rejects_unsupported_overrides_and_allows_safe_downgrades() {
+        // 1. x86_64 scalar-only CPU
+        let scalar_cpu = synthetic_host("x86_64", SimdCapabilities::default());
+        let d_scalar = SimdDispatcher::try_new(&scalar_cpu, None, 4).expect("default scalar");
+        assert_eq!(d_scalar.selected_isa(), SimdTier::Scalar);
+        assert_eq!(d_scalar.effective_quant_isa(), SimdTier::Scalar);
+        assert!(SimdDispatcher::try_new(&scalar_cpu, Some(SimdTier::Scalar), 4).is_ok());
+        assert!(matches!(
+            SimdDispatcher::try_new(&scalar_cpu, Some(SimdTier::Avx2Fma), 4),
+            Err(JxError::Unsupported(_))
+        ));
+        assert!(matches!(
+            SimdDispatcher::try_new(&scalar_cpu, Some(SimdTier::Avx512), 4),
+            Err(JxError::Unsupported(_))
+        ));
+        assert!(matches!(
+            SimdDispatcher::try_new(&scalar_cpu, Some(SimdTier::Neon), 4),
+            Err(JxError::Unsupported(_))
+        ));
+
+        // 2. x86_64 AVX2+FMA CPU without F16C or AVX-512
+        let avx2_no_f16c = synthetic_host(
+            "x86_64",
+            SimdCapabilities {
+                sse2: true,
+                sse4_2: true,
+                avx: true,
+                avx2: true,
+                fma: true,
+                f16c: false,
+                ..SimdCapabilities::default()
+            },
+        );
+        let d_avx2 = SimdDispatcher::try_new(&avx2_no_f16c, None, 4).expect("avx2");
+        assert_eq!(d_avx2.selected_isa(), SimdTier::Avx2Fma);
+        // Quantized kernels must truthfully report Scalar when F16C is absent.
+        assert_eq!(d_avx2.effective_quant_isa(), SimdTier::Scalar);
+        // Safe downgrade to Scalar is allowed.
+        let downgraded = d_avx2
+            .clone()
+            .with_isa_override(SimdTier::Scalar)
+            .expect("downgrade to scalar");
+        assert_eq!(downgraded.selected_isa(), SimdTier::Scalar);
+        // Upgrading to unsupported AVX-512 or cross-arch NEON must fail.
+        assert!(matches!(
+            d_avx2.clone().with_isa_override(SimdTier::Avx512),
+            Err(JxError::Unsupported(_))
+        ));
+        assert!(matches!(
+            d_avx2.clone().with_isa_override(SimdTier::Neon),
+            Err(JxError::Unsupported(_))
+        ));
+        // Passing a non-x86 ceiling to SimdDispatcher::new must never select an unsafe tier.
+        assert_eq!(
+            SimdDispatcher::new(&avx2_no_f16c, Some(SimdTier::Neon), 4).selected_isa(),
+            SimdTier::Scalar
+        );
+
+        // 3. x86_64 AVX-512 + AVX2+FMA + F16C CPU
+        let avx512_cpu = synthetic_host(
+            "x86_64",
+            SimdCapabilities {
+                sse2: true,
+                sse4_2: true,
+                avx: true,
+                avx2: true,
+                fma: true,
+                f16c: true,
+                avx512: true,
+                ..SimdCapabilities::default()
+            },
+        );
+        let d_512 = SimdDispatcher::try_new(&avx512_cpu, None, 4).expect("avx512");
+        assert_eq!(d_512.selected_isa(), SimdTier::Avx512);
+        assert_eq!(d_512.effective_quant_isa(), SimdTier::Avx512);
+        let d_down = d_512
+            .with_isa_override(SimdTier::Avx2Fma)
+            .expect("safe downgrade to avx2");
+        assert_eq!(d_down.selected_isa(), SimdTier::Avx2Fma);
+        assert_eq!(d_down.effective_quant_isa(), SimdTier::Avx2Fma);
+
+        // 4. aarch64 NEON CPU
+        let arm_cpu = synthetic_host(
+            "aarch64",
+            SimdCapabilities {
+                neon: true,
+                ..SimdCapabilities::default()
+            },
+        );
+        let d_arm = SimdDispatcher::try_new(&arm_cpu, None, 4).expect("neon");
+        assert_eq!(d_arm.selected_isa(), SimdTier::Neon);
+        assert_eq!(d_arm.effective_quant_isa(), SimdTier::Neon);
+        assert!(d_arm.clone().with_isa_override(SimdTier::Scalar).is_ok());
+        assert!(matches!(
+            d_arm.with_isa_override(SimdTier::Avx2Fma),
+            Err(JxError::Unsupported(_))
+        ));
+
+        // 5. Unknown architecture always falls back to Scalar
+        let riscv = synthetic_host("riscv64", SimdCapabilities::default());
+        assert_eq!(
+            SimdDispatcher::new(&riscv, None, 2).selected_isa(),
+            SimdTier::Scalar
+        );
+    }
+
+    #[test]
+    fn live_host_supported_tiers_execute_safely_and_reject_cross_arch() {
+        let host = detect_cpu_capabilities().expect("host");
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let os_xsave = verify_os_xsave_state();
+            if host.simd.avx512 {
+                assert!(os_xsave.avx512_zmm_enabled);
+            }
+            if host.simd.avx2 {
+                assert!(os_xsave.avx_ymm_enabled);
+            }
+            // Cross-arch NEON override must always be rejected on x86/x86_64.
+            assert!(matches!(
+                SimdDispatcher::try_new(&host, Some(SimdTier::Neon), 1),
+                Err(JxError::Unsupported(_))
+            ));
+        }
+
+        let a: Vec<f32> = (0..131).map(|i| i as f32 * 0.25 - 10.0).collect();
+        let b: Vec<f32> = (0..131).map(|i| (131 - i) as f32 * 0.5).collect();
+        let mut ref_out = vec![0.0f32; a.len()];
+        let scalar_disp = SimdDispatcher::try_new(&host, Some(SimdTier::Scalar), 1).unwrap();
+        scalar_disp.dispatch_vec_add(&a, &b, &mut ref_out).unwrap();
+
+        for tier in [SimdTier::Scalar, SimdTier::Avx2Fma, SimdTier::Avx512, SimdTier::Neon] {
+            match SimdDispatcher::try_new(&host, Some(tier), 1) {
+                Ok(disp) => {
+                    let mut out = vec![0.0f32; a.len()];
+                    disp.dispatch_vec_add(&a, &b, &mut out)
+                        .expect("supported tier must execute");
+                    for i in 0..a.len() {
+                        assert!((out[i] - ref_out[i]).abs() < 1e-5);
+                    }
+                }
+                Err(JxError::Unsupported(_)) => {
+                    assert!(!host.simd.supports_executable_tier(&host.architecture, tier));
+                }
+                Err(other) => panic!("unexpected error for tier {tier}: {other}"),
+            }
         }
     }
 }

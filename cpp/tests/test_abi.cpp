@@ -3,7 +3,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#include <immintrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 
 namespace {
 
@@ -12,9 +22,64 @@ int fail(const char* msg) {
     return 1;
 }
 
+struct RuntimeX86Features {
+    bool avx2_fma = false;
+    bool f16c = false;
+    bool avx512f = false;
+};
+
+RuntimeX86Features detect_x86_features() {
+    RuntimeX86Features f{};
+#if defined(__x86_64__) || defined(_M_X64)
+    uint32_t eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+    uint32_t eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+#if defined(_MSC_VER)
+    int regs1[4] = {0};
+    int regs7[4] = {0};
+    __cpuid(regs1, 1);
+    __cpuidex(regs7, 7, 0);
+    eax1 = static_cast<uint32_t>(regs1[0]);
+    ebx1 = static_cast<uint32_t>(regs1[1]);
+    ecx1 = static_cast<uint32_t>(regs1[2]);
+    edx1 = static_cast<uint32_t>(regs1[3]);
+    eax7 = static_cast<uint32_t>(regs7[0]);
+    ebx7 = static_cast<uint32_t>(regs7[1]);
+    ecx7 = static_cast<uint32_t>(regs7[2]);
+    edx7 = static_cast<uint32_t>(regs7[3]);
+#else
+    __cpuid(1, eax1, ebx1, ecx1, edx1);
+    __cpuid_count(7, 0, eax7, ebx7, ecx7, edx7);
+#endif
+    (void)eax1; (void)ebx1; (void)edx1; (void)eax7; (void)ecx7; (void)edx7;
+    const bool osxsave = (ecx1 & (1u << 27)) != 0;
+    if (osxsave) {
+        uint64_t xcr0 = 0;
+#if defined(_MSC_VER)
+        xcr0 = _xgetbv(0);
+#else
+        uint32_t xlo = 0, xhi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        xcr0 = (static_cast<uint64_t>(xhi) << 32) | xlo;
+#endif
+        const bool ymm_ok = (xcr0 & 0x6u) == 0x6u;
+        const bool zmm_ok = (xcr0 & 0xE6u) == 0xE6u;
+        const bool has_fma = (ecx1 & (1u << 12)) != 0;
+        const bool has_f16c = (ecx1 & (1u << 29)) != 0;
+        const bool has_avx2 = (ebx7 & (1u << 5)) != 0;
+        const bool has_avx512f = (ebx7 & (1u << 16)) != 0;
+        f.avx2_fma = ymm_ok && has_avx2 && has_fma;
+        f.f16c = ymm_ok && has_f16c;
+        f.avx512f = zmm_ok && has_avx512f;
+    }
+#endif
+    return f;
+}
+
 } // namespace
 
 int main() {
+    const RuntimeX86Features cpu = detect_x86_features();
+
     if (jxvgpu_get_abi_info(nullptr) != JXVGPU_STATUS_INVALID_ARG) {
         return fail("jxvgpu_get_abi_info(nullptr) should return INVALID_ARG");
     }
@@ -43,27 +108,53 @@ int main() {
     if (jxvgpu_kernel_vec_add_f32_scalar(a.data(), b.data(), out_ref.data(), N) != JXVGPU_STATUS_OK) {
         return fail("vec_add scalar failed");
     }
-    if (jxvgpu_kernel_vec_add_f32_avx2(a.data(), b.data(), out_simd.data(), N) != JXVGPU_STATUS_OK) {
-        return fail("vec_add avx2 failed");
+    if (cpu.avx2_fma) {
+        if (jxvgpu_kernel_vec_add_f32_avx2(a.data(), b.data(), out_simd.data(), N) != JXVGPU_STATUS_OK) {
+            return fail("vec_add avx2 failed");
+        }
+        for (size_t i = 0; i < N; ++i) {
+            if (std::fabs(out_ref[i] - out_simd[i]) > 1e-6f) {
+                return fail("vec_add avx2 mismatch vs scalar");
+            }
+        }
     }
-    for (size_t i = 0; i < N; ++i) {
-        if (std::fabs(out_ref[i] - out_simd[i]) > 1e-6f) {
-            return fail("vec_add avx2 mismatch vs scalar");
+    if (cpu.avx512f) {
+        std::fill(out_simd.begin(), out_simd.end(), 0.0f);
+        if (jxvgpu_kernel_vec_add_f32_avx512(a.data(), b.data(), out_simd.data(), N) != JXVGPU_STATUS_OK) {
+            return fail("vec_add avx512 failed");
+        }
+        for (size_t i = 0; i < N; ++i) {
+            if (std::fabs(out_ref[i] - out_simd[i]) > 1e-6f) {
+                return fail("vec_add avx512 mismatch vs scalar");
+            }
         }
     }
 
-    // Matmul verification (scalar vs avx2)
+    // Matmul verification (scalar vs runtime-detected SIMD)
     constexpr size_t M = 17, K = 23, COL = 19;
-    std::vector<float> ma(M * K, 1.5f), mb(K * COL, 2.0f), mc_ref(M * COL, 0.0f), mc_avx2(M * COL, 0.0f);
+    std::vector<float> ma(M * K, 1.5f), mb(K * COL, 2.0f), mc_ref(M * COL, 0.0f), mc_simd(M * COL, 0.0f);
     if (jxvgpu_kernel_matmul_f32_scalar_rows(ma.data(), mb.data(), mc_ref.data(), M, K, COL, 0, M) != JXVGPU_STATUS_OK) {
         return fail("matmul scalar failed");
     }
-    if (jxvgpu_kernel_matmul_f32_avx2_rows(ma.data(), mb.data(), mc_avx2.data(), M, K, COL, 0, M) != JXVGPU_STATUS_OK) {
-        return fail("matmul avx2 failed");
+    if (cpu.avx2_fma) {
+        if (jxvgpu_kernel_matmul_f32_avx2_rows(ma.data(), mb.data(), mc_simd.data(), M, K, COL, 0, M) != JXVGPU_STATUS_OK) {
+            return fail("matmul avx2 failed");
+        }
+        for (size_t i = 0; i < M * COL; ++i) {
+            if (std::fabs(mc_ref[i] - mc_simd[i]) > 1e-4f || std::fabs(mc_ref[i] - (1.5f * 2.0f * K)) > 1e-4f) {
+                return fail("matmul avx2 numerical mismatch");
+            }
+        }
     }
-    for (size_t i = 0; i < M * COL; ++i) {
-        if (std::fabs(mc_ref[i] - mc_avx2[i]) > 1e-4f || std::fabs(mc_ref[i] - (1.5f * 2.0f * K)) > 1e-4f) {
-            return fail("matmul numerical mismatch");
+    if (cpu.avx512f) {
+        std::fill(mc_simd.begin(), mc_simd.end(), 0.0f);
+        if (jxvgpu_kernel_matmul_f32_avx512_rows(ma.data(), mb.data(), mc_simd.data(), M, K, COL, 0, M) != JXVGPU_STATUS_OK) {
+            return fail("matmul avx512 failed");
+        }
+        for (size_t i = 0; i < M * COL; ++i) {
+            if (std::fabs(mc_ref[i] - mc_simd[i]) > 1e-4f) {
+                return fail("matmul avx512 numerical mismatch");
+            }
         }
     }
 
@@ -71,62 +162,79 @@ int main() {
     constexpr size_t ROW_START = 5;
     constexpr size_t ROW_END = 13;
     std::vector<float> sub_ref((ROW_END - ROW_START) * COL, -1.0f);
-    std::vector<float> sub_avx2((ROW_END - ROW_START) * COL, -1.0f);
+    std::vector<float> sub_simd((ROW_END - ROW_START) * COL, -1.0f);
     if (jxvgpu_kernel_matmul_f32_scalar_rows(
             ma.data(), mb.data(), sub_ref.data(), M, K, COL, ROW_START, ROW_END) != JXVGPU_STATUS_OK) {
         return fail("matmul scalar sub-slice failed");
     }
-    if (jxvgpu_kernel_matmul_f32_avx2_rows(
-            ma.data(), mb.data(), sub_avx2.data(), M, K, COL, ROW_START, ROW_END) != JXVGPU_STATUS_OK) {
-        return fail("matmul avx2 sub-slice failed");
-    }
-    for (size_t i = 0; i < (ROW_END - ROW_START) * COL; ++i) {
-        if (std::fabs(sub_ref[i] - sub_avx2[i]) > 1e-4f || std::fabs(sub_ref[i] - (1.5f * 2.0f * K)) > 1e-4f) {
-            return fail("matmul sub-slice numerical mismatch");
+    if (cpu.avx2_fma) {
+        if (jxvgpu_kernel_matmul_f32_avx2_rows(
+                ma.data(), mb.data(), sub_simd.data(), M, K, COL, ROW_START, ROW_END) != JXVGPU_STATUS_OK) {
+            return fail("matmul avx2 sub-slice failed");
+        }
+        for (size_t i = 0; i < (ROW_END - ROW_START) * COL; ++i) {
+            if (std::fabs(sub_ref[i] - sub_simd[i]) > 1e-4f || std::fabs(sub_ref[i] - (1.5f * 2.0f * K)) > 1e-4f) {
+                return fail("matmul sub-slice numerical mismatch");
+            }
         }
     }
 
-    // Reduce sum & RMSNorm verification (scalar vs avx2)
-    float sum_ref = 0.0f, sum_avx2 = 0.0f;
-    if (jxvgpu_kernel_reduce_sum_f32_scalar(a.data(), N, &sum_ref) != JXVGPU_STATUS_OK ||
-        jxvgpu_kernel_reduce_sum_f32_avx2(a.data(), N, &sum_avx2) != JXVGPU_STATUS_OK ||
-        std::fabs(sum_ref - sum_avx2) > 1e-2f) {
-        return fail("reduce_sum avx2 mismatch vs scalar");
+    // Reduce sum & RMSNorm verification
+    float sum_ref = 0.0f, sum_simd = 0.0f;
+    if (jxvgpu_kernel_reduce_sum_f32_scalar(a.data(), N, &sum_ref) != JXVGPU_STATUS_OK) {
+        return fail("reduce_sum scalar failed");
     }
-
-    std::vector<float> norm_w(N, 1.25f), norm_ref(N, 0.0f), norm_avx2(N, 0.0f);
-    if (jxvgpu_kernel_rms_norm_f32_scalar(a.data(), norm_w.data(), norm_ref.data(), N, 1e-5f) != JXVGPU_STATUS_OK ||
-        jxvgpu_kernel_rms_norm_f32_avx2(a.data(), norm_w.data(), norm_avx2.data(), N, 1e-5f) != JXVGPU_STATUS_OK) {
-        return fail("rms_norm failed");
-    }
-    for (size_t i = 0; i < N; ++i) {
-        if (std::fabs(norm_ref[i] - norm_avx2[i]) > 1e-5f) {
-            return fail("rms_norm avx2 mismatch vs scalar");
+    if (cpu.avx2_fma) {
+        if (jxvgpu_kernel_reduce_sum_f32_avx2(a.data(), N, &sum_simd) != JXVGPU_STATUS_OK ||
+            std::fabs(sum_ref - sum_simd) > 1e-2f) {
+            return fail("reduce_sum avx2 mismatch vs scalar");
         }
     }
 
-    // F16 multi-row GEMV verification (scalar vs avx2 F16C)
+    std::vector<float> norm_w(N, 1.25f), norm_ref(N, 0.0f), norm_simd(N, 0.0f);
+    if (jxvgpu_kernel_rms_norm_f32_scalar(a.data(), norm_w.data(), norm_ref.data(), N, 1e-5f) != JXVGPU_STATUS_OK) {
+        return fail("rms_norm scalar failed");
+    }
+    if (cpu.avx2_fma) {
+        if (jxvgpu_kernel_rms_norm_f32_avx2(a.data(), norm_w.data(), norm_simd.data(), N, 1e-5f) != JXVGPU_STATUS_OK) {
+            return fail("rms_norm avx2 failed");
+        }
+        for (size_t i = 0; i < N; ++i) {
+            if (std::fabs(norm_ref[i] - norm_simd[i]) > 1e-5f) {
+                return fail("rms_norm avx2 mismatch vs scalar");
+            }
+        }
+    }
+
+    // F16 multi-row GEMV verification (guarded by AVX2+FMA+F16C)
     constexpr size_t R = 11, C = 37;
     std::vector<uint16_t> w16(R * C, 0x3C00u); // f16(1.0)
-    std::vector<float> xv(C, 0.5f), mv_ref(R, 0.0f), mv_avx2(R, 0.0f);
-    if (jxvgpu_kernel_matvec_f16_f32_scalar(w16.data(), xv.data(), mv_ref.data(), R, C) != JXVGPU_STATUS_OK ||
-        jxvgpu_kernel_matvec_f16_f32_avx2(w16.data(), xv.data(), mv_avx2.data(), R, C) != JXVGPU_STATUS_OK) {
-        return fail("matvec_f16 failed");
+    std::vector<float> xv(C, 0.5f), mv_ref(R, 0.0f), mv_simd(R, 0.0f);
+    if (jxvgpu_kernel_matvec_f16_f32_scalar(w16.data(), xv.data(), mv_ref.data(), R, C) != JXVGPU_STATUS_OK) {
+        return fail("matvec_f16 scalar failed");
     }
-    for (size_t r = 0; r < R; ++r) {
-        if (std::fabs(mv_ref[r] - mv_avx2[r]) > 1e-4f || std::fabs(mv_ref[r] - (0.5f * C)) > 1e-4f) {
-            return fail("matvec_f16 numerical mismatch");
+    if (cpu.avx2_fma && cpu.f16c) {
+        if (jxvgpu_kernel_matvec_f16_f32_avx2(w16.data(), xv.data(), mv_simd.data(), R, C) != JXVGPU_STATUS_OK) {
+            return fail("matvec_f16 avx2 failed");
+        }
+        for (size_t r = 0; r < R; ++r) {
+            if (std::fabs(mv_ref[r] - mv_simd[r]) > 1e-4f || std::fabs(mv_ref[r] - (0.5f * C)) > 1e-4f) {
+                return fail("matvec_f16 numerical mismatch");
+            }
         }
     }
 
     std::printf(
-        "PASS: jxvgpu_abi_tests (ABI %u.%u.%u, compiler=%s, std=%s, profile=%s)\n",
+        "PASS: jxvgpu_abi_tests (ABI %u.%u.%u, compiler=%s, std=%s, profile=%s, avx2=%d, f16c=%d, avx512=%d)\n",
         info.abi_major,
         info.abi_minor,
         info.abi_patch,
         info.compiler_id,
         info.cxx_standard,
-        info.build_profile
+        info.build_profile,
+        cpu.avx2_fma ? 1 : 0,
+        cpu.f16c ? 1 : 0,
+        cpu.avx512f ? 1 : 0
     );
     return 0;
 }

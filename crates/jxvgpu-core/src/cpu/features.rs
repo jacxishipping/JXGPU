@@ -1,22 +1,69 @@
 use crate::cpu::capabilities::SimdCapabilities;
 
-/// Detects runtime CPU SIMD instruction sets without assuming any fixed hardware.
+/// Verified OS extended register-state support (x86/x86_64 XSAVE / XCR0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OsExtendedState {
+    pub osxsave: bool,
+    pub xcr0_bits: u64,
+    pub avx_ymm_enabled: bool,
+    pub avx512_zmm_enabled: bool,
+}
+
+/// Inspects CPUID OSXSAVE + XGETBV(0) to verify the operating system saves/restores
+/// YMM (AVX/AVX2) and ZMM/opmask (AVX-512) register state on context switches (R6.1).
+pub fn verify_os_xsave_state() -> OsExtendedState {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::{__cpuid, _xgetbv};
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::{__cpuid, _xgetbv};
+
+        let leaf1 = __cpuid(1);
+        let osxsave = (leaf1.ecx & (1 << 27)) != 0;
+        if !osxsave {
+            return OsExtendedState::default();
+        }
+        // SAFETY: `OSXSAVE` (CPUID.01H:ECX[27]) is verified set above, so `XGETBV(0)` is guaranteed legal.
+        let xcr0 = unsafe { _xgetbv(0) };
+        let avx_ymm_enabled = (xcr0 & 0x6) == 0x6;
+        let avx512_zmm_enabled = (xcr0 & 0xE6) == 0xE6;
+        OsExtendedState {
+            osxsave,
+            xcr0_bits: xcr0,
+            avx_ymm_enabled,
+            avx512_zmm_enabled,
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        OsExtendedState::default()
+    }
+}
+
+/// Detects runtime CPU SIMD instruction sets without assuming any fixed hardware,
+/// cross-checking x86/x86_64 extended register OS support via `verify_os_xsave_state()`.
 pub fn detect_simd_capabilities() -> SimdCapabilities {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        let os_state = verify_os_xsave_state();
+        let ymm_ok = os_state.avx_ymm_enabled;
+        let zmm_ok = os_state.avx512_zmm_enabled;
+
         SimdCapabilities {
             sse2: std::arch::is_x86_feature_detected!("sse2"),
             sse4_2: std::arch::is_x86_feature_detected!("sse4.2"),
-            avx: std::arch::is_x86_feature_detected!("avx"),
-            avx2: std::arch::is_x86_feature_detected!("avx2"),
-            fma: std::arch::is_x86_feature_detected!("fma"),
-            f16c: std::arch::is_x86_feature_detected!("f16c"),
-            avx512: std::arch::is_x86_feature_detected!("avx512f"),
-            avx512_bw: std::arch::is_x86_feature_detected!("avx512bw"),
-            avx512_dq: std::arch::is_x86_feature_detected!("avx512dq"),
-            avx512_vl: std::arch::is_x86_feature_detected!("avx512vl"),
-            avx512_vnni: std::arch::is_x86_feature_detected!("avx512vnni"),
-            avx512_bf16: std::arch::is_x86_feature_detected!("avx512bf16"),
+            avx: ymm_ok && std::arch::is_x86_feature_detected!("avx"),
+            avx2: ymm_ok && std::arch::is_x86_feature_detected!("avx2"),
+            fma: ymm_ok && std::arch::is_x86_feature_detected!("fma"),
+            f16c: ymm_ok && std::arch::is_x86_feature_detected!("f16c"),
+            avx512: zmm_ok && std::arch::is_x86_feature_detected!("avx512f"),
+            avx512_bw: zmm_ok && std::arch::is_x86_feature_detected!("avx512bw"),
+            avx512_dq: zmm_ok && std::arch::is_x86_feature_detected!("avx512dq"),
+            avx512_vl: zmm_ok && std::arch::is_x86_feature_detected!("avx512vl"),
+            avx512_vnni: zmm_ok && std::arch::is_x86_feature_detected!("avx512vnni"),
+            avx512_bf16: zmm_ok && std::arch::is_x86_feature_detected!("avx512bf16"),
             neon: false,
             sve: false,
         }

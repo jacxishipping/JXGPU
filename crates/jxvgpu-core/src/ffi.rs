@@ -1390,21 +1390,23 @@ impl CppKernelBridge {
     fn ensure_avx2_fma() -> JxResult<()> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::arch::is_x86_feature_detected!("avx2")
+            if crate::verify_os_xsave_state().avx_ymm_enabled
+                && std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
             {
                 return Ok(());
             }
         }
         Err(JxError::Unsupported(
-            "CPU does not support AVX2 + FMA instructions".into(),
+            "CPU or OS does not support AVX2 + FMA instructions".into(),
         ))
     }
 
     fn ensure_avx2_fma_f16c() -> JxResult<()> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::arch::is_x86_feature_detected!("avx2")
+            if crate::verify_os_xsave_state().avx_ymm_enabled
+                && std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
                 && std::arch::is_x86_feature_detected!("f16c")
             {
@@ -1412,33 +1414,36 @@ impl CppKernelBridge {
             }
         }
         Err(JxError::Unsupported(
-            "CPU does not support AVX2 + FMA + F16C instructions".into(),
+            "CPU or OS does not support AVX2 + FMA + F16C instructions".into(),
         ))
     }
 
     fn ensure_avx512f() -> JxResult<()> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::arch::is_x86_feature_detected!("avx512f") {
+            if crate::verify_os_xsave_state().avx512_zmm_enabled
+                && std::arch::is_x86_feature_detected!("avx512f")
+            {
                 return Ok(());
             }
         }
         Err(JxError::Unsupported(
-            "CPU does not support AVX-512F instructions".into(),
+            "CPU or OS does not support AVX-512F instructions".into(),
         ))
     }
 
     fn ensure_avx512f_f16c() -> JxResult<()> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::arch::is_x86_feature_detected!("avx512f")
+            if crate::verify_os_xsave_state().avx512_zmm_enabled
+                && std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("f16c")
             {
                 return Ok(());
             }
         }
         Err(JxError::Unsupported(
-            "CPU does not support AVX-512F + F16C instructions".into(),
+            "CPU or OS does not support AVX-512F + F16C instructions".into(),
         ))
     }
 

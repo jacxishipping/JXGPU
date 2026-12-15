@@ -114,11 +114,11 @@ impl KernelEngine {
         }
     }
 
-    pub fn with_isa_override(&self, tier: SimdTier) -> Self {
-        Self {
-            dispatcher: self.dispatcher.clone().with_isa_override(tier),
+    pub fn with_isa_override(&self, tier: SimdTier) -> JxResult<Self> {
+        Ok(Self {
+            dispatcher: self.dispatcher.clone().with_isa_override(tier)?,
             executor: Arc::clone(&self.executor),
-        }
+        })
     }
 
     pub fn dispatcher(&self) -> &SimdDispatcher {
