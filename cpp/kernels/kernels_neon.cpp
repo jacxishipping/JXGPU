@@ -1,4 +1,5 @@
 #include "jxvgpu_kernels_abi.h"
+#include "abi_validate.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -159,8 +160,9 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_neon_rows(
     size_t m, size_t k, size_t n, size_t row_start, size_t row_end
 ) {
 #if JXVGPU_HAS_ARM_NEON_TU
-    if (m == 0 || k == 0 || n == 0 || row_start >= row_end) return JXVGPU_STATUS_OK;
-    if (a == nullptr || b == nullptr || c_rows == nullptr || row_end > m) return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end);
+    if (chk != JXVGPU_STATUS_OK || m == 0 || k == 0 || n == 0 || row_start == row_end) return chk;
     try {
         constexpr size_t KC = 128;
         constexpr size_t NR = 8;
@@ -247,8 +249,8 @@ jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_neon(
     const float* input, const float* weight, float* out, size_t len, float eps
 ) {
 #if JXVGPU_HAS_ARM_NEON_TU
-    if (len == 0) return JXVGPU_STATUS_OK;
-    if (input == nullptr || weight == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk = jxvgpu_abi::validate_rms_norm(input, weight, out, len, eps);
+    if (chk != JXVGPU_STATUS_OK || len == 0) return chk;
     try {
         float32x4_t sq = vdupq_n_f32(0.0f);
         size_t i = 0;
@@ -300,8 +302,9 @@ jxvgpu_status_t jxvgpu_kernel_dot_q4_0_f32_neon(const void* q4_blocks, const flo
 
 jxvgpu_status_t jxvgpu_kernel_matvec_f32_neon(const float* w, const float* x, float* out, size_t out_rows, size_t in_cols) {
 #if JXVGPU_HAS_ARM_NEON_TU
-    if (out_rows == 0) return JXVGPU_STATUS_OK;
-    if (w == nullptr || x == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w, x, out, out_rows, in_cols, sizeof(float), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) return chk;
     try {
         const size_t end4 = in_cols & ~static_cast<size_t>(3);
         for (size_t r = 0; r < out_rows; ++r) {
@@ -325,8 +328,9 @@ jxvgpu_status_t jxvgpu_kernel_matvec_f32_neon(const float* w, const float* x, fl
 
 jxvgpu_status_t jxvgpu_kernel_matvec_f16_f32_neon(const uint16_t* w_f16, const float* x, float* out, size_t out_rows, size_t in_cols) {
 #if JXVGPU_HAS_ARM_NEON_TU
-    if (out_rows == 0) return JXVGPU_STATUS_OK;
-    if (w_f16 == nullptr || x == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_f16, x, out, out_rows, in_cols, sizeof(uint16_t), 2);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) return chk;
     try {
         for (size_t r = 0; r < out_rows; ++r) {
             const uint16_t* wr = w_f16 + r * in_cols;
@@ -356,8 +360,9 @@ jxvgpu_status_t jxvgpu_kernel_matvec_f16_f32_neon(const uint16_t* w_f16, const f
 
 jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_f32_neon(const void* w_q8, const float* x, float* out, size_t out_rows, size_t blocks_per_row) {
 #if JXVGPU_HAS_ARM_NEON_TU
-    if (out_rows == 0) return JXVGPU_STATUS_OK;
-    if (w_q8 == nullptr || x == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_q8, x, out, out_rows, blocks_per_row, sizeof(RawBlockQ8_0), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) return chk;
     try {
         const auto* base = static_cast<const RawBlockQ8_0*>(w_q8);
         for (size_t r = 0; r < out_rows; ++r) {
@@ -391,8 +396,9 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_f32_neon(const void* w_q8, const float
 
 jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_f32_neon(const void* w_q4, const float* x, float* out, size_t out_rows, size_t blocks_per_row) {
 #if JXVGPU_HAS_ARM_NEON_TU
-    if (out_rows == 0) return JXVGPU_STATUS_OK;
-    if (w_q4 == nullptr || x == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_q4, x, out, out_rows, blocks_per_row, sizeof(RawBlockQ4_0), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) return chk;
     try {
         const auto* base = static_cast<const RawBlockQ4_0*>(w_q4);
         const uint8x16_t mask_lo = vdupq_n_u8(0x0f);

@@ -398,7 +398,10 @@ impl GgufFile {
                     info.dimensions, expected_dims
                 )));
             }
-            if !matches!(info.ggml_type, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+            if !matches!(
+                info.ggml_type,
+                GgmlType::F32 | GgmlType::F16 | GgmlType::BF16
+            ) {
                 return Err(JxError::Unsupported(format!(
                     "GGUF norm tensor '{name}' has unsupported quantized type {:?} (expected F32/F16/BF16)",
                     info.ggml_type
@@ -816,7 +819,10 @@ mod tests {
     fn r6_3_rejects_corrupt_offsets_alignment_overlaps_duplicates_and_releases_resources() {
         // 1. Truncated file (cut mid-header and mid-payload)
         let valid_raw = build_synthetic_gguf_v3(
-            &[("general.architecture", GgufMetadataValue::String("llama".into()))],
+            &[(
+                "general.architecture",
+                GgufMetadataValue::String("llama".into()),
+            )],
             &[("w", vec![8], GgmlType::F32, vec![0u8; 32])],
         );
         assert!(GgufFile::from_bytes(valid_raw[..12].to_vec()).is_err());
@@ -843,10 +849,8 @@ mod tests {
         assert!(GgufFile::from_bytes(dup_tensor).is_err());
 
         // 4. Non-power-of-two general.alignment rejected
-        let bad_align = build_synthetic_gguf_v3(
-            &[("general.alignment", GgufMetadataValue::UInt32(24))],
-            &[],
-        );
+        let bad_align =
+            build_synthetic_gguf_v3(&[("general.alignment", GgufMetadataValue::UInt32(24))], &[]);
         assert!(GgufFile::from_bytes(bad_align).is_err());
 
         // 5. Unsupported quantization type id (999) rejected
@@ -898,7 +902,10 @@ mod tests {
         // 8. Non-finite rms_norm_eps rejected in validate_for_inference
         let bad_eps = build_synthetic_gguf_v3(
             &[
-                ("general.architecture", GgufMetadataValue::String("llama".into())),
+                (
+                    "general.architecture",
+                    GgufMetadataValue::String("llama".into()),
+                ),
                 ("llama.embedding_length", GgufMetadataValue::UInt32(32)),
                 ("llama.feed_forward_length", GgufMetadataValue::UInt32(64)),
                 ("llama.block_count", GgufMetadataValue::UInt32(1)),
@@ -917,7 +924,10 @@ mod tests {
         // 9. Missing transformer tensors rejected and failed load leaves 0 tracked weight bytes
         let incomplete = build_synthetic_gguf_v3(
             &[
-                ("general.architecture", GgufMetadataValue::String("llama".into())),
+                (
+                    "general.architecture",
+                    GgufMetadataValue::String("llama".into()),
+                ),
                 ("llama.embedding_length", GgufMetadataValue::UInt32(32)),
                 ("llama.feed_forward_length", GgufMetadataValue::UInt32(64)),
                 ("llama.block_count", GgufMetadataValue::UInt32(1)),
@@ -925,7 +935,12 @@ mod tests {
                 ("llama.vocab_size", GgufMetadataValue::UInt32(8)),
             ],
             &[
-                ("token_embd.weight", vec![32, 8], GgmlType::F32, vec![0u8; 32 * 8 * 4]),
+                (
+                    "token_embd.weight",
+                    vec![32, 8],
+                    GgmlType::F32,
+                    vec![0u8; 32 * 8 * 4],
+                ),
                 ("unexpected.extra", vec![8], GgmlType::F32, vec![0u8; 32]),
             ],
         );
@@ -938,7 +953,8 @@ mod tests {
         assert!(parsed_inc.validate_transformer_tensors(&spec).is_err());
 
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
-        let disp = jxvgpu_kernels::SimdDispatcher::new(&host, Some(jxvgpu_core::SimdTier::Scalar), 1);
+        let disp =
+            jxvgpu_kernels::SimdDispatcher::new(&host, Some(jxvgpu_core::SimdTier::Scalar), 1);
         let exec = Arc::new(jxvgpu_scheduler::ParallelExecutor::new(
             jxvgpu_scheduler::SchedulerConfig::for_workers(
                 1,
@@ -950,7 +966,10 @@ mod tests {
             jxvgpu_memory::MemoryPolicy::with_budget(32 * 1024 * 1024),
         );
         let mm = Arc::new(crate::ModelMemoryManager::new(mem));
-        assert!(crate::TransformerModel::from_gguf(&parsed_inc, None, Arc::clone(&mm), disp, exec).is_err());
+        assert!(
+            crate::TransformerModel::from_gguf(&parsed_inc, None, Arc::clone(&mm), disp, exec)
+                .is_err()
+        );
         assert_eq!(mm.breakdown().weight_bytes, 0);
         assert_eq!(mm.breakdown().kv_cache_bytes, 0);
     }

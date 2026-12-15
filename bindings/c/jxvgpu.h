@@ -1,6 +1,18 @@
 #ifndef JXVGPU_SDK_C_H
 #define JXVGPU_SDK_C_H
 
+/*
+ * JX-VGPU Stable C11 ABI — Ownership & Memory Rules (R6.4):
+ * - All Rust panics are caught across the FFI boundary (JXVGPU_ERR_PANIC).
+ * - Strings returned by `jxvgpu_discover_host_json()` MUST be freed exclusively with
+ *   `jxvgpu_string_free()` (never C `free()`).
+ * - The pointer returned by `jxvgpu_last_error()` is thread-local borrowed memory valid until
+ *   the next JX-VGPU C ABI call on the same thread; callers MUST NOT free it.
+ * - Opaque handles created by `jxvgpu_device_create_cpu`, `jxvgpu_buffer_allocate`, and
+ *   `jxvgpu_queue_create` MUST be released via `jxvgpu_device_destroy`, `jxvgpu_buffer_free`,
+ *   and `jxvgpu_queue_destroy` respectively. Passing NULL to any destroy/free helper is a safe no-op.
+ */
+
 #include <stddef.h>
 #include <stdint.h>
 

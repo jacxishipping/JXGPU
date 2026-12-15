@@ -80,6 +80,30 @@ int main() {
         return 1;
     }
 
+    // R6.4 negative boundary & exception-detail propagation tests
+    bool caught_zero_alloc = false;
+    try {
+        auto bad = device.allocate(0);
+        (void)bad;
+    } catch (const std::runtime_error& ex) {
+        caught_zero_alloc = std::string(ex.what()).find("size_bytes") != std::string::npos;
+    }
+    if (!caught_zero_alloc) {
+        std::fprintf(stderr, "FAIL: allocate(0) did not throw descriptive runtime_error\n");
+        return 1;
+    }
+
+    bool caught_overflow = false;
+    try {
+        queue.matmul_f32(a, b, out, static_cast<size_t>(-1), 2, 2);
+    } catch (const std::runtime_error& ex) {
+        caught_overflow = std::string(ex.what()).find("overflow") != std::string::npos;
+    }
+    if (!caught_overflow) {
+        std::fprintf(stderr, "FAIL: matmul_f32 overflow did not throw descriptive runtime_error\n");
+        return 1;
+    }
+
     std::printf("PASS: cpp_sdk_tests (C++20 RAII SDK over jxvgpu_api C ABI v%u.%u.%u)\n", ver.major, ver.minor, ver.patch);
     return 0;
 }

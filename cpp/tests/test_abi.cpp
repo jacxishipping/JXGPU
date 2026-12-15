@@ -224,6 +224,38 @@ int main() {
         }
     }
 
+    // R6.4 C ABI boundary hardening tests: null pointers, inverted ranges, size_t overflow,
+    // invalid eps (0, negative, NaN, Inf), and misaligned FP16 weight buffers.
+    const size_t huge = std::numeric_limits<size_t>::max();
+    if (jxvgpu_kernel_vec_add_f32_scalar(nullptr, b.data(), out_ref.data(), 4) != JXVGPU_STATUS_INVALID_ARG) {
+        return fail("vec_add null pointer must return INVALID_ARG");
+    }
+    if (jxvgpu_kernel_matmul_f32_scalar_rows(ma.data(), mb.data(), mc_ref.data(), M, K, COL, 5, 3) != JXVGPU_STATUS_INVALID_ARG) {
+        return fail("matmul row_start > row_end must return INVALID_ARG");
+    }
+    if (jxvgpu_kernel_matmul_f32_scalar_rows(ma.data(), mb.data(), mc_ref.data(), huge, 2, 2, 0, 1) != JXVGPU_STATUS_OVERFLOW) {
+        return fail("matmul m*k overflow must return OVERFLOW");
+    }
+    if (jxvgpu_kernel_matvec_f32_scalar(ma.data(), xv.data(), mv_ref.data(), huge, 2) != JXVGPU_STATUS_OVERFLOW) {
+        return fail("matvec_f32 overflow must return OVERFLOW");
+    }
+    const float bad_eps_vals[4] = {
+        0.0f,
+        -1e-5f,
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity()
+    };
+    for (float bad_eps : bad_eps_vals) {
+        if (jxvgpu_kernel_rms_norm_f32_scalar(a.data(), norm_w.data(), norm_ref.data(), N, bad_eps) != JXVGPU_STATUS_INVALID_ARG) {
+            return fail("rms_norm invalid eps must return INVALID_ARG");
+        }
+    }
+    alignas(16) uint8_t odd_buf[64] = {0};
+    const auto* misaligned_f16 = reinterpret_cast<const uint16_t*>(odd_buf + 1);
+    if (jxvgpu_kernel_matvec_f16_f32_scalar(misaligned_f16, xv.data(), mv_ref.data(), 1, 4) != JXVGPU_STATUS_MISALIGNED) {
+        return fail("misaligned w_f16 must return MISALIGNED");
+    }
+
     std::printf(
         "PASS: jxvgpu_abi_tests (ABI %u.%u.%u, compiler=%s, std=%s, profile=%s, avx2=%d, f16c=%d, avx512=%d)\n",
         info.abi_major,

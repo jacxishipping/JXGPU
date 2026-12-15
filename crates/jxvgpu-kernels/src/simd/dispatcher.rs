@@ -494,7 +494,12 @@ mod tests {
         let scalar_disp = SimdDispatcher::try_new(&host, Some(SimdTier::Scalar), 1).unwrap();
         scalar_disp.dispatch_vec_add(&a, &b, &mut ref_out).unwrap();
 
-        for tier in [SimdTier::Scalar, SimdTier::Avx2Fma, SimdTier::Avx512, SimdTier::Neon] {
+        for tier in [
+            SimdTier::Scalar,
+            SimdTier::Avx2Fma,
+            SimdTier::Avx512,
+            SimdTier::Neon,
+        ] {
             match SimdDispatcher::try_new(&host, Some(tier), 1) {
                 Ok(disp) => {
                     let mut out = vec![0.0f32; a.len()];

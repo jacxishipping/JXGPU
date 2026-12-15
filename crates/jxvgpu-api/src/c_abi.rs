@@ -461,6 +461,11 @@ pub unsafe extern "C" fn jxvgpu_queue_matmul_f32(
                 "jxvgpu_queue_matmul_f32: null handle argument".into(),
             ));
         }
+        if m.checked_mul(k).is_none() || k.checked_mul(n).is_none() || m.checked_mul(n).is_none() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_matmul_f32: matrix dimension multiplication overflow".into(),
+            ));
+        }
         (*queue).0.execute(ComputeKernel::MatMulF32 {
             a: (*a).0.clone(),
             b: (*b).0.clone(),
@@ -519,5 +524,71 @@ mod tests {
         assert!(jxvgpu_last_error().is_null());
         // SAFETY: `dev` was created by `jxvgpu_device_create_cpu`.
         unsafe { jxvgpu_device_destroy(dev) };
+    }
+
+    #[test]
+    fn r6_4_c_abi_rejects_null_handles_zero_alloc_and_dimension_overflow() {
+        let _guard = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut dev: *mut JxVgpuDeviceHandle = std::ptr::null_mut();
+        // SAFETY: Valid pointer to receive device handle.
+        assert_eq!(
+            unsafe { jxvgpu_device_create_cpu(1, 32 * 1024 * 1024, &mut dev) },
+            JXVGPU_OK
+        );
+
+        let mut buf: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        // Zero-byte allocation rejected cleanly.
+        assert_eq!(
+            unsafe { jxvgpu_buffer_allocate(dev, 0, &mut buf) },
+            JXVGPU_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { jxvgpu_buffer_allocate(dev, 64, &mut buf) },
+            JXVGPU_OK
+        );
+
+        let mut queue: *mut JxVgpuQueueHandle = std::ptr::null_mut();
+        assert_eq!(unsafe { jxvgpu_queue_create(dev, &mut queue) }, JXVGPU_OK);
+
+        // Overflowing matmul dimensions rejected before enqueuing.
+        assert_eq!(
+            unsafe { jxvgpu_queue_matmul_f32(queue, buf, buf, buf, usize::MAX, 2, 2) },
+            JXVGPU_ERR_INVALID_ARG
+        );
+        assert!(!jxvgpu_last_error().is_null());
+
+        // Null handle checks on all queue operations.
+        assert_eq!(
+            unsafe { jxvgpu_queue_vec_mul_f32(std::ptr::null(), buf, buf, buf, 4) },
+            JXVGPU_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { jxvgpu_queue_relu_f32(queue, std::ptr::null(), buf, 4) },
+            JXVGPU_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { jxvgpu_queue_dot_f32(queue, buf, std::ptr::null(), buf, 4) },
+            JXVGPU_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { jxvgpu_queue_synchronize(std::ptr::null()) },
+            JXVGPU_ERR_INVALID_ARG
+        );
+
+        // Freeing null pointers is a safe no-op.
+        unsafe {
+            jxvgpu_string_free(std::ptr::null_mut());
+            jxvgpu_buffer_free(std::ptr::null_mut());
+            jxvgpu_queue_destroy(std::ptr::null_mut());
+            jxvgpu_device_destroy(std::ptr::null_mut());
+
+            // Proper allocator pairing cleanup.
+            jxvgpu_queue_destroy(queue);
+            jxvgpu_buffer_free(buf);
+            jxvgpu_device_destroy(dev);
+        }
     }
 }

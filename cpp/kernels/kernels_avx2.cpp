@@ -1,4 +1,5 @@
 #include "jxvgpu_kernels_abi.h"
+#include "abi_validate.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -210,11 +211,10 @@ jxvgpu_status_t jxvgpu_kernel_matmul_f32_avx2_rows(
     size_t row_end
 ) {
 #if JXVGPU_HAS_X86_AVX2_TU
-    if (m == 0 || k == 0 || n == 0 || row_start >= row_end) {
-        return JXVGPU_STATUS_OK;
-    }
-    if (a == nullptr || b == nullptr || c_rows == nullptr || row_end > m) {
-        return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end);
+    if (chk != JXVGPU_STATUS_OK || m == 0 || k == 0 || n == 0 || row_start == row_end) {
+        return chk;
     }
 
     try {
@@ -398,11 +398,9 @@ jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_avx2(
     float eps
 ) {
 #if JXVGPU_HAS_X86_AVX2_TU
-    if (len == 0) {
-        return JXVGPU_STATUS_OK;
-    }
-    if (input == nullptr || weight == nullptr || out == nullptr) {
-        return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk = jxvgpu_abi::validate_rms_norm(input, weight, out, len, eps);
+    if (chk != JXVGPU_STATUS_OK || len == 0) {
+        return chk;
     }
     try {
         __m256 sq0 = _mm256_setzero_ps();
@@ -499,11 +497,10 @@ jxvgpu_status_t jxvgpu_kernel_matvec_f32_avx2(
     size_t in_cols
 ) {
 #if JXVGPU_HAS_X86_AVX2_TU
-    if (out_rows == 0) {
-        return JXVGPU_STATUS_OK;
-    }
-    if (w == nullptr || x == nullptr || out == nullptr) {
-        return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w, x, out, out_rows, in_cols, sizeof(float), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) {
+        return chk;
     }
     try {
         const size_t vec_end = in_cols & ~static_cast<size_t>(7);
@@ -570,11 +567,10 @@ jxvgpu_status_t jxvgpu_kernel_matvec_f16_f32_avx2(
     size_t in_cols
 ) {
 #if JXVGPU_HAS_X86_AVX2_TU
-    if (out_rows == 0) {
-        return JXVGPU_STATUS_OK;
-    }
-    if (w_f16 == nullptr || x == nullptr || out == nullptr) {
-        return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_f16, x, out, out_rows, in_cols, sizeof(uint16_t), 2);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) {
+        return chk;
     }
     try {
         const size_t vec_end = in_cols & ~static_cast<size_t>(7);
@@ -644,11 +640,10 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_f32_avx2(
     size_t blocks_per_row
 ) {
 #if JXVGPU_HAS_X86_AVX2_TU
-    if (out_rows == 0) {
-        return JXVGPU_STATUS_OK;
-    }
-    if (w_q8 == nullptr || x == nullptr || out == nullptr) {
-        return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_q8, x, out, out_rows, blocks_per_row, sizeof(RawBlockQ8_0), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) {
+        return chk;
     }
     try {
         const auto* base = static_cast<const RawBlockQ8_0*>(w_q8);
@@ -718,11 +713,10 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_f32_avx2(
     size_t blocks_per_row
 ) {
 #if JXVGPU_HAS_X86_AVX2_TU
-    if (out_rows == 0) {
-        return JXVGPU_STATUS_OK;
-    }
-    if (w_q4 == nullptr || x == nullptr || out == nullptr) {
-        return JXVGPU_STATUS_INVALID_ARG;
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_q4, x, out, out_rows, blocks_per_row, sizeof(RawBlockQ4_0), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) {
+        return chk;
     }
     try {
         const auto* base = static_cast<const RawBlockQ4_0*>(w_q4);

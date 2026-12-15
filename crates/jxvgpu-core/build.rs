@@ -31,6 +31,14 @@ fn main() {
         "cargo:rerun-if-changed={}",
         cpp_include.join("jxvgpu_kernels_abi.h").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo_root
+            .join("cpp")
+            .join("kernels")
+            .join("abi_validate.hpp")
+            .display()
+    );
     println!("cargo:rerun-if-changed={}", cpp_abi_src.display());
     println!("cargo:rerun-if-changed={}", cpp_scalar_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx2_src.display());
