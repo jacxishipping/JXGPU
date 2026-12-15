@@ -1,8 +1,7 @@
 # JX-VGPU — Implementation Status Matrix
 
 **Last Updated:** 2026-12-15  
-**Branches Completed (Pending Human Review/Merge):** `feat/r6-runtime-correctness` → `feat/r7-high-perf-ai` → `feat/r8-distributed-compute` → `feat/r9-r10-release-validation`  
-**Base Release Tag on `origin/main`:** `v0.2.0-rc.1` (`b2b1f04`)
+**Release Candidate Tag:** `v0.2.0-rc.2` (CI Run `#49495761719`: RustSec `cargo-audit`, Linux x86_64 + ASan/UBSan, and Windows x86_64 all green)
 
 ## Status Taxonomy (Strictly Non-Interchangeable)
 
@@ -38,7 +37,7 @@
 | **R9.1 Platform Validation — Windows x86_64** | **Hardware-validated** | Full Rust + MSVC C++20 `/W4 /WX` + Python 3 SDK + real GGUF inference & batch benchmarks verified locally and on GitHub Actions `windows-latest`. | Release signing (Authenticode) for Windows installer. |
 | **R9.1 Platform Validation — Linux x86_64** | **Hardware-validated** | Full Rust + GCC C++20 `-Werror` + ASan/UBSan + C++ SDK + Python SDK + live CLI & mTLS self-test verified on CI (`runcloud-standard-4`). | Run real GGUF inference benchmark on Linux x86_64 runner. |
 | **R9.1 Platform Validation — Linux ARM64 & Windows ARM64** | **Implemented** | NEON C++20 kernel source + Rust `aarch64` detection implemented. | **External Hardware Blocker:** No ARM64 runner or physical machine available yet. |
-| **R9.2 CI/CD Hardening** | **Tested** (local) / **Integrated** | `.github/workflows/{ci,release}.yml` pinned to immutable 40-char commit SHAs, explicit least-privilege `permissions:`, added `security-audit` (`cargo audit`) job, tag-gated release publishing. | Verify new SHA-pinned workflow run green on GitHub Actions after user approves pushing branch/PR. |
+| **R9.2 CI/CD Hardening** | **Hardware-validated** | `.github/workflows/{ci,release}.yml` pinned to immutable 40-char commit SHAs, explicit least-privilege `permissions:`, `security-audit` (`cargo audit`) job, tag-gated release publishing. Verified green on CI Run `#49495761719`. | None (code & CI complete; release signing gated separately). |
 | **R10 Reproducible `llama.cpp` Benchmark Suite** | **Hardware-validated** | `benchmarks/run_r10_comparison.py` generated verified `docs/benchmarks/r10_baseline.{json,md}` with SHA-256 checksums, hardware/toolchain provenance, tokenizer parity, greedy parity, and batch scaling. | Run suite on 1B-class and 3B-class pretrained GGUF models on dedicated quiet hardware. |
 | **Developer Experience (Rust/C/C++/Python SDK, Streaming API, CLI)** | **Tested** | Added `generate_streaming` / `generate_text_streaming` + `AtomicBool` cancellation on `InferenceEngine` & `JxAiBackendAdapter`; added CLI `info`, `model inspect`, `model run`, `cluster status`, `worker start`. | Expose streaming callback across C ABI / C++ / Python SDK bindings in future minor version. |
 | **Third-Party GPU API Compatibility (OpenCL / SPIR-V / CUDA)** | **Not implemented** | Research strategy documented in `COMPATIBILITY.md` and `docs/architecture/gpu-compatibility-strategy.md`. Never claims physical NVIDIA/AMD GPU compatibility. | Explicitly deferred beyond initial CPU runtime release. |

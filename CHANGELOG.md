@@ -6,7 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added & Hardened — Phases R6–R10 (Feature Branches `feat/r6..r10`)
+## [0.2.0-rc.2] - 2026-12-15
+
+### Added & Hardened — Phases R6–R10
+- **Security Dependency Fix (`RUSTSEC-2026-0620`):** Upgraded `ed25519-dalek` to `3.0.0` / `curve25519-dalek` to `5.1.0`, verified with 0 advisories via `cargo-audit` in CI.
 - **R6.1 SIMD Dispatch Safety:** Added `OsExtendedState` and `verify_os_xsave_state()` (`CPUID OSXSAVE` + `XGETBV(0)` XCR0 YMM/ZMM verification), fallible `SimdDispatcher::try_new` / `with_isa_override -> JxResult`, hardware-independent dispatch tests, and guarded AVX2/F16C/AVX-512 C++ tests.
 - **R6.2 Inference Config & Logit Validation:** Added `GenerationConfig::validate` and `validate_logits` rejecting non-finite/negative temperature, invalid top-p/repetition penalty, out-of-range EOS/prompt tokens, empty/NaN/`+Inf`/all-`-Inf` logits, and zero batch size; verified `max_new_tokens == 0` emits zero tokens.
 - **R6.3 GGUF Loading Reliability:** Hardened GGUF v2/v3 parser to reject duplicate metadata keys/tensor names, unaligned or overlapping tensor byte ranges, invalid `rms_norm_eps`/`rope_theta`/`context_length`, quantized norm weights, and non-block-divisible quantized dimensions, with zero-leak failure cleanup tests.
