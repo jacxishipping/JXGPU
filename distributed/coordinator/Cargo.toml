@@ -15,3 +15,5 @@ serde.workspace = true
 
 [dev-dependencies]
 jxvgpu-dist-worker.workspace = true
+jxvgpu-kernels.workspace = true
+jxvgpu-scheduler.workspace = true

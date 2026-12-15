@@ -105,10 +105,34 @@ enum Commands {
         #[command(subcommand)]
         action: ServerCommands,
     },
-    /// Inspect distributed remote CPU worker status
+    /// Inspect distributed cluster status and live worker observability metrics
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCommands,
+    },
+    /// Inspect or start a distributed remote CPU worker node
     Worker {
         #[command(subcommand)]
         action: WorkerCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClusterCommands {
+    /// Query live cluster capacity, worker health, latency, and throughput (or local readiness)
+    Status {
+        /// Optional live coordinator address (e.g. 127.0.0.1:9443) to query over mTLS
+        #[arg(long)]
+        coordinator: Option<String>,
+        /// TLS server DNS/IP name matching the coordinator certificate SAN
+        #[arg(long, default_value = "localhost")]
+        server_name: String,
+        /// Directory containing ca.pem, <client_id>.pem, and <client_id>.key for live mTLS query
+        #[arg(long)]
+        pki_dir: Option<std::path::PathBuf>,
+        /// Client certificate basename inside pki_dir (default: worker-0)
+        #[arg(long, default_value = "worker-0")]
+        client_id: String,
     },
 }
 
@@ -249,6 +273,7 @@ enum WorkerCommands {
     /// Inspect local worker readiness and mTLS/Ed25519 identity capabilities
     Status,
     /// Connect this machine to a remote JX-VGPU Coordinator over mutual TLS (mTLS)
+    #[command(visible_alias = "start")]
     Join {
         /// Coordinator address (e.g. 192.168.1.10:9443)
         #[arg(long)]
@@ -935,6 +960,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                     } else {
                         Some(allowed_pubkeys)
                     },
+                    max_connections_per_ip_per_minute: 120,
                 };
 
                 let mut coordinator = ClusterCoordinator::start(
@@ -1035,7 +1061,8 @@ fn run(cli: Cli) -> Result<bool, String> {
                 let payload = serde_json::json!({
                     "protocol_version": jxvgpu_dist_protocol::PROTOCOL_VERSION,
                     "mtls_supported": true,
-                    "identity_crypto": "Ed25519 + X.509 mTLS",
+                    "identity_crypto": "Ed25519 + X.509 mTLS + 128-bit Replay Nonce",
+                    "per_ip_rate_limiting": true,
                     "allowlisted_kernels": [
                         "vector_add_f32",
                         "vector_mul_f32",
@@ -1043,7 +1070,9 @@ fn run(cli: Cli) -> Result<bool, String> {
                         "dot_product_f32",
                         "reduce_sum_f32",
                         "rms_norm_rows_f32",
-                        "softmax_rows_f32"
+                        "softmax_rows_f32",
+                        "matvec_q8_0_f32",
+                        "matvec_q4_0_f32"
                     ],
                     "arbitrary_remote_code_execution": false,
                     "default_bind": "127.0.0.1:9443"
@@ -1060,12 +1089,133 @@ fn run(cli: Cli) -> Result<bool, String> {
                         "Protocol      : v{}",
                         jxvgpu_dist_protocol::PROTOCOL_VERSION
                     );
-                    println!("Transport     : Mutual TLS (mTLS) + Ed25519 Signed Identities");
-                    println!("Remote Exec   : Allowlisted kernels only (Zero RCE)");
+                    println!("Transport     : Mutual TLS (mTLS) + Ed25519 + Replay Protection + Rate Limiting");
+                    println!("Remote Exec   : 9 allowlisted kernels (FP32 + Q8_0/Q4_0; Zero RCE)");
                     println!("Default Bind  : 127.0.0.1:9443 (loopback secure default)");
                     println!("Start Command : jxvgpu server start --bind 127.0.0.1:9443 --local-workers 2");
                 }
                 Ok(true)
+            }
+        },
+        Commands::Cluster { action } => match action {
+            ClusterCommands::Status {
+                coordinator,
+                server_name,
+                pki_dir,
+                client_id,
+            } => {
+                if let Some(addr) = coordinator {
+                    let dir = pki_dir.ok_or_else(|| {
+                        "--pki-dir is required when querying a live mTLS --coordinator".to_string()
+                    })?;
+                    let creds = jxvgpu_dist_transport::NodeTlsCredentials::load_pem_files(
+                        &dir.join("ca.pem"),
+                        &dir.join(format!("{client_id}.pem")),
+                        &dir.join(format!("{client_id}.key")),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let client_cfg = build_mtls_client_config(&creds).map_err(|e| e.to_string())?;
+                    let mut stream =
+                        jxvgpu_dist_transport::connect_mtls(&addr, &server_name, client_cfg)
+                            .map_err(|e| e.to_string())?;
+                    jxvgpu_dist_transport::write_message(
+                        &mut stream,
+                        &jxvgpu_dist_protocol::WireMessage::ClusterStatusRequest,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let reply = jxvgpu_dist_transport::read_message(&mut stream)
+                        .map_err(|e| e.to_string())?;
+                    match reply {
+                        jxvgpu_dist_protocol::WireMessage::ClusterStatusResponse(snap) => {
+                            if cli.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&snap)
+                                        .map_err(|e| e.to_string())?
+                                );
+                            } else {
+                                println!(
+                                    "JX-VGPU Live Cluster Status ({}) | mTLS={} | Workers: {}/{} healthy",
+                                    snap.coordinator_bind,
+                                    snap.mtls_enforced,
+                                    snap.healthy_workers,
+                                    snap.total_workers
+                                );
+                                println!(
+                                    "Capacity: {} logical cores | {} RAM budget | Jobs: {} | Tasks: {} ok / {} fail / {} retries",
+                                    snap.total_logical_cores,
+                                    format_gib(snap.total_memory_budget_bytes),
+                                    snap.jobs_completed,
+                                    snap.total_tasks_executed,
+                                    snap.total_tasks_failed,
+                                    snap.tasks_reassigned_on_failure
+                                );
+                                println!(
+                                    "Latency : avg exec={} us | avg transfer={} us | throughput={:.2} tasks/s",
+                                    snap.avg_execution_us,
+                                    snap.avg_transfer_us,
+                                    snap.cluster_throughput_tasks_per_sec
+                                );
+                                for w in &snap.workers {
+                                    println!(
+                                        "  - {:<14} [{}] {} ({}L, {}, exec={}us, xfer={}us, done={}, fail={})",
+                                        w.worker_id,
+                                        if w.healthy { "HEALTHY" } else { "UNHEALTHY" },
+                                        w.peer_addr,
+                                        w.logical_cores,
+                                        w.best_simd,
+                                        w.avg_execution_us,
+                                        w.avg_transfer_us,
+                                        w.completed_tasks,
+                                        w.failed_tasks
+                                    );
+                                }
+                            }
+                            Ok(true)
+                        }
+                        other => Err(format!("unexpected response from coordinator: {other:?}")),
+                    }
+                } else {
+                    let host = runtime.host_capabilities();
+                    let payload = serde_json::json!({
+                        "mode": "local_readiness",
+                        "protocol_version": jxvgpu_dist_protocol::PROTOCOL_VERSION,
+                        "mtls_enforced": true,
+                        "replay_protection": true,
+                        "per_ip_rate_limiting": true,
+                        "local_logical_cores": host.logical_cores,
+                        "local_best_simd": host.simd.best_tier(),
+                        "allowlisted_kernels": [
+                            "vector_add_f32",
+                            "vector_mul_f32",
+                            "matmul_row_block_f32",
+                            "dot_product_f32",
+                            "reduce_sum_f32",
+                            "rms_norm_rows_f32",
+                            "softmax_rows_f32",
+                            "matvec_q8_0_f32",
+                            "matvec_q4_0_f32"
+                        ],
+                        "hint": "Pass --coordinator <HOST:PORT> --pki-dir <DIR> to query a live cluster over mTLS."
+                    });
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "JX-VGPU Cluster Status (Local Readiness — no --coordinator specified)"
+                        );
+                        println!("------------------------------------------------------------");
+                        println!(
+                            "Security      : mTLS + Ed25519 + 128-bit Replay Guard + Rate Limiting"
+                        );
+                        println!("Kernels       : 9 allowlisted (FP32 vector/matmul/norm/softmax + Q8_0/Q4_0)");
+                        println!("Live Query    : jxvgpu cluster status --coordinator <HOST:PORT> --pki-dir <DIR>");
+                    }
+                    Ok(true)
+                }
             }
         },
         Commands::Worker { action } => match action {
@@ -1182,6 +1332,7 @@ mod tests {
             &["jxvgpu", "--json", "kernel", "list"],
             &["jxvgpu", "--json", "memory", "status"],
             &["jxvgpu", "--json", "server", "status"],
+            &["jxvgpu", "--json", "cluster", "status"],
             &["jxvgpu", "--json", "worker", "status"],
         ];
 
@@ -1249,6 +1400,23 @@ mod tests {
             batch.command,
             Commands::Benchmark {
                 target: Some(BenchmarkCommands::Batch { .. })
+            }
+        ));
+
+        let worker_start = Cli::try_parse_from([
+            "jxvgpu",
+            "worker",
+            "start",
+            "--coordinator",
+            "192.168.1.10:9443",
+            "--worker-id",
+            "worker-0",
+        ])
+        .expect("parse worker start alias");
+        assert!(matches!(
+            worker_start.command,
+            Commands::Worker {
+                action: WorkerCommands::Join { .. }
             }
         ));
     }

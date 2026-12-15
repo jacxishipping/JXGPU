@@ -40,6 +40,20 @@ pub enum AllowlistedTask {
         cols: usize,
         input: Vec<f32>,
     },
+    /// Quantized GGML Q8_0 matrix-vector multiplication: `out[out_rows] = W_q8_0[out_rows, in_cols] * input[in_cols]`.
+    MatVecQ8_0F32 {
+        out_rows: usize,
+        in_cols: usize,
+        weights_q8_0: Vec<u8>,
+        input: Vec<f32>,
+    },
+    /// Quantized GGML Q4_0 matrix-vector multiplication: `out[out_rows] = W_q4_0[out_rows, in_cols] * input[in_cols]`.
+    MatVecQ4_0F32 {
+        out_rows: usize,
+        in_cols: usize,
+        weights_q4_0: Vec<u8>,
+        input: Vec<f32>,
+    },
 }
 
 impl AllowlistedTask {
@@ -52,6 +66,8 @@ impl AllowlistedTask {
             AllowlistedTask::ReduceSumF32 { .. } => "reduce_sum_f32",
             AllowlistedTask::RmsNormRowsF32 { .. } => "rms_norm_rows_f32",
             AllowlistedTask::SoftmaxRowsF32 { .. } => "softmax_rows_f32",
+            AllowlistedTask::MatVecQ8_0F32 { .. } => "matvec_q8_0_f32",
+            AllowlistedTask::MatVecQ4_0F32 { .. } => "matvec_q4_0_f32",
         }
     }
 
@@ -122,6 +138,52 @@ impl AllowlistedTask {
                     ));
                 }
             }
+            AllowlistedTask::MatVecQ8_0F32 {
+                out_rows,
+                in_cols,
+                weights_q8_0,
+                input,
+            } => {
+                if *in_cols == 0 || !in_cols.is_multiple_of(32) {
+                    return Err(JxError::InvalidArgument(
+                        "remote matvec_q8_0 requires non-zero in_cols divisible by 32".into(),
+                    ));
+                }
+                let row_bytes = (*in_cols / 32)
+                    .checked_mul(34)
+                    .ok_or_else(|| JxError::InvalidArgument("q8_0 row_bytes overflow".into()))?;
+                let expected_w = out_rows.checked_mul(row_bytes).ok_or_else(|| {
+                    JxError::InvalidArgument("q8_0 weight payload size overflow".into())
+                })?;
+                if weights_q8_0.len() != expected_w || input.len() != *in_cols {
+                    return Err(JxError::InvalidArgument(
+                        "remote matvec_q8_0 dimensions do not match payload".into(),
+                    ));
+                }
+            }
+            AllowlistedTask::MatVecQ4_0F32 {
+                out_rows,
+                in_cols,
+                weights_q4_0,
+                input,
+            } => {
+                if *in_cols == 0 || !in_cols.is_multiple_of(32) {
+                    return Err(JxError::InvalidArgument(
+                        "remote matvec_q4_0 requires non-zero in_cols divisible by 32".into(),
+                    ));
+                }
+                let row_bytes = (*in_cols / 32)
+                    .checked_mul(18)
+                    .ok_or_else(|| JxError::InvalidArgument("q4_0 row_bytes overflow".into()))?;
+                let expected_w = out_rows.checked_mul(row_bytes).ok_or_else(|| {
+                    JxError::InvalidArgument("q4_0 weight payload size overflow".into())
+                })?;
+                if weights_q4_0.len() != expected_w || input.len() != *in_cols {
+                    return Err(JxError::InvalidArgument(
+                        "remote matvec_q4_0 dimensions do not match payload".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -155,6 +217,9 @@ pub struct SignedWorkerIdentity {
     pub worker_id: String,
     pub public_key_hex: String,
     pub timestamp_unix_secs: u64,
+    /// 128-bit CSPRNG random hex nonce bound into the Ed25519 signature for replay protection.
+    #[serde(default)]
+    pub nonce_hex: String,
     pub signature_hex: String,
 }
 
@@ -234,6 +299,14 @@ pub struct WorkerNodeStatus {
     pub completed_tasks: u64,
     pub failed_tasks: u64,
     pub last_heartbeat_age_ms: u64,
+    #[serde(default)]
+    pub active_memory_bytes: u64,
+    #[serde(default)]
+    pub avg_execution_us: u64,
+    #[serde(default)]
+    pub avg_transfer_us: u64,
+    #[serde(default)]
+    pub avg_rtt_us: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +319,16 @@ pub struct ClusterStatusSnapshot {
     pub total_memory_budget_bytes: u64,
     pub jobs_completed: u64,
     pub tasks_reassigned_on_failure: u64,
+    #[serde(default)]
+    pub total_tasks_executed: u64,
+    #[serde(default)]
+    pub total_tasks_failed: u64,
+    #[serde(default)]
+    pub avg_execution_us: u64,
+    #[serde(default)]
+    pub avg_transfer_us: u64,
+    #[serde(default)]
+    pub cluster_throughput_tasks_per_sec: f64,
     pub workers: Vec<WorkerNodeStatus>,
 }
 
@@ -328,5 +411,40 @@ mod tests {
             }
             _ => panic!("wrong decoded variant"),
         }
+
+        // Quantized MatVecQ8_0F32 & MatVecQ4_0F32 validation
+        let valid_q8 = AllowlistedTask::MatVecQ8_0F32 {
+            out_rows: 2,
+            in_cols: 32,
+            weights_q8_0: vec![0u8; 2 * 34],
+            input: vec![1.0; 32],
+        };
+        assert!(valid_q8.validate().is_ok());
+        assert_eq!(valid_q8.kernel_name(), "matvec_q8_0_f32");
+
+        let bad_q8_cols = AllowlistedTask::MatVecQ8_0F32 {
+            out_rows: 2,
+            in_cols: 30,
+            weights_q8_0: vec![0u8; 68],
+            input: vec![1.0; 30],
+        };
+        assert!(bad_q8_cols.validate().is_err());
+
+        let valid_q4 = AllowlistedTask::MatVecQ4_0F32 {
+            out_rows: 3,
+            in_cols: 64,
+            weights_q4_0: vec![0u8; 3 * 2 * 18],
+            input: vec![1.0; 64],
+        };
+        assert!(valid_q4.validate().is_ok());
+        assert_eq!(valid_q4.kernel_name(), "matvec_q4_0_f32");
+
+        let bad_q4_len = AllowlistedTask::MatVecQ4_0F32 {
+            out_rows: 3,
+            in_cols: 64,
+            weights_q4_0: vec![0u8; 10],
+            input: vec![1.0; 64],
+        };
+        assert!(bad_q4_len.validate().is_err());
     }
 }

@@ -294,6 +294,30 @@ pub fn execute_allowlisted_task(
             kernels.matmul_f32(&a_rows, &b, &mut c_rows, m_slice, k, n)?;
             Ok(TaskOutput::VectorF32(c_rows))
         }
+        AllowlistedTask::MatVecQ8_0F32 {
+            out_rows,
+            in_cols: _,
+            weights_q8_0,
+            input,
+        } => {
+            let mut out = vec![0.0f32; out_rows];
+            kernels
+                .dispatcher()
+                .dispatch_matvec_q8_0_f32(&weights_q8_0, &input, &mut out)?;
+            Ok(TaskOutput::VectorF32(out))
+        }
+        AllowlistedTask::MatVecQ4_0F32 {
+            out_rows,
+            in_cols: _,
+            weights_q4_0,
+            input,
+        } => {
+            let mut out = vec![0.0f32; out_rows];
+            kernels
+                .dispatcher()
+                .dispatch_matvec_q4_0_f32(&weights_q4_0, &input, &mut out)?;
+            Ok(TaskOutput::VectorF32(out))
+        }
     }
 }
 
@@ -389,5 +413,60 @@ mod tests {
             }
             _ => panic!("expected vector"),
         }
+
+        // Quantized MatVecQ8_0F32 & MatVecQ4_0F32 vs direct SIMD dispatcher
+        // Build 2 rows of 32 elements (1 block/row) with scale = 1.0 (0x3C00 in f16)
+        let mut q8_weights = vec![0u8; 2 * 34];
+        for r in 0..2 {
+            q8_weights[r * 34] = 0x00;
+            q8_weights[r * 34 + 1] = 0x3C; // f16 1.0
+            for i in 0..32 {
+                q8_weights[r * 34 + 2 + i] = ((r as i8 + 1) * 2) as u8;
+            }
+        }
+        let x = vec![1.0f32; 32];
+        let q8_res = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::MatVecQ8_0F32 {
+                out_rows: 2,
+                in_cols: 32,
+                weights_q8_0: q8_weights.clone(),
+                input: x.clone(),
+            },
+        )
+        .expect("q8 matvec");
+        let mut q8_ref = vec![0.0f32; 2];
+        kernels
+            .dispatcher()
+            .dispatch_matvec_q8_0_f32(&q8_weights, &x, &mut q8_ref)
+            .expect("q8 ref");
+        assert_eq!(q8_res, TaskOutput::VectorF32(q8_ref));
+
+        let mut q4_weights = vec![0u8; 2 * 18];
+        for r in 0..2 {
+            q4_weights[r * 18] = 0x00;
+            q4_weights[r * 18 + 1] = 0x3C; // f16 1.0
+            let nib = (9 + r) as u8; // +1 or +2 after -8 offset
+            let byte = nib | (nib << 4);
+            for i in 0..16 {
+                q4_weights[r * 18 + 2 + i] = byte;
+            }
+        }
+        let q4_res = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::MatVecQ4_0F32 {
+                out_rows: 2,
+                in_cols: 32,
+                weights_q4_0: q4_weights.clone(),
+                input: x.clone(),
+            },
+        )
+        .expect("q4 matvec");
+        let mut q4_ref = vec![0.0f32; 2];
+        kernels
+            .dispatcher()
+            .dispatch_matvec_q4_0_f32(&q4_weights, &x, &mut q4_ref)
+            .expect("q4 ref");
+        assert_eq!(q4_res, TaskOutput::VectorF32(q4_ref));
     }
 }

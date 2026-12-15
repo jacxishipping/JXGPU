@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -5,7 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
@@ -253,24 +254,92 @@ impl WorkerIdentityKey {
         })
     }
 
-    /// Produces a fresh timestamped Ed25519 signature proving ownership of `worker_id`.
+    /// Produces a fresh timestamped + 128-bit random-nonce Ed25519 signature proving ownership
+    /// of `worker_id` with cryptographic replay protection.
     pub fn sign_registration(&self) -> SignedWorkerIdentity {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let msg = format!("jxvgpu-register:{}:{ts}", self.worker_id);
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let nonce_hex = to_hex(&nonce);
+        let msg = format!("jxvgpu-register:{}:{ts}:{nonce_hex}", self.worker_id);
         let sig = self.signing_key.sign(msg.as_bytes());
         SignedWorkerIdentity {
             worker_id: self.worker_id.clone(),
             public_key_hex: self.public_key_hex(),
             timestamp_unix_secs: ts,
+            nonce_hex,
             signature_hex: to_hex(&sig.to_bytes()),
         }
     }
 }
 
-/// Verifies a `SignedWorkerIdentity` Ed25519 signature and timestamp freshness (within 300s).
+/// Bounded nonce replay guard tracking recently verified registration nonces within the
+/// freshness window (`ttl_secs`, default 300s) so captured registration handshakes cannot be replayed.
+pub struct ReplayGuard {
+    ttl_secs: u64,
+    max_entries: usize,
+    seen: HashMap<String, u64>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl Default for ReplayGuard {
+    fn default() -> Self {
+        Self::new(300, 16_384)
+    }
+}
+
+impl ReplayGuard {
+    pub fn new(ttl_secs: u64, max_entries: usize) -> Self {
+        Self {
+            ttl_secs: ttl_secs.max(1),
+            max_entries: max_entries.max(16),
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Evicts expired nonces and enforces the replay cache size ceiling.
+    fn prune(&mut self, now_secs: u64) {
+        while let Some((_nonce, seen_at)) = self.order.front() {
+            let expired = now_secs.saturating_sub(*seen_at) > self.ttl_secs;
+            if expired || self.seen.len() >= self.max_entries {
+                if let Some((n, _)) = self.order.pop_front() {
+                    self.seen.remove(&n);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Checks whether `nonce_hex` has already been consumed within the replay window, and records it if fresh.
+    pub fn check_and_record(&mut self, nonce_hex: &str) -> JxResult<()> {
+        if nonce_hex.len() != 32 {
+            return Err(JxError::InvalidArgument(
+                "registration identity missing 128-bit replay nonce".into(),
+            ));
+        }
+        let _ = from_hex(nonce_hex)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.prune(now);
+        if self.seen.contains_key(nonce_hex) {
+            return Err(JxError::Device(
+                "replayed worker registration nonce rejected".into(),
+            ));
+        }
+        self.seen.insert(nonce_hex.to_string(), now);
+        self.order.push_back((nonce_hex.to_string(), now));
+        Ok(())
+    }
+}
+
+/// Verifies a `SignedWorkerIdentity` Ed25519 signature, 128-bit nonce presence, and timestamp freshness (within 300s).
 pub fn verify_worker_identity(
     identity: &SignedWorkerIdentity,
     allowed_pubkeys_hex: Option<&[String]>,
@@ -283,6 +352,14 @@ pub fn verify_worker_identity(
             )));
         }
     }
+
+    if identity.nonce_hex.len() != 32 {
+        return Err(JxError::InvalidArgument(format!(
+            "worker '{}' registration missing valid 128-bit hex nonce",
+            identity.worker_id
+        )));
+    }
+    let _ = from_hex(&identity.nonce_hex)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -309,8 +386,8 @@ pub fn verify_worker_identity(
     let signature = Signature::from_bytes(&sig_arr);
 
     let msg = format!(
-        "jxvgpu-register:{}:{}",
-        identity.worker_id, identity.timestamp_unix_secs
+        "jxvgpu-register:{}:{}:{}",
+        identity.worker_id, identity.timestamp_unix_secs, identity.nonce_hex
     );
     verifying_key
         .verify(msg.as_bytes(), &signature)
@@ -320,6 +397,16 @@ pub fn verify_worker_identity(
                 identity.worker_id
             ))
         })
+}
+
+/// Verifies `identity` cryptographically AND rejects any previously seen nonce via `replay_guard`.
+pub fn verify_worker_identity_with_replay_guard(
+    identity: &SignedWorkerIdentity,
+    allowed_pubkeys_hex: Option<&[String]>,
+    replay_guard: &mut ReplayGuard,
+) -> JxResult<()> {
+    verify_worker_identity(identity, allowed_pubkeys_hex)?;
+    replay_guard.check_and_record(&identity.nonce_hex)
 }
 
 /// Opens a mutual-TLS client stream to `addr` (verifying `server_dns_name`).
@@ -424,6 +511,34 @@ mod tests {
 
         // Reject unlisted public key
         assert!(verify_worker_identity(&signed, Some(&["00".repeat(32)])).is_err());
+
+        // Replay protection (R8.2): first use succeeds, exact replay is rejected, fresh registration succeeds
+        let mut guard = ReplayGuard::default();
+        verify_worker_identity_with_replay_guard(
+            &signed,
+            Some(&[key.public_key_hex()]),
+            &mut guard,
+        )
+        .expect("first registration must succeed");
+        let replay_err = verify_worker_identity_with_replay_guard(
+            &signed,
+            Some(&[key.public_key_hex()]),
+            &mut guard,
+        )
+        .unwrap_err();
+        assert!(
+            replay_err.to_string().contains("replay"),
+            "unexpected replay error: {replay_err}"
+        );
+
+        let mut tampered_nonce = signed.clone();
+        tampered_nonce.nonce_hex = "ab".repeat(16);
+        assert!(verify_worker_identity(&tampered_nonce, None).is_err());
+
+        let fresh = key.sign_registration();
+        assert_ne!(fresh.nonce_hex, signed.nonce_hex);
+        verify_worker_identity_with_replay_guard(&fresh, Some(&[key.public_key_hex()]), &mut guard)
+            .expect("fresh nonce registration must succeed");
 
         // Persisted Ed25519 key roundtrip (JXV-H09)
         let tmp_key =

@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use jxvgpu_core::{JxError, JxResult};
+use jxvgpu_core::{JxError, JxResult, SimdTier};
 use jxvgpu_dist_protocol::{
     AllowlistedTask, ClusterStatusSnapshot, TaskOutput, WireMessage, WorkerCapabilities,
     WorkerNodeStatus, PROTOCOL_VERSION,
 };
-use jxvgpu_dist_transport::{accept_mtls, read_message, verify_worker_identity, write_message};
+use jxvgpu_dist_transport::{
+    accept_mtls, read_message, verify_worker_identity_with_replay_guard, write_message, ReplayGuard,
+};
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,6 +32,8 @@ pub struct CoordinatorConfig {
     pub worker_timeout_ms: u64,
     /// Optional explicit allowlist of authorized worker Ed25519 public keys (hex).
     pub allowed_worker_pubkeys_hex: Option<Vec<String>>,
+    /// Per-source-IP sliding-window connection rate limit (connections per 60 seconds; 0 = unlimited).
+    pub max_connections_per_ip_per_minute: usize,
 }
 
 impl Default for CoordinatorConfig {
@@ -39,7 +43,176 @@ impl Default for CoordinatorConfig {
             heartbeat_interval_ms: 250,
             worker_timeout_ms: 2_000,
             allowed_worker_pubkeys_hex: None,
+            max_connections_per_ip_per_minute: 120,
         }
+    }
+}
+
+/// Communication-vs-computation cost-model decision for distributed offloading (R8.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffloadDecision {
+    pub should_offload: bool,
+    pub estimated_local_compute_us: f64,
+    pub estimated_remote_total_us: f64,
+    pub reason: String,
+}
+
+/// Evaluates whether offloading a workload with `estimated_flops` and `payload_bytes` to a
+/// cluster of `healthy_workers` with observed `avg_rtt_us` is expected to beat local execution.
+///
+/// Prevents assigning tiny workloads to remote machines when serialization + network transfer
+/// overhead exceeds expected compute savings.
+pub fn evaluate_offload_cost(
+    estimated_flops: u64,
+    payload_bytes: usize,
+    healthy_workers: usize,
+    avg_rtt_us: u64,
+    assumed_link_gbps: f64,
+) -> OffloadDecision {
+    if healthy_workers == 0 {
+        return OffloadDecision {
+            should_offload: false,
+            estimated_local_compute_us: 0.0,
+            estimated_remote_total_us: f64::INFINITY,
+            reason: "no healthy remote workers available".into(),
+        };
+    }
+    // Conservative 40 GFLOP/s baseline single-host CPU throughput estimate.
+    let local_compute_us = (estimated_flops as f64) / 40_000.0;
+    let link_bytes_per_us = (assumed_link_gbps.max(0.01) * 1e9 / 8.0) / 1e6;
+    // Account for JSON/frame serialization overhead (~2.5x wire expansion on f32 arrays) + RTT.
+    let transfer_us =
+        (payload_bytes as f64 * 2.5) / link_bytes_per_us + (avg_rtt_us.max(250) as f64);
+    let remote_compute_us = local_compute_us / (healthy_workers as f64);
+    let remote_total_us = transfer_us + remote_compute_us;
+    let should_offload = healthy_workers >= 1 && remote_total_us < local_compute_us;
+    let reason = if should_offload {
+        format!(
+            "offload beneficial: remote ~{remote_total_us:.1} us < local ~{local_compute_us:.1} us across {healthy_workers} workers"
+        )
+    } else {
+        format!(
+            "run locally: transfer+RTT overhead (~{transfer_us:.1} us) exceeds compute savings (~{local_compute_us:.1} us local vs ~{remote_total_us:.1} us remote)"
+        )
+    };
+    OffloadDecision {
+        should_offload,
+        estimated_local_compute_us: local_compute_us,
+        estimated_remote_total_us: remote_total_us,
+        reason,
+    }
+}
+
+/// Computes a resource-aware scheduling weight for a worker node using its cores, SIMD tier,
+/// available memory headroom, active task load, and observed EWMA RTT (R8.3).
+pub fn score_worker_capabilities(
+    caps: &WorkerCapabilities,
+    active_tasks: usize,
+    active_memory_bytes: u64,
+    avg_rtt_us: u64,
+) -> f64 {
+    let simd_factor = match caps.best_simd {
+        SimdTier::Avx512 => 4.5,
+        SimdTier::Avx2Fma => 3.6,
+        SimdTier::Sve => 3.4,
+        SimdTier::Avx2 => 3.2,
+        SimdTier::Neon => 2.8,
+        SimdTier::Avx => 2.2,
+        SimdTier::Sse42 => 1.8,
+        SimdTier::Sse2 => 1.5,
+        SimdTier::Scalar => 1.0,
+    };
+    let effective_threads = caps.max_worker_threads.min(caps.logical_cores).max(1) as f64;
+    let avail_mem = caps
+        .advertised_memory_budget_bytes
+        .saturating_sub(active_memory_bytes);
+    let mem_factor = if caps.advertised_memory_budget_bytes == 0 {
+        0.25
+    } else {
+        ((avail_mem as f64) / (caps.advertised_memory_budget_bytes as f64)).clamp(0.1, 1.0)
+    };
+    let load_factor = 1.0 / (1.0 + active_tasks as f64);
+    let rtt_factor = 1.0 / (1.0 + (avg_rtt_us as f64) / 2_000.0);
+    effective_threads * simd_factor * mem_factor * load_factor * rtt_factor
+}
+
+/// Partitions `total_items` into contiguous `[start, end)` slices roughly proportional to positive
+/// worker capacity `weights`, guaranteeing complete non-overlapping coverage of `0..total_items`.
+pub fn partition_ranges_by_weights(total_items: usize, weights: &[f64]) -> Vec<(usize, usize)> {
+    if total_items == 0 || weights.is_empty() {
+        return Vec::new();
+    }
+    let count = weights.len().min(total_items);
+    let slice = &weights[..count];
+    let total_weight: f64 = slice
+        .iter()
+        .map(|w| if w.is_finite() && *w > 0.0 { *w } else { 1.0 })
+        .sum();
+    let mut ranges = Vec::with_capacity(count);
+    let mut cursor = 0usize;
+    for (idx, &w) in slice.iter().enumerate() {
+        if cursor >= total_items {
+            break;
+        }
+        let remaining_items = total_items - cursor;
+        let remaining_parts = count - idx;
+        let share = if remaining_parts == 1 {
+            remaining_items
+        } else {
+            let safe_w = if w.is_finite() && w > 0.0 { w } else { 1.0 };
+            let raw = ((total_items as f64) * (safe_w / total_weight)).round() as usize;
+            raw.clamp(1, remaining_items.saturating_sub(remaining_parts - 1))
+        };
+        ranges.push((cursor, cursor + share));
+        cursor += share;
+    }
+    ranges
+}
+
+struct PeerRateLimiter {
+    max_per_minute: usize,
+    windows: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl PeerRateLimiter {
+    fn new(max_per_minute: usize) -> Self {
+        Self {
+            max_per_minute,
+            windows: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr) -> bool {
+        if self.max_per_minute == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        if self.windows.len() > 4096 && !self.windows.contains_key(&ip) {
+            self.windows.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) > window {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+        }
+        let entries = self.windows.entry(ip).or_default();
+        while let Some(&front) = entries.front() {
+            if now.duration_since(front) > window {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entries.len() >= self.max_per_minute {
+            return false;
+        }
+        entries.push_back(now);
+        true
     }
 }
 
@@ -52,12 +225,64 @@ struct RegisteredWorker {
     active_tasks: usize,
     completed_tasks: u64,
     failed_tasks: u64,
+    active_memory_bytes: u64,
+    total_execution_us: u64,
+    total_transfer_us: u64,
+    measured_tasks: u64,
+    avg_rtt_us: u64,
 }
 
-#[derive(Default)]
+impl RegisteredWorker {
+    fn score(&self) -> f64 {
+        score_worker_capabilities(
+            &self.capabilities,
+            self.active_tasks,
+            self.active_memory_bytes,
+            self.avg_rtt_us,
+        )
+    }
+
+    fn record_task_timing(&mut self, exec_us: u64, roundtrip_us: u64) {
+        let transfer_us = roundtrip_us.saturating_sub(exec_us);
+        self.total_execution_us = self.total_execution_us.saturating_add(exec_us);
+        self.total_transfer_us = self.total_transfer_us.saturating_add(transfer_us);
+        self.measured_tasks = self.measured_tasks.saturating_add(1);
+        self.avg_rtt_us = if self.avg_rtt_us == 0 {
+            transfer_us
+        } else {
+            (self.avg_rtt_us * 3 + transfer_us) / 4
+        };
+    }
+
+    fn avg_execution_us(&self) -> u64 {
+        self.total_execution_us
+            .checked_div(self.measured_tasks)
+            .unwrap_or(0)
+    }
+
+    fn avg_transfer_us(&self) -> u64 {
+        self.total_transfer_us
+            .checked_div(self.measured_tasks)
+            .unwrap_or(0)
+    }
+}
+
 struct ClusterState {
     workers: BTreeMap<String, Arc<Mutex<RegisteredWorker>>>,
     audit_log: Vec<String>,
+    replay_guard: ReplayGuard,
+    started_at: Instant,
+}
+
+impl Default for ClusterState {
+    fn default() -> Self {
+        Self {
+            workers: BTreeMap::new(),
+            audit_log: Vec::new(),
+            replay_guard: ReplayGuard::default(),
+            started_at: Instant::now(),
+        }
+    }
 }
 
 struct HandshakeSlotGuard {
@@ -105,6 +330,9 @@ impl ClusterCoordinator {
         let hb_ms = cfg.heartbeat_interval_ms;
         let jobs_bg = Arc::clone(&jobs_completed);
         let reassigned_bg = Arc::clone(&tasks_reassigned);
+        let rate_limiter = Arc::new(Mutex::new(PeerRateLimiter::new(
+            cfg.max_connections_per_ip_per_minute,
+        )));
 
         let accept_thread = thread::Builder::new()
             .name("jxvgpu-coordinator-accept".to_string())
@@ -112,6 +340,20 @@ impl ClusterCoordinator {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((tcp, peer)) => {
+                            let allowed_by_rate = rate_limiter
+                                .lock()
+                                .map(|mut rl| rl.allow(peer.ip()))
+                                .unwrap_or(true);
+                            if !allowed_by_rate {
+                                if let Ok(mut st) = state_bg.lock() {
+                                    st.audit_log.push(format!(
+                                        "REJECT_RATE_LIMIT peer={peer}"
+                                    ));
+                                }
+                                drop(tcp);
+                                continue;
+                            }
+
                             let in_flight = active_handshakes.fetch_add(1, Ordering::AcqRel);
                             if in_flight >= MAX_CONCURRENT_HANDSHAKES {
                                 active_handshakes.fetch_sub(1, Ordering::AcqRel);
@@ -286,17 +528,11 @@ impl ClusterCoordinator {
         }
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let worker_pool = self.healthy_workers()?;
-        let num_partitions = worker_pool.len().min(m).max(1);
-        let rows_per_part = m.div_ceil(num_partitions);
+        let weights = self.healthy_worker_weights()?;
+        let row_ranges = partition_ranges_by_weights(m, &weights);
 
         let mut partitions: Vec<(usize, usize, AllowlistedTask)> = Vec::new();
-        for p in 0..num_partitions {
-            let row_start = p * rows_per_part;
-            if row_start >= m {
-                break;
-            }
-            let row_end = (row_start + rows_per_part).min(m);
+        for (row_start, row_end) in row_ranges {
             let m_slice = row_end - row_start;
             let a_rows = a[row_start * k..row_end * k].to_vec();
             partitions.push((
@@ -676,16 +912,194 @@ impl ClusterCoordinator {
         Ok(results)
     }
 
+    /// Evaluates the R8.3 communication-vs-computation cost model against live cluster telemetry.
+    pub fn evaluate_offload_for_cluster(
+        &self,
+        estimated_flops: u64,
+        payload_bytes: usize,
+        assumed_link_gbps: f64,
+    ) -> OffloadDecision {
+        let snap = self.status();
+        evaluate_offload_cost(
+            estimated_flops,
+            payload_bytes,
+            snap.healthy_workers,
+            snap.avg_transfer_us,
+            assumed_link_gbps,
+        )
+    }
+
+    /// Distributes a quantized GGML `Q8_0` matrix-vector multiplication `out[out_rows] = W_q8_0 * input`
+    /// across healthy workers partitioned proportionally by compute score, with automatic failover (R8.4).
+    pub fn distributed_matvec_q8_0_f32(
+        &self,
+        weights_q8_0: &[u8],
+        input: &[f32],
+        out_rows: usize,
+    ) -> JxResult<Vec<f32>> {
+        let in_cols = input.len();
+        if out_rows == 0 || in_cols == 0 || !in_cols.is_multiple_of(32) {
+            return Err(JxError::InvalidArgument(
+                "distributed_matvec_q8_0_f32 requires non-zero out_rows and in_cols divisible by 32"
+                    .into(),
+            ));
+        }
+        let row_bytes = (in_cols / 32)
+            .checked_mul(34)
+            .ok_or_else(|| JxError::InvalidArgument("q8_0 row_bytes overflow".into()))?;
+        let expected_bytes = out_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| JxError::InvalidArgument("q8_0 weight length overflow".into()))?;
+        if weights_q8_0.len() != expected_bytes {
+            return Err(JxError::InvalidArgument(format!(
+                "distributed_matvec_q8_0_f32 weight bytes ({}) != expected ({expected_bytes})",
+                weights_q8_0.len()
+            )));
+        }
+
+        let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let weights = self.healthy_worker_weights()?;
+        let ranges = partition_ranges_by_weights(out_rows, &weights);
+
+        let mut tasks = Vec::with_capacity(ranges.len());
+        for &(row_start, row_end) in &ranges {
+            tasks.push(AllowlistedTask::MatVecQ8_0F32 {
+                out_rows: row_end - row_start,
+                in_cols,
+                weights_q8_0: weights_q8_0[row_start * row_bytes..row_end * row_bytes].to_vec(),
+                input: input.to_vec(),
+            });
+        }
+
+        let outputs = self.dispatch_partitions(job_id, tasks)?;
+        let mut out = vec![0.0f32; out_rows];
+        for ((row_start, row_end), output) in ranges.into_iter().zip(outputs) {
+            match output {
+                TaskOutput::VectorF32(vals) if vals.len() == row_end - row_start => {
+                    out[row_start..row_end].copy_from_slice(&vals);
+                }
+                _ => {
+                    return Err(JxError::Device(
+                        "malformed worker output for distributed_matvec_q8_0_f32".into(),
+                    ));
+                }
+            }
+        }
+        self.jobs_completed.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    /// Distributes a quantized GGML `Q4_0` matrix-vector multiplication `out[out_rows] = W_q4_0 * input`
+    /// across healthy workers partitioned proportionally by compute score, with automatic failover (R8.4).
+    pub fn distributed_matvec_q4_0_f32(
+        &self,
+        weights_q4_0: &[u8],
+        input: &[f32],
+        out_rows: usize,
+    ) -> JxResult<Vec<f32>> {
+        let in_cols = input.len();
+        if out_rows == 0 || in_cols == 0 || !in_cols.is_multiple_of(32) {
+            return Err(JxError::InvalidArgument(
+                "distributed_matvec_q4_0_f32 requires non-zero out_rows and in_cols divisible by 32"
+                    .into(),
+            ));
+        }
+        let row_bytes = (in_cols / 32)
+            .checked_mul(18)
+            .ok_or_else(|| JxError::InvalidArgument("q4_0 row_bytes overflow".into()))?;
+        let expected_bytes = out_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| JxError::InvalidArgument("q4_0 weight length overflow".into()))?;
+        if weights_q4_0.len() != expected_bytes {
+            return Err(JxError::InvalidArgument(format!(
+                "distributed_matvec_q4_0_f32 weight bytes ({}) != expected ({expected_bytes})",
+                weights_q4_0.len()
+            )));
+        }
+
+        let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let weights = self.healthy_worker_weights()?;
+        let ranges = partition_ranges_by_weights(out_rows, &weights);
+
+        let mut tasks = Vec::with_capacity(ranges.len());
+        for &(row_start, row_end) in &ranges {
+            tasks.push(AllowlistedTask::MatVecQ4_0F32 {
+                out_rows: row_end - row_start,
+                in_cols,
+                weights_q4_0: weights_q4_0[row_start * row_bytes..row_end * row_bytes].to_vec(),
+                input: input.to_vec(),
+            });
+        }
+
+        let outputs = self.dispatch_partitions(job_id, tasks)?;
+        let mut out = vec![0.0f32; out_rows];
+        for ((row_start, row_end), output) in ranges.into_iter().zip(outputs) {
+            match output {
+                TaskOutput::VectorF32(vals) if vals.len() == row_end - row_start => {
+                    out[row_start..row_end].copy_from_slice(&vals);
+                }
+                _ => {
+                    return Err(JxError::Device(
+                        "malformed worker output for distributed_matvec_q4_0_f32".into(),
+                    ));
+                }
+            }
+        }
+        self.jobs_completed.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    fn healthy_worker_weights(&self) -> JxResult<Vec<f64>> {
+        let workers = self.healthy_workers()?;
+        let mut scores: Vec<f64> = workers
+            .iter()
+            .filter_map(|w| w.lock().ok().map(|g| g.score()))
+            .collect();
+        if scores.is_empty() {
+            return Err(JxError::Device(
+                "no healthy authenticated workers connected to coordinator".into(),
+            ));
+        }
+        scores.sort_by(|a, b| b.total_cmp(a));
+        Ok(scores)
+    }
+
     fn dispatch_partitions(
         &self,
         job_id: u64,
         tasks: Vec<AllowlistedTask>,
     ) -> JxResult<Vec<TaskOutput>> {
+        // Snapshot the resource-ranked worker list ONCE for this job so parallel partitions
+        // deterministically fan out across distinct workers matching `partition_ranges_by_weights`.
+        let ranked_worker_ids: Vec<String> = {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| JxError::Device("cluster state lock poisoned".into()))?;
+            let mut scored: Vec<(String, f64)> = st
+                .workers
+                .iter()
+                .filter_map(|(id, w)| {
+                    w.lock()
+                        .ok()
+                        .filter(|g| g.healthy)
+                        .map(|g| (id.clone(), g.score()))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.into_iter().map(|(id, _)| id).collect()
+        };
+
         let mut handles = Vec::with_capacity(tasks.len());
         for (task_idx, task) in tasks.into_iter().enumerate() {
             let task_id = (task_idx + 1) as u64;
             let state_for_thread = Arc::clone(&self.state);
             let cancelled_for_thread = Arc::clone(&self.cancelled_jobs);
+            let preferred_worker_id = if ranked_worker_ids.is_empty() {
+                None
+            } else {
+                Some(ranked_worker_ids[task_idx % ranked_worker_ids.len()].clone())
+            };
             let preferred_idx = task_idx;
 
             handles.push(thread::spawn(move || {
@@ -695,6 +1109,7 @@ impl ClusterCoordinator {
                     job_id,
                     task_id,
                     preferred_idx,
+                    preferred_worker_id,
                     task,
                 )
             }));
@@ -789,15 +1204,21 @@ fn handle_incoming_connection(
                 Err(JxError::InvalidArgument(
                     "signed identity worker_id does not match capabilities.worker_id".into(),
                 ))
+            } else if let Ok(mut st) = state_bg.lock() {
+                verify_worker_identity_with_replay_guard(
+                    &identity,
+                    allowed_keys.as_deref(),
+                    &mut st.replay_guard,
+                )
             } else {
-                verify_worker_identity(&identity, allowed_keys.as_deref())
+                Err(JxError::Device("cluster state lock poisoned".into()))
             };
 
             match auth_res {
                 Ok(()) => {
                     let ack = WireMessage::RegisterAck {
                         accepted: true,
-                        reason: "authenticated via mTLS + Ed25519".into(),
+                        reason: "authenticated via mTLS + Ed25519 + replay nonce".into(),
                         heartbeat_interval_ms: hb_ms,
                     };
                     if write_message(&mut tls, &ack).is_ok() {
@@ -813,6 +1234,11 @@ fn handle_incoming_connection(
                             active_tasks: 0,
                             completed_tasks: 0,
                             failed_tasks: 0,
+                            active_memory_bytes: 0,
+                            total_execution_us: 0,
+                            total_transfer_us: 0,
+                            measured_tasks: 0,
+                            avg_rtt_us: 0,
                         };
                         if let Ok(mut st) = state_bg.lock() {
                             st.audit_log
@@ -831,8 +1257,13 @@ fn handle_incoming_connection(
                         },
                     );
                     if let Ok(mut st) = state_bg.lock() {
+                        let tag = if err.to_string().contains("replay") {
+                            "REJECT_REPLAY"
+                        } else {
+                            "REJECT"
+                        };
                         st.audit_log.push(format!(
-                            "REJECT worker={} peer={peer} reason={err}",
+                            "{tag} worker={} peer={peer} reason={err}",
                             identity.worker_id
                         ));
                     }
@@ -895,6 +1326,7 @@ fn reap_worker_heartbeats(state: &Arc<Mutex<ClusterState>>, worker_timeout: Dura
                                 w.last_heartbeat = Instant::now();
                                 w.completed_tasks = w.completed_tasks.max(ping.completed_tasks);
                                 w.failed_tasks = w.failed_tasks.max(ping.failed_tasks);
+                                w.active_memory_bytes = ping.active_memory_bytes;
                             }
                             Ok(_) => {
                                 w.last_heartbeat = Instant::now();
@@ -960,6 +1392,7 @@ fn execute_with_failover(
     job_id: u64,
     task_id: u64,
     preferred_idx: usize,
+    preferred_worker_id: Option<String>,
     task: AllowlistedTask,
 ) -> JxResult<(TaskOutput, u64)> {
     let mut attempts = 0u64;
@@ -970,16 +1403,22 @@ fn execute_with_failover(
             return Err(JxError::Cancelled);
         }
 
-        let candidates: Vec<(String, Arc<Mutex<RegisteredWorker>>)> = {
+        let mut candidates: Vec<(String, f64, Arc<Mutex<RegisteredWorker>>)> = {
             let st = state
                 .lock()
                 .map_err(|_| JxError::Device("cluster state lock poisoned".into()))?;
             st.workers
                 .iter()
-                .filter(|(_, w)| w.lock().map(|g| g.healthy).unwrap_or(false))
-                .map(|(id, w)| (id.clone(), Arc::clone(w)))
+                .filter_map(|(id, w)| {
+                    w.lock()
+                        .ok()
+                        .filter(|g| g.healthy)
+                        .map(|g| (id.clone(), g.score(), Arc::clone(w)))
+                })
                 .collect()
         };
+        // Rank healthy workers by descending resource-aware score (cores * SIMD * memory * load * RTT).
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         if candidates.is_empty() {
             return Err(JxError::Device(format!(
@@ -987,8 +1426,15 @@ fn execute_with_failover(
             )));
         }
 
-        let pick = (preferred_idx + attempts as usize) % candidates.len();
-        let (worker_id, worker_arc) = &candidates[pick];
+        let pick = if attempts == 0 {
+            preferred_worker_id
+                .as_deref()
+                .and_then(|pid| candidates.iter().position(|(id, _, _)| id == pid))
+                .unwrap_or(preferred_idx % candidates.len())
+        } else {
+            (preferred_idx + attempts as usize) % candidates.len()
+        };
+        let (worker_id, _, worker_arc) = &candidates[pick];
 
         let exec_outcome = {
             let mut w = worker_arc
@@ -1000,6 +1446,7 @@ fn execute_with_failover(
                 let _ = w.stream.get_ref().set_read_timeout(Some(TASK_IO_TIMEOUT));
                 let _ = w.stream.get_ref().set_write_timeout(Some(TASK_IO_TIMEOUT));
                 w.active_tasks += 1;
+                let t0 = Instant::now();
                 let send_res = write_message(
                     &mut w.stream,
                     &WireMessage::ExecuteTask {
@@ -1012,11 +1459,13 @@ fn execute_with_failover(
                     Ok(()) => read_until_task_reply(&mut w, job_id, task_id),
                     Err(e) => Err(e),
                 };
+                let roundtrip_us = t0.elapsed().as_micros() as u64;
                 w.active_tasks = w.active_tasks.saturating_sub(1);
 
                 match result {
-                    Ok(out) => {
+                    Ok((out, exec_us)) => {
                         w.completed_tasks += 1;
+                        w.record_task_timing(exec_us, roundtrip_us);
                         w.last_heartbeat = Instant::now();
                         Ok(out)
                     }
@@ -1056,21 +1505,23 @@ fn read_until_task_reply(
     worker: &mut RegisteredWorker,
     job_id: u64,
     task_id: u64,
-) -> JxResult<TaskOutput> {
+) -> JxResult<(TaskOutput, u64)> {
     loop {
         match read_message(&mut worker.stream)? {
             WireMessage::Heartbeat(ping) => {
                 worker.last_heartbeat = Instant::now();
                 worker.completed_tasks = worker.completed_tasks.max(ping.completed_tasks);
                 worker.failed_tasks = worker.failed_tasks.max(ping.failed_tasks);
+                worker.active_memory_bytes = ping.active_memory_bytes;
             }
             WireMessage::TaskResult {
                 job_id: rj,
                 task_id: rt,
+                execution_us,
                 output,
                 ..
             } if rj == job_id && rt == task_id => {
-                return Ok(output);
+                return Ok((output, execution_us));
             }
             WireMessage::TaskCancelled {
                 job_id: rj,
@@ -1106,8 +1557,15 @@ fn build_status_snapshot(
     let mut healthy_workers = 0usize;
     let mut total_logical_cores = 0usize;
     let mut total_memory_budget_bytes = 0u64;
+    let mut total_tasks_executed = 0u64;
+    let mut total_tasks_failed = 0u64;
+    let mut total_exec_us = 0u64;
+    let mut total_transfer_us = 0u64;
+    let mut total_measured = 0u64;
+    let mut uptime_secs = 0.001f64;
 
     if let Ok(st) = state.lock() {
+        uptime_secs = st.started_at.elapsed().as_secs_f64().max(0.001);
         for w_arc in st.workers.values() {
             if let Ok(w) = w_arc.lock() {
                 if w.healthy {
@@ -1116,6 +1574,12 @@ fn build_status_snapshot(
                     total_memory_budget_bytes = total_memory_budget_bytes
                         .saturating_add(w.capabilities.advertised_memory_budget_bytes);
                 }
+                total_tasks_executed = total_tasks_executed.saturating_add(w.completed_tasks);
+                total_tasks_failed = total_tasks_failed.saturating_add(w.failed_tasks);
+                total_exec_us = total_exec_us.saturating_add(w.total_execution_us);
+                total_transfer_us = total_transfer_us.saturating_add(w.total_transfer_us);
+                total_measured = total_measured.saturating_add(w.measured_tasks);
+
                 workers.push(WorkerNodeStatus {
                     worker_id: w.capabilities.worker_id.clone(),
                     peer_addr: w.peer_addr.clone(),
@@ -1129,10 +1593,17 @@ fn build_status_snapshot(
                     completed_tasks: w.completed_tasks,
                     failed_tasks: w.failed_tasks,
                     last_heartbeat_age_ms: w.last_heartbeat.elapsed().as_millis() as u64,
+                    active_memory_bytes: w.active_memory_bytes,
+                    avg_execution_us: w.avg_execution_us(),
+                    avg_transfer_us: w.avg_transfer_us(),
+                    avg_rtt_us: w.avg_rtt_us,
                 });
             }
         }
     }
+
+    let avg_execution_us = total_exec_us.checked_div(total_measured).unwrap_or(0);
+    let avg_transfer_us = total_transfer_us.checked_div(total_measured).unwrap_or(0);
 
     ClusterStatusSnapshot {
         coordinator_bind: bind_addr.to_string(),
@@ -1143,6 +1614,11 @@ fn build_status_snapshot(
         total_memory_budget_bytes,
         jobs_completed,
         tasks_reassigned_on_failure: tasks_reassigned,
+        total_tasks_executed,
+        total_tasks_failed,
+        avg_execution_us,
+        avg_transfer_us,
+        cluster_throughput_tasks_per_sec: (total_tasks_executed as f64) / uptime_secs,
         workers,
     }
 }
@@ -1183,6 +1659,7 @@ mod tests {
             heartbeat_interval_ms: 100,
             worker_timeout_ms,
             allowed_worker_pubkeys_hex: Some(vec![key_a.public_key_hex(), key_b.public_key_hex()]),
+            max_connections_per_ip_per_minute: 120,
         };
 
         let coordinator = ClusterCoordinator::start(
@@ -1410,6 +1887,7 @@ mod tests {
                 heartbeat_interval_ms: 150,
                 worker_timeout_ms: 2_000,
                 allowed_worker_pubkeys_hex: Some(vec![key_good.public_key_hex()]),
+                max_connections_per_ip_per_minute: 120,
             },
             build_mtls_server_config(&server_creds).expect("server tls"),
         )
@@ -1443,6 +1921,244 @@ mod tests {
         );
 
         worker.stop();
+        coordinator.stop();
+    }
+
+    #[test]
+    fn r8_2_rejects_replayed_registration_and_enforces_per_ip_rate_limit() {
+        let pki = ClusterPki::generate_cluster_ca("jxvgpu-r8-sec").expect("CA");
+        let server_creds = pki
+            .issue_node_cert("coordinator", &["localhost", "127.0.0.1"], true)
+            .expect("server cert");
+        let worker_creds = pki
+            .issue_node_cert("worker-replay", &["localhost"], false)
+            .expect("worker cert");
+        let key = WorkerIdentityKey::generate("worker-replay");
+        let client_tls = build_mtls_client_config(&worker_creds).expect("client tls");
+
+        let mut coordinator = ClusterCoordinator::start(
+            CoordinatorConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                heartbeat_interval_ms: 200,
+                worker_timeout_ms: 2_000,
+                allowed_worker_pubkeys_hex: Some(vec![key.public_key_hex()]),
+                max_connections_per_ip_per_minute: 3,
+            },
+            build_mtls_server_config(&server_creds).expect("server tls"),
+        )
+        .expect("start coordinator");
+
+        let signed = key.sign_registration();
+        let caps = WorkerCapabilities {
+            worker_id: "worker-replay".into(),
+            hostname: "host-a".into(),
+            architecture: "x86_64".into(),
+            os: "linux".into(),
+            cpu_model: "TestCPU".into(),
+            physical_cores: 4,
+            logical_cores: 8,
+            best_simd: SimdTier::Avx2,
+            advertised_memory_budget_bytes: 1024 * 1024 * 1024,
+            max_worker_threads: 4,
+            is_physical_gpu: false,
+        };
+        let reg = WireMessage::RegisterWorker {
+            protocol_version: PROTOCOL_VERSION,
+            identity: signed,
+            capabilities: caps,
+        };
+
+        // Connection 1: legitimate registration succeeds
+        let mut s1 = connect_mtls(
+            coordinator.bind_addr(),
+            "localhost",
+            Arc::clone(&client_tls),
+        )
+        .expect("c1");
+        write_message(&mut s1, &reg).expect("send reg 1");
+        match read_message(&mut s1).expect("ack 1") {
+            WireMessage::RegisterAck { accepted: true, .. } => {}
+            other => panic!("expected accepted=true on first registration, got {other:?}"),
+        }
+
+        // Connection 2: exact replay of the captured RegisterWorker message MUST be rejected
+        let mut s2 = connect_mtls(
+            coordinator.bind_addr(),
+            "localhost",
+            Arc::clone(&client_tls),
+        )
+        .expect("c2");
+        write_message(&mut s2, &reg).expect("send replay reg");
+        match read_message(&mut s2).expect("ack 2") {
+            WireMessage::RegisterAck {
+                accepted: false,
+                reason,
+                ..
+            } => assert!(
+                reason.contains("replay"),
+                "expected replay rejection reason, got: {reason}"
+            ),
+            other => panic!("replayed registration must be rejected, got {other:?}"),
+        }
+
+        // Connection 3 consumes the remaining per-IP slot; connection 4 must hit rate limit
+        let _s3 = TcpStream::connect(coordinator.bind_addr()).expect("c3");
+        let _s4 = TcpStream::connect(coordinator.bind_addr()).expect("c4");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !coordinator
+                .audit_log()
+                .iter()
+                .any(|l| l.contains("REJECT_RATE_LIMIT"))
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let log = coordinator.audit_log();
+        assert!(
+            log.iter().any(|l| l.contains("REJECT_REPLAY")),
+            "audit log must record REJECT_REPLAY: {log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l.contains("REJECT_RATE_LIMIT")),
+            "audit log must record REJECT_RATE_LIMIT: {log:?}"
+        );
+
+        coordinator.stop();
+    }
+
+    #[test]
+    fn r8_3_r8_4_r8_5_resource_scoring_cost_model_quantized_parity_and_telemetry() {
+        // 1. Resource-aware scoring & capacity-weighted partitioning (R8.3)
+        let fast = WorkerCapabilities {
+            worker_id: "fast-avx512".into(),
+            hostname: "node-a".into(),
+            architecture: "x86_64".into(),
+            os: "linux".into(),
+            cpu_model: "Xeon".into(),
+            physical_cores: 16,
+            logical_cores: 32,
+            best_simd: SimdTier::Avx512,
+            advertised_memory_budget_bytes: 16 * 1024 * 1024 * 1024,
+            max_worker_threads: 16,
+            is_physical_gpu: false,
+        };
+        let slow = WorkerCapabilities {
+            worker_id: "small-scalar".into(),
+            hostname: "node-b".into(),
+            architecture: "x86_64".into(),
+            os: "linux".into(),
+            cpu_model: "Atom".into(),
+            physical_cores: 2,
+            logical_cores: 2,
+            best_simd: SimdTier::Scalar,
+            advertised_memory_budget_bytes: 2 * 1024 * 1024 * 1024,
+            max_worker_threads: 2,
+            is_physical_gpu: false,
+        };
+        let fast_score = score_worker_capabilities(&fast, 0, 0, 200);
+        let slow_score = score_worker_capabilities(&slow, 0, 0, 200);
+        assert!(fast_score > slow_score * 10.0);
+
+        let ranges = partition_ranges_by_weights(100, &[fast_score, slow_score]);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].0, 0);
+        assert_eq!(ranges[1].1, 100);
+        assert!(
+            (ranges[0].1 - ranges[0].0) > (ranges[1].1 - ranges[1].0) * 5,
+            "higher-capacity worker must receive proportionally larger slice: {ranges:?}"
+        );
+
+        // Cost model: tiny task runs locally; large compute-bound task offloads to cluster
+        let tiny = evaluate_offload_cost(4_096, 16_384, 4, 500, 1.0);
+        assert!(!tiny.should_offload, "tiny workload should stay local");
+        let large = evaluate_offload_cost(2_000_000_000, 2 * 1024 * 1024, 4, 500, 10.0);
+        assert!(large.should_offload, "large GEMM should offload to cluster");
+
+        // 2. Distributed Q8_0 and Q4_0 matvec numerical consistency vs local SIMD execution (R8.4)
+        let (_pki, mut coordinator, mut worker_a, mut worker_b) = start_two_worker_cluster(2_000);
+        let out_rows = 16usize;
+        let in_cols = 64usize;
+        let blocks_per_row = in_cols / 32;
+        let x: Vec<f32> = (0..in_cols).map(|i| ((i as f32) - 32.0) * 0.125).collect();
+
+        let mut q8_w = vec![0u8; out_rows * blocks_per_row * 34];
+        for r in 0..out_rows {
+            for b in 0..blocks_per_row {
+                let off = (r * blocks_per_row + b) * 34;
+                q8_w[off] = 0x00;
+                q8_w[off + 1] = 0x38; // f16 0.5
+                for i in 0..32 {
+                    q8_w[off + 2 + i] = (((r + b + i) % 15) as i8 - 7) as u8;
+                }
+            }
+        }
+        let mut q4_w = vec![0u8; out_rows * blocks_per_row * 18];
+        for r in 0..out_rows {
+            for b in 0..blocks_per_row {
+                let off = (r * blocks_per_row + b) * 18;
+                q4_w[off] = 0x00;
+                q4_w[off + 1] = 0x38; // f16 0.5
+                for i in 0..16 {
+                    let lo = ((r + i) % 15) as u8;
+                    let hi = ((r + b + i + 3) % 15) as u8;
+                    q4_w[off + 2 + i] = lo | (hi << 4);
+                }
+            }
+        }
+
+        let dist_q8 = coordinator
+            .distributed_matvec_q8_0_f32(&q8_w, &x, out_rows)
+            .expect("distributed q8_0");
+        let dist_q4 = coordinator
+            .distributed_matvec_q4_0_f32(&q4_w, &x, out_rows)
+            .expect("distributed q4_0");
+
+        // Compare against local worker execution of the exact same task
+        let local_host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let local_exec = Arc::new(jxvgpu_scheduler::ParallelExecutor::new(
+            jxvgpu_scheduler::SchedulerConfig::for_workers(
+                2,
+                jxvgpu_scheduler::SchedulingPolicy::Balanced,
+            ),
+        ));
+        let local_kernels = jxvgpu_kernels::KernelEngine::new(&local_host, None, local_exec);
+        let mut local_q8 = vec![0.0f32; out_rows];
+        local_kernels
+            .dispatcher()
+            .dispatch_matvec_q8_0_f32(&q8_w, &x, &mut local_q8)
+            .expect("local q8");
+        let mut local_q4 = vec![0.0f32; out_rows];
+        local_kernels
+            .dispatcher()
+            .dispatch_matvec_q4_0_f32(&q4_w, &x, &mut local_q4)
+            .expect("local q4");
+
+        for i in 0..out_rows {
+            assert!(
+                (dist_q8[i] - local_q8[i]).abs() < 1e-4,
+                "Q8_0 mismatch at row {i}: dist={} local={}",
+                dist_q8[i],
+                local_q8[i]
+            );
+            assert!(
+                (dist_q4[i] - local_q4[i]).abs() < 1e-4,
+                "Q4_0 mismatch at row {i}: dist={} local={}",
+                dist_q4[i],
+                local_q4[i]
+            );
+        }
+
+        // 3. Live cluster observability telemetry (R8.5)
+        let snap = coordinator.status();
+        assert_eq!(snap.jobs_completed, 2);
+        assert!(snap.total_tasks_executed >= 2);
+        assert!(snap.cluster_throughput_tasks_per_sec > 0.0);
+        let live_offload =
+            coordinator.evaluate_offload_for_cluster(2_000_000_000, 1024 * 1024, 10.0);
+        assert!(live_offload.should_offload);
+
+        worker_a.stop();
+        worker_b.stop();
         coordinator.stop();
     }
 }
