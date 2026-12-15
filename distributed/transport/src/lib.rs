@@ -212,8 +212,9 @@ pub struct WorkerIdentityKey {
 
 impl WorkerIdentityKey {
     pub fn generate(worker_id: impl Into<String>) -> Self {
-        let mut csprng = OsRng;
-        let signing_key = SigningKey::generate(&mut csprng);
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
         Self {
             worker_id: worker_id.into(),
             signing_key,
