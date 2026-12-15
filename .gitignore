@@ -15,3 +15,5 @@ Thumbs.db
 .agents/
 .claude/
 .codex/
+.venv/
+*.egg-info/
