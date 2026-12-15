@@ -477,6 +477,7 @@ impl TransformerModel {
             kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
                 grouped_query_attention_f32(
                     &self.dispatcher,
+                    Some(&self.executor),
                     &scratch.q,
                     k_hist,
                     v_hist,

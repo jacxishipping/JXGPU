@@ -9,6 +9,7 @@ use jxvgpu_tensor::{bf16_to_f32, f16_to_f32, f32_to_f16};
 
 use crate::gguf::{GgmlType, SharedByteRegion};
 use crate::model_memory::WeightMemoryGuard;
+use crate::send_ptr::{SendConstPtr, SendMutPtr};
 
 pub const QK8_0: usize = 32;
 pub const QK4_0: usize = 32;
@@ -182,30 +183,6 @@ pub struct QuantizedWeightMatrix {
     row_bytes: usize,
     bytes: WeightBytes,
     _mem_guard: Option<Arc<WeightMemoryGuard>>,
-}
-
-#[derive(Clone, Copy)]
-struct SendMutPtr(*mut f32);
-// SAFETY: Used to partition disjoint output feature columns across worker threads.
-unsafe impl Send for SendMutPtr {}
-unsafe impl Sync for SendMutPtr {}
-impl SendMutPtr {
-    #[inline]
-    fn get(self) -> *mut f32 {
-        self.0
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SendConstPtr<T>(*const T);
-// SAFETY: Read-only input and weight buffers outlive `parallel_for` (which unconditionally joins all chunks).
-unsafe impl<T> Send for SendConstPtr<T> {}
-unsafe impl<T> Sync for SendConstPtr<T> {}
-impl<T> SendConstPtr<T> {
-    #[inline]
-    fn get(self) -> *const T {
-        self.0
-    }
 }
 
 impl QuantizedWeightMatrix {
@@ -429,9 +406,9 @@ impl QuantizedWeightMatrix {
 
         if let (true, Some(exec)) = (use_parallel, executor) {
             let chunk = out_f.div_ceil(exec.num_workers() * 2).max(16);
-            let pin = SendConstPtr(input.as_ptr());
-            let pb = SendConstPtr(all_bytes.as_ptr());
-            let pout = SendMutPtr(out.as_mut_ptr());
+            let pin = SendConstPtr::new(input.as_ptr());
+            let pb = SendConstPtr::new(all_bytes.as_ptr());
+            let pout = SendMutPtr::new(out.as_mut_ptr());
             let disp = dispatcher.clone();
 
             exec.parallel_for(out_f, chunk, move |o_start, o_end| {

@@ -3,6 +3,7 @@ pub mod gguf;
 pub mod inference;
 pub mod model_memory;
 pub mod quantized_matmul;
+mod send_ptr;
 pub mod tokenizer;
 pub mod transformer;
 

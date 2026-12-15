@@ -125,3 +125,14 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 | `gelu_f32` | Scalar (1T Reference) | 12391.7 | 84.62 | 1.00x | — | `0.00e0` |
 | `gelu_f32` | AVX-512 (1T SIMD) | 887.9 | 1181.01 | 13.96x | 1.00x | `8.94e-8` |
 | `gelu_f32` | AVX-512 (8T Parallel Rows) | 371.6 | 2821.94 | **34.61x** | **2.39x** | `8.94e-8` |
+### GQA Attention SIMD & Parallel Results (2026-12-15)
+
+- **Command:** `cargo test --release -p jxvgpu-ai bench_gqa_simd_parallel -- --ignored --nocapture`
+- **Workload:** prefill `q_seq=64`, `start_pos=64` (`kv=128`), `num_q_heads=8`, `num_kv_heads=2`, `head_dim=64`; 2 warm-up / 20 measured iterations (scalar reference: 5 iterations).
+- **Method:** scalar dot-product reference vs `dispatch_dot` scoring + dispatcher softmax (1T) vs AVX-512F 8T parallel heads.
+
+| Backend | Mean Latency (us) | Speedup vs Scalar |
+| --- | --- | --- |
+| Scalar reference | 6697.5 | 1.00x |
+| AVX-512 (1T SIMD) | 2722.1 | 2.46x |
+| AVX-512 (8T Parallel Heads) | 802.1 | **8.35x** |
