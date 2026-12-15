@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{JxError, JxResult};
 
 pub const EXPECTED_ABI_MAJOR: u32 = 0;
-pub const EXPECTED_ABI_MINOR: u32 = 4;
+pub const EXPECTED_ABI_MINOR: u32 = 5;
 
 const STATUS_OK: i32 = 0;
 const STATUS_INVALID_ARG: i32 = 1;
@@ -160,6 +160,50 @@ extern "C" {
         num_blocks: usize,
         out_sum: *mut f32,
     ) -> i32;
+
+    // Reduce sum & RMSNorm
+    fn jxvgpu_kernel_reduce_sum_f32_scalar(input: *const f32, len: usize, out_sum: *mut f32) -> i32;
+    fn jxvgpu_kernel_reduce_sum_f32_avx2(input: *const f32, len: usize, out_sum: *mut f32) -> i32;
+    fn jxvgpu_kernel_reduce_sum_f32_avx512(input: *const f32, len: usize, out_sum: *mut f32) -> i32;
+    fn jxvgpu_kernel_reduce_sum_f32_neon(input: *const f32, len: usize, out_sum: *mut f32) -> i32;
+
+    fn jxvgpu_kernel_rms_norm_f32_scalar(input: *const f32, weight: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+    fn jxvgpu_kernel_rms_norm_f32_avx2(input: *const f32, weight: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+    fn jxvgpu_kernel_rms_norm_f32_avx512(input: *const f32, weight: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+    fn jxvgpu_kernel_rms_norm_f32_neon(input: *const f32, weight: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+
+    // ARM NEON kernels
+    fn jxvgpu_kernel_vec_add_f32_neon(a: *const f32, b: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_vec_mul_f32_neon(a: *const f32, b: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_dot_f32_neon(a: *const f32, b: *const f32, len: usize, out_sum: *mut f32) -> i32;
+    fn jxvgpu_kernel_relu_f32_neon(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_matmul_f32_neon_rows(
+        a: *const f32, b: *const f32, c_rows: *mut f32,
+        m: usize, k: usize, n: usize, row_start: usize, row_end: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_dot_q8_0_f32_neon(q8_blocks: *const core::ffi::c_void, x: *const f32, num_blocks: usize, out_sum: *mut f32) -> i32;
+    fn jxvgpu_kernel_dot_q4_0_f32_neon(q4_blocks: *const core::ffi::c_void, x: *const f32, num_blocks: usize, out_sum: *mut f32) -> i32;
+
+    // Multi-row GEMV kernels (F32, F16, Q8_0, Q4_0)
+    fn jxvgpu_kernel_matvec_f32_scalar(w: *const f32, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+    fn jxvgpu_kernel_matvec_f32_avx2(w: *const f32, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+    fn jxvgpu_kernel_matvec_f32_avx512(w: *const f32, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+    fn jxvgpu_kernel_matvec_f32_neon(w: *const f32, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+
+    fn jxvgpu_kernel_matvec_f16_f32_scalar(w_f16: *const u16, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+    fn jxvgpu_kernel_matvec_f16_f32_avx2(w_f16: *const u16, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+    fn jxvgpu_kernel_matvec_f16_f32_avx512(w_f16: *const u16, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+    fn jxvgpu_kernel_matvec_f16_f32_neon(w_f16: *const u16, x: *const f32, out: *mut f32, out_rows: usize, in_cols: usize) -> i32;
+
+    fn jxvgpu_kernel_matvec_q8_0_f32_scalar(w_q8: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
+    fn jxvgpu_kernel_matvec_q8_0_f32_avx2(w_q8: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
+    fn jxvgpu_kernel_matvec_q8_0_f32_avx512(w_q8: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
+    fn jxvgpu_kernel_matvec_q8_0_f32_neon(w_q8: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
+
+    fn jxvgpu_kernel_matvec_q4_0_f32_scalar(w_q4: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
+    fn jxvgpu_kernel_matvec_q4_0_f32_avx2(w_q4: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
+    fn jxvgpu_kernel_matvec_q4_0_f32_avx512(w_q4: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
+    fn jxvgpu_kernel_matvec_q4_0_f32_neon(w_q4: *const core::ffi::c_void, x: *const f32, out: *mut f32, out_rows: usize, blocks_per_row: usize) -> i32;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -513,10 +557,10 @@ impl CppKernelBridge {
     }
 
     pub fn dot_q8_0_f32_avx2(q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
-        Self::ensure_avx2_fma()?;
+        Self::ensure_avx2_fma_f16c()?;
         let num_blocks = Self::check_quant_dot(q8_bytes.len(), x.len(), 34, "dot_q8_0_f32_avx2")?;
         let mut out_sum = 0.0f32;
-        // SAFETY: AVX2+FMA verified; buffer lengths validated.
+        // SAFETY: AVX2+FMA+F16C verified; buffer lengths validated.
         let status = unsafe {
             jxvgpu_kernel_dot_q8_0_f32_avx2(
                 q8_bytes.as_ptr() as *const core::ffi::c_void,
@@ -530,10 +574,10 @@ impl CppKernelBridge {
     }
 
     pub fn dot_q8_0_f32_avx512(q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
-        Self::ensure_avx512f()?;
+        Self::ensure_avx512f_f16c()?;
         let num_blocks = Self::check_quant_dot(q8_bytes.len(), x.len(), 34, "dot_q8_0_f32_avx512")?;
         let mut out_sum = 0.0f32;
-        // SAFETY: AVX-512F verified; buffer lengths validated.
+        // SAFETY: AVX-512F+F16C verified; buffer lengths validated.
         let status = unsafe {
             jxvgpu_kernel_dot_q8_0_f32_avx512(
                 q8_bytes.as_ptr() as *const core::ffi::c_void,
@@ -563,10 +607,10 @@ impl CppKernelBridge {
     }
 
     pub fn dot_q4_0_f32_avx2(q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
-        Self::ensure_avx2_fma()?;
+        Self::ensure_avx2_fma_f16c()?;
         let num_blocks = Self::check_quant_dot(q4_bytes.len(), x.len(), 18, "dot_q4_0_f32_avx2")?;
         let mut out_sum = 0.0f32;
-        // SAFETY: AVX2+FMA verified; buffer lengths validated.
+        // SAFETY: AVX2+FMA+F16C verified; buffer lengths validated.
         let status = unsafe {
             jxvgpu_kernel_dot_q4_0_f32_avx2(
                 q4_bytes.as_ptr() as *const core::ffi::c_void,
@@ -580,10 +624,10 @@ impl CppKernelBridge {
     }
 
     pub fn dot_q4_0_f32_avx512(q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
-        Self::ensure_avx512f()?;
+        Self::ensure_avx512f_f16c()?;
         let num_blocks = Self::check_quant_dot(q4_bytes.len(), x.len(), 18, "dot_q4_0_f32_avx512")?;
         let mut out_sum = 0.0f32;
-        // SAFETY: AVX-512F verified; buffer lengths validated.
+        // SAFETY: AVX-512F+F16C verified; buffer lengths validated.
         let status = unsafe {
             jxvgpu_kernel_dot_q4_0_f32_avx512(
                 q4_bytes.as_ptr() as *const core::ffi::c_void,
@@ -594,6 +638,338 @@ impl CppKernelBridge {
         };
         map_status(status, "jxvgpu_kernel_dot_q4_0_f32_avx512")?;
         Ok(out_sum)
+    }
+
+    // --- ARM NEON wrappers ---
+
+    pub fn vec_add_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_add_f32_neon")?;
+        let status = unsafe {
+            jxvgpu_kernel_vec_add_f32_neon(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_add_f32_neon")
+    }
+
+    pub fn vec_mul_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        Self::check_binary_len(a.len(), b.len(), out.len(), "vec_mul_f32_neon")?;
+        let status = unsafe {
+            jxvgpu_kernel_vec_mul_f32_neon(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len())
+        };
+        map_status(status, "jxvgpu_kernel_vec_mul_f32_neon")
+    }
+
+    pub fn dot_f32_neon(a: &[f32], b: &[f32]) -> JxResult<f32> {
+        Self::ensure_neon()?;
+        if a.len() != b.len() {
+            return Err(JxError::InvalidArgument("dot_f32_neon length mismatch".into()));
+        }
+        let mut out_sum = 0.0f32;
+        let status = unsafe { jxvgpu_kernel_dot_f32_neon(a.as_ptr(), b.as_ptr(), a.len(), &mut out_sum) };
+        map_status(status, "jxvgpu_kernel_dot_f32_neon")?;
+        Ok(out_sum)
+    }
+
+    pub fn relu_f32_neon(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument("relu_f32_neon length mismatch".into()));
+        }
+        let status = unsafe { jxvgpu_kernel_relu_f32_neon(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(status, "jxvgpu_kernel_relu_f32_neon")
+    }
+
+    pub fn matmul_f32_neon_rows(
+        a: &[f32],
+        b: &[f32],
+        c_rows: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        Self::check_matmul_rows(a, b, c_rows, m, k, n, row_start, row_end)?;
+        let status = unsafe {
+            jxvgpu_kernel_matmul_f32_neon_rows(
+                a.as_ptr(), b.as_ptr(), c_rows.as_mut_ptr(), m, k, n, row_start, row_end,
+            )
+        };
+        map_status(status, "jxvgpu_kernel_matmul_f32_neon_rows")
+    }
+
+    pub fn dot_q8_0_f32_neon(q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        Self::ensure_neon()?;
+        let num_blocks = Self::check_quant_dot(q8_bytes.len(), x.len(), 34, "dot_q8_0_f32_neon")?;
+        let mut out_sum = 0.0f32;
+        let status = unsafe {
+            jxvgpu_kernel_dot_q8_0_f32_neon(q8_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), num_blocks, &mut out_sum)
+        };
+        map_status(status, "jxvgpu_kernel_dot_q8_0_f32_neon")?;
+        Ok(out_sum)
+    }
+
+    pub fn dot_q4_0_f32_neon(q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        Self::ensure_neon()?;
+        let num_blocks = Self::check_quant_dot(q4_bytes.len(), x.len(), 18, "dot_q4_0_f32_neon")?;
+        let mut out_sum = 0.0f32;
+        let status = unsafe {
+            jxvgpu_kernel_dot_q4_0_f32_neon(q4_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), num_blocks, &mut out_sum)
+        };
+        map_status(status, "jxvgpu_kernel_dot_q4_0_f32_neon")?;
+        Ok(out_sum)
+    }
+
+    // --- Reduce sum & RMSNorm wrappers ---
+
+    pub fn reduce_sum_f32_scalar(input: &[f32]) -> JxResult<f32> {
+        let mut out = 0.0f32;
+        let st = unsafe { jxvgpu_kernel_reduce_sum_f32_scalar(input.as_ptr(), input.len(), &mut out) };
+        map_status(st, "jxvgpu_kernel_reduce_sum_f32_scalar")?;
+        Ok(out)
+    }
+
+    pub fn reduce_sum_f32_avx2(input: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx2_fma()?;
+        let mut out = 0.0f32;
+        let st = unsafe { jxvgpu_kernel_reduce_sum_f32_avx2(input.as_ptr(), input.len(), &mut out) };
+        map_status(st, "jxvgpu_kernel_reduce_sum_f32_avx2")?;
+        Ok(out)
+    }
+
+    pub fn reduce_sum_f32_avx512(input: &[f32]) -> JxResult<f32> {
+        Self::ensure_avx512f()?;
+        let mut out = 0.0f32;
+        let st = unsafe { jxvgpu_kernel_reduce_sum_f32_avx512(input.as_ptr(), input.len(), &mut out) };
+        map_status(st, "jxvgpu_kernel_reduce_sum_f32_avx512")?;
+        Ok(out)
+    }
+
+    pub fn reduce_sum_f32_neon(input: &[f32]) -> JxResult<f32> {
+        Self::ensure_neon()?;
+        let mut out = 0.0f32;
+        let st = unsafe { jxvgpu_kernel_reduce_sum_f32_neon(input.as_ptr(), input.len(), &mut out) };
+        map_status(st, "jxvgpu_kernel_reduce_sum_f32_neon")?;
+        Ok(out)
+    }
+
+    pub fn rms_norm_f32_scalar(input: &[f32], weight: &[f32], out: &mut [f32], eps: f32) -> JxResult<()> {
+        Self::check_binary_len(input.len(), weight.len(), out.len(), "rms_norm_f32_scalar")?;
+        let st = unsafe { jxvgpu_kernel_rms_norm_f32_scalar(input.as_ptr(), weight.as_ptr(), out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_rms_norm_f32_scalar")
+    }
+
+    pub fn rms_norm_f32_avx2(input: &[f32], weight: &[f32], out: &mut [f32], eps: f32) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        Self::check_binary_len(input.len(), weight.len(), out.len(), "rms_norm_f32_avx2")?;
+        let st = unsafe { jxvgpu_kernel_rms_norm_f32_avx2(input.as_ptr(), weight.as_ptr(), out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_rms_norm_f32_avx2")
+    }
+
+    pub fn rms_norm_f32_avx512(input: &[f32], weight: &[f32], out: &mut [f32], eps: f32) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        Self::check_binary_len(input.len(), weight.len(), out.len(), "rms_norm_f32_avx512")?;
+        let st = unsafe { jxvgpu_kernel_rms_norm_f32_avx512(input.as_ptr(), weight.as_ptr(), out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_rms_norm_f32_avx512")
+    }
+
+    pub fn rms_norm_f32_neon(input: &[f32], weight: &[f32], out: &mut [f32], eps: f32) -> JxResult<()> {
+        Self::ensure_neon()?;
+        Self::check_binary_len(input.len(), weight.len(), out.len(), "rms_norm_f32_neon")?;
+        let st = unsafe { jxvgpu_kernel_rms_norm_f32_neon(input.as_ptr(), weight.as_ptr(), out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_rms_norm_f32_neon")
+    }
+
+    // --- Multi-row GEMV wrappers (F32, F16, Q8_0, Q4_0) ---
+
+    pub fn matvec_f32_scalar(w: &[f32], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::check_matvec_dense(w.len(), x.len(), out.len(), "matvec_f32_scalar")?;
+        let st = unsafe { jxvgpu_kernel_matvec_f32_scalar(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), out.len(), x.len()) };
+        map_status(st, "jxvgpu_kernel_matvec_f32_scalar")
+    }
+
+    pub fn matvec_f32_avx2(w: &[f32], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        Self::check_matvec_dense(w.len(), x.len(), out.len(), "matvec_f32_avx2")?;
+        let st = unsafe { jxvgpu_kernel_matvec_f32_avx2(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), out.len(), x.len()) };
+        map_status(st, "jxvgpu_kernel_matvec_f32_avx2")
+    }
+
+    pub fn matvec_f32_avx512(w: &[f32], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        Self::check_matvec_dense(w.len(), x.len(), out.len(), "matvec_f32_avx512")?;
+        let st = unsafe { jxvgpu_kernel_matvec_f32_avx512(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), out.len(), x.len()) };
+        map_status(st, "jxvgpu_kernel_matvec_f32_avx512")
+    }
+
+    pub fn matvec_f32_neon(w: &[f32], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        Self::check_matvec_dense(w.len(), x.len(), out.len(), "matvec_f32_neon")?;
+        let st = unsafe { jxvgpu_kernel_matvec_f32_neon(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), out.len(), x.len()) };
+        map_status(st, "jxvgpu_kernel_matvec_f32_neon")
+    }
+
+    pub fn matvec_f16_f32_scalar(w_f16_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::check_matvec_f16(w_f16_bytes, x.len(), out.len(), "matvec_f16_f32_scalar")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_f16_f32_scalar(w_f16_bytes.as_ptr() as *const u16, x.as_ptr(), out.as_mut_ptr(), out.len(), x.len())
+        };
+        map_status(st, "jxvgpu_kernel_matvec_f16_f32_scalar")
+    }
+
+    pub fn matvec_f16_f32_avx2(w_f16_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        Self::check_matvec_f16(w_f16_bytes, x.len(), out.len(), "matvec_f16_f32_avx2")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_f16_f32_avx2(w_f16_bytes.as_ptr() as *const u16, x.as_ptr(), out.as_mut_ptr(), out.len(), x.len())
+        };
+        map_status(st, "jxvgpu_kernel_matvec_f16_f32_avx2")
+    }
+
+    pub fn matvec_f16_f32_avx512(w_f16_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        Self::check_matvec_f16(w_f16_bytes, x.len(), out.len(), "matvec_f16_f32_avx512")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_f16_f32_avx512(w_f16_bytes.as_ptr() as *const u16, x.as_ptr(), out.as_mut_ptr(), out.len(), x.len())
+        };
+        map_status(st, "jxvgpu_kernel_matvec_f16_f32_avx512")
+    }
+
+    pub fn matvec_f16_f32_neon(w_f16_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        Self::check_matvec_f16(w_f16_bytes, x.len(), out.len(), "matvec_f16_f32_neon")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_f16_f32_neon(w_f16_bytes.as_ptr() as *const u16, x.as_ptr(), out.as_mut_ptr(), out.len(), x.len())
+        };
+        map_status(st, "jxvgpu_kernel_matvec_f16_f32_neon")
+    }
+
+    pub fn matvec_q8_0_f32_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 34, "matvec_q8_0_f32_scalar")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q8_0_f32_scalar(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q8_0_f32_scalar")
+    }
+
+    pub fn matvec_q8_0_f32_avx2(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 34, "matvec_q8_0_f32_avx2")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q8_0_f32_avx2(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q8_0_f32_avx2")
+    }
+
+    pub fn matvec_q8_0_f32_avx512(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 34, "matvec_q8_0_f32_avx512")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q8_0_f32_avx512(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q8_0_f32_avx512")
+    }
+
+    pub fn matvec_q8_0_f32_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 34, "matvec_q8_0_f32_neon")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q8_0_f32_neon(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q8_0_f32_neon")
+    }
+
+    pub fn matvec_q4_0_f32_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 18, "matvec_q4_0_f32_scalar")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_0_f32_scalar(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_0_f32_scalar")
+    }
+
+    pub fn matvec_q4_0_f32_avx2(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 18, "matvec_q4_0_f32_avx2")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_0_f32_avx2(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_0_f32_avx2")
+    }
+
+    pub fn matvec_q4_0_f32_avx512(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 18, "matvec_q4_0_f32_avx512")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_0_f32_avx512(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_0_f32_avx512")
+    }
+
+    pub fn matvec_q4_0_f32_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(w_bytes.len(), x.len(), out.len(), 18, "matvec_q4_0_f32_neon")?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_0_f32_neon(w_bytes.as_ptr() as *const core::ffi::c_void, x.as_ptr(), out.as_mut_ptr(), out.len(), bpr)
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_0_f32_neon")
+    }
+
+    fn check_matvec_dense(w_len: usize, in_cols: usize, out_rows: usize, name: &str) -> JxResult<()> {
+        let expected = out_rows
+            .checked_mul(in_cols)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: dimension overflow")))?;
+        if w_len != expected {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: w length ({w_len}) != out_rows*in_cols ({expected})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_matvec_f16(w_bytes: &[u8], in_cols: usize, out_rows: usize, name: &str) -> JxResult<()> {
+        let expected = out_rows
+            .checked_mul(in_cols)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: dimension overflow")))?;
+        if w_bytes.len() != expected {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: w_f16 bytes ({}) != expected ({expected})",
+                w_bytes.len()
+            )));
+        }
+        if !(w_bytes.as_ptr() as usize).is_multiple_of(2) {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: w_f16 buffer is not 2-byte aligned"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_matvec_quant(
+        w_bytes: usize,
+        in_cols: usize,
+        out_rows: usize,
+        bytes_per_block: usize,
+        name: &str,
+    ) -> JxResult<usize> {
+        if !in_cols.is_multiple_of(32) {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: in_cols ({in_cols}) must be a multiple of 32"
+            )));
+        }
+        let bpr = in_cols / 32;
+        let expected = out_rows
+            .checked_mul(bpr)
+            .and_then(|v| v.checked_mul(bytes_per_block))
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: dimension overflow")))?;
+        if w_bytes != expected {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: quantized bytes ({w_bytes}) != expected ({expected})"
+            )));
+        }
+        Ok(bpr)
     }
 
     fn check_quant_dot(
@@ -631,6 +1007,21 @@ impl CppKernelBridge {
         ))
     }
 
+    fn ensure_avx2_fma_f16c() -> JxResult<()> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                return Ok(());
+            }
+        }
+        Err(JxError::Unsupported(
+            "CPU does not support AVX2 + FMA + F16C instructions".into(),
+        ))
+    }
+
     fn ensure_avx512f() -> JxResult<()> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -640,6 +1031,31 @@ impl CppKernelBridge {
         }
         Err(JxError::Unsupported(
             "CPU does not support AVX-512F instructions".into(),
+        ))
+    }
+
+    fn ensure_avx512f_f16c() -> JxResult<()> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                return Ok(());
+            }
+        }
+        Err(JxError::Unsupported(
+            "CPU does not support AVX-512F + F16C instructions".into(),
+        ))
+    }
+
+    fn ensure_neon() -> JxResult<()> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        Err(JxError::Unsupported(
+            "CPU does not support ARM NEON instructions".into(),
         ))
     }
 

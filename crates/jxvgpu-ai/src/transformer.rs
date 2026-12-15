@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use jxvgpu_core::{JxError, JxResult};
-use jxvgpu_kernels::{rms_norm_f32, SimdDispatcher};
+use jxvgpu_kernels::SimdDispatcher;
 use jxvgpu_scheduler::ParallelExecutor;
 
 use crate::attention::{grouped_query_attention_f32, KvCache, RopeTable};
@@ -422,9 +422,9 @@ impl TransformerModel {
         }
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            // Pre-attention RMSNorm
+            // Pre-attention SIMD RMSNorm
             for s in 0..seq_len {
-                rms_norm_f32(
+                self.dispatcher.dispatch_rms_norm(
                     &scratch.hidden[s * h..(s + 1) * h],
                     &layer.attn_norm,
                     &mut scratch.normed[s * h..(s + 1) * h],
@@ -500,9 +500,9 @@ impl TransformerModel {
                 scratch.hidden[i] += scratch.proj_out[i];
             }
 
-            // Post-attention RMSNorm
+            // Post-attention SIMD RMSNorm
             for s in 0..seq_len {
-                rms_norm_f32(
+                self.dispatcher.dispatch_rms_norm(
                     &scratch.hidden[s * h..(s + 1) * h],
                     &layer.ffn_norm,
                     &mut scratch.normed[s * h..(s + 1) * h],
@@ -544,9 +544,10 @@ impl TransformerModel {
             }
         }
 
-        // Final RMSNorm on last token & LM head logits
+        // Final SIMD RMSNorm on last token & LM head logits
         let last_hidden = &scratch.hidden[(seq_len - 1) * h..seq_len * h];
-        rms_norm_f32(last_hidden, &self.final_norm, &mut scratch.final_normed, eps)?;
+        self.dispatcher
+            .dispatch_rms_norm(last_hidden, &self.final_norm, &mut scratch.final_normed, eps)?;
 
         let mut logits = vec![0.0f32; self.config.vocab_size];
         self.lm_head.linear_forward(
