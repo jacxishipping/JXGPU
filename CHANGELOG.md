@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-15
+
 ### Security, Safety & Concurrency Fixes (Phases R1–R5)
 - Eliminated C++ pointer-provenance UB (`.wrapping_sub`) across `jxvgpu-core::ffi` and all C++20 `matmul_*_rows` kernels (`JXV-C01`).
 - Added RAII `JoinAllGuard` in `ParallelExecutor::parallel_for` preventing use-after-free on partial task submission failure (`JXV-C02`).
