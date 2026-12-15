@@ -33,6 +33,13 @@ struct Cli {
 enum Commands {
     /// Inspect CPU capabilities, SIMD support, memory configuration, C++ ABI, and runtime health
     Doctor,
+    /// Display concise host hardware, SIMD, memory budget, and runtime summary
+    Info,
+    /// Inspect or run pretrained GGUF AI models (`jxvgpu model inspect` / `jxvgpu model run`)
+    Model {
+        #[command(subcommand)]
+        action: ModelCommands,
+    },
     /// Inspect and manage virtual compute devices
     Device {
         #[command(subcommand)]
@@ -133,6 +140,49 @@ enum ClusterCommands {
         /// Client certificate basename inside pki_dir (default: worker-0)
         #[arg(long, default_value = "worker-0")]
         client_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelCommands {
+    /// Inspect and validate a `.gguf` model header, architecture, quantization dtypes, and tokenizer metadata
+    Inspect {
+        /// Path to a `.gguf` model file
+        #[arg(long)]
+        model: std::path::PathBuf,
+    },
+    /// Run real pretrained GGUF LLM inference (ergonomic alias for `jxvgpu infer`)
+    Run {
+        /// Path to a real `.gguf` model file
+        #[arg(long)]
+        model: std::path::PathBuf,
+        /// Text prompt to encode and complete
+        #[arg(long)]
+        prompt: String,
+        /// Maximum number of new tokens to generate (default: 32)
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        /// Sampling temperature (0.0 = deterministic greedy; default: 0.0)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Top-k candidate cutoff (0 = disabled; default: 40)
+        #[arg(long, default_value_t = 40)]
+        top_k: usize,
+        /// Top-p nucleus sampling threshold (default: 0.95)
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        /// Repetition penalty (1.0 = disabled; default: 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        repeat_penalty: f32,
+        /// Deterministic RNG seed (default: 42)
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Optional context length cap
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Optional CPU worker thread count
+        #[arg(long)]
+        threads: Option<usize>,
     },
 }
 
@@ -461,6 +511,170 @@ fn run(cli: Cli) -> Result<bool, String> {
             }
             Ok(report.overall_ok)
         }
+        Commands::Info => {
+            let host = runtime.host_capabilities();
+            let dev_caps = runtime
+                .device_manager()
+                .get_device("JX-VGPU-CPU-0")
+                .map_err(|e| e.to_string())?
+                .capabilities();
+            let payload = serde_json::json!({
+                "runtime_version": RUNTIME_VERSION,
+                "os": host.os,
+                "architecture": host.architecture,
+                "cpu_model": host.model_name,
+                "physical_cores": host.physical_cores,
+                "logical_cores": host.logical_cores,
+                "best_simd": host.simd.best_tier(),
+                "detected_simd": host.simd.enabled_labels(),
+                "total_host_ram_bytes": host.memory.total_ram,
+                "available_host_ram_bytes": host.memory.available_ram,
+                "default_device": dev_caps,
+            });
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("JX-VGPU Runtime v{RUNTIME_VERSION}");
+                println!("------------------------------------------------------------");
+                println!(
+                    "CPU          : {} ({}, {})",
+                    host.model_name, host.architecture, host.os
+                );
+                println!(
+                    "Cores        : {} physical / {} logical",
+                    host.physical_cores, host.logical_cores
+                );
+                println!(
+                    "Best SIMD    : {} ({})",
+                    host.simd.best_tier(),
+                    host.simd.enabled_labels().join(", ")
+                );
+                println!(
+                    "Host RAM     : {} total / {} available (Budget: {})",
+                    format_gib(host.memory.total_ram),
+                    format_gib(host.memory.available_ram),
+                    format_gib(dev_caps.memory_budget_bytes)
+                );
+                println!(
+                    "Virtual Dev  : {} ({}, {})",
+                    dev_caps.device_id, dev_caps.backend, dev_caps.memory_backing
+                );
+            }
+            Ok(true)
+        }
+        Commands::Model { action } => match action {
+            ModelCommands::Inspect { model } => {
+                let info = runtime.inspect_gguf(&model).map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("JX-VGPU GGUF Model Inspection (v{})", info.gguf_version);
+                    println!("------------------------------------------------------------");
+                    println!("Path         : {}", info.model_path);
+                    println!(
+                        "Size         : {} file / {} tensors (alignment={}B, backing={})",
+                        format_mib(info.file_size_bytes),
+                        format_mib(info.total_tensor_bytes),
+                        info.alignment,
+                        info.spec.backing_mode
+                    );
+                    println!(
+                        "Architecture : {} | {}L, H={}, I={}, {}Q/{}KV heads, vocab={}, ctx={}",
+                        info.spec.architecture,
+                        info.spec.num_layers,
+                        info.spec.hidden_dim,
+                        info.spec.intermediate_dim,
+                        info.spec.num_q_heads,
+                        info.spec.num_kv_heads,
+                        info.spec.vocab_size,
+                        info.spec.max_seq_len
+                    );
+                    println!(
+                        "Tokenizer    : {} | chat_template={}",
+                        info.tokenizer_model.as_deref().unwrap_or("none"),
+                        info.has_chat_template
+                    );
+                    println!(
+                        "Tensors      : {} ({:?})",
+                        info.spec.tensor_count, info.tensor_dtype_counts
+                    );
+                    if !info.unexpected_tensors.is_empty() {
+                        println!("Extra Tensors: {}", info.unexpected_tensors.join(", "));
+                    }
+                }
+                Ok(true)
+            }
+            ModelCommands::Run {
+                model,
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                repeat_penalty,
+                seed,
+                ctx,
+                threads,
+            } => {
+                let gen_cfg = GenerationConfig {
+                    max_new_tokens: max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    repetition_penalty: repeat_penalty,
+                    repetition_last_n: 64,
+                    seed,
+                    eos_token_id: None,
+                    stop_on_eos: true,
+                };
+                let report = runtime
+                    .infer_gguf(&model, &prompt, &gen_cfg, ctx, threads)
+                    .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "JX-VGPU Real GGUF Inference | {} ({}L, H={}, {}Q/{}KV, vocab={}, {})",
+                        report.spec.architecture,
+                        report.spec.num_layers,
+                        report.spec.hidden_dim,
+                        report.spec.num_q_heads,
+                        report.spec.num_kv_heads,
+                        report.spec.vocab_size,
+                        report.primary_weight_format
+                    );
+                    println!(
+                        "Backend: {} ({}T, backing={}) | Load: {:.1} ms | Weights: {} | KV: {}",
+                        report.selected_isa,
+                        report.threads_used,
+                        report.spec.backing_mode,
+                        report.load_time_ms,
+                        format_mib(report.output.raw.memory_breakdown.weight_bytes),
+                        format_mib(report.output.raw.memory_breakdown.kv_cache_bytes)
+                    );
+                    println!(
+                        "Speed  : Prefill {:.1} tok/s ({} tok) | Decode {:.1} tok/s ({} tok, eos={})",
+                        report.output.raw.prefill_tokens_per_sec,
+                        report.output.raw.prompt_tokens.len(),
+                        report.output.raw.decode_tokens_per_sec,
+                        report.output.raw.generated_tokens.len(),
+                        report.output.raw.stopped_on_eos
+                    );
+                    println!("------------------------------------------------------------");
+                    println!("{}{}", report.output.prompt, report.output.generated_text);
+                }
+                Ok(true)
+            }
+        },
         Commands::Device { action } => match action {
             DeviceCommands::List => {
                 let devices = runtime.list_devices();
@@ -1328,6 +1542,7 @@ mod tests {
     fn cli_parses_and_runs_core_commands() {
         let cases: &[&[&str]] = &[
             &["jxvgpu", "--json", "doctor"],
+            &["jxvgpu", "--json", "info"],
             &["jxvgpu", "--json", "device", "list"],
             &["jxvgpu", "--json", "kernel", "list"],
             &["jxvgpu", "--json", "memory", "status"],
@@ -1417,6 +1632,39 @@ mod tests {
             worker_start.command,
             Commands::Worker {
                 action: WorkerCommands::Join { .. }
+            }
+        ));
+
+        let model_inspect = Cli::try_parse_from([
+            "jxvgpu",
+            "--json",
+            "model",
+            "inspect",
+            "--model",
+            "stories15M-q4_0.gguf",
+        ])
+        .expect("parse model inspect");
+        assert!(matches!(
+            model_inspect.command,
+            Commands::Model {
+                action: ModelCommands::Inspect { .. }
+            }
+        ));
+
+        let model_run = Cli::try_parse_from([
+            "jxvgpu",
+            "model",
+            "run",
+            "--model",
+            "stories15M-q4_0.gguf",
+            "--prompt",
+            "Hello",
+        ])
+        .expect("parse model run");
+        assert!(matches!(
+            model_run.command,
+            Commands::Model {
+                action: ModelCommands::Run { .. }
             }
         ));
     }

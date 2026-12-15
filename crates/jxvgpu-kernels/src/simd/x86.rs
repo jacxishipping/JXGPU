@@ -13,9 +13,9 @@ pub fn select_x86_tier(simd: &SimdCapabilities, ceiling: Option<SimdTier>) -> Si
 
     match ceiling {
         None => detected,
-        Some(SimdTier::Scalar | SimdTier::Sse2 | SimdTier::Sse42 | SimdTier::Avx | SimdTier::Avx2) => {
-            SimdTier::Scalar
-        }
+        Some(
+            SimdTier::Scalar | SimdTier::Sse2 | SimdTier::Sse42 | SimdTier::Avx | SimdTier::Avx2,
+        ) => SimdTier::Scalar,
         Some(SimdTier::Avx2Fma) => {
             if simd.avx2 && simd.fma {
                 SimdTier::Avx2Fma

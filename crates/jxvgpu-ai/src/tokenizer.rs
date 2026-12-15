@@ -181,10 +181,8 @@ impl GgufTokenizer {
             }
             let id = idx as u32;
             let tt = token_types.get(idx).copied().unwrap_or(1);
-            let is_ctrl = tt == 3
-                || tt == 4
-                || bos_token_id == Some(id)
-                || eos_token_id == Some(id);
+            let is_ctrl =
+                tt == 3 || tt == 4 || bos_token_id == Some(id) || eos_token_id == Some(id);
             if is_ctrl {
                 special_tokens.push((piece.clone(), id));
             }

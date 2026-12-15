@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added & Hardened — Phases R6–R10 (Feature Branches `feat/r6..r10`)
+- **R6.1 SIMD Dispatch Safety:** Added `OsExtendedState` and `verify_os_xsave_state()` (`CPUID OSXSAVE` + `XGETBV(0)` XCR0 YMM/ZMM verification), fallible `SimdDispatcher::try_new` / `with_isa_override -> JxResult`, hardware-independent dispatch tests, and guarded AVX2/F16C/AVX-512 C++ tests.
+- **R6.2 Inference Config & Logit Validation:** Added `GenerationConfig::validate` and `validate_logits` rejecting non-finite/negative temperature, invalid top-p/repetition penalty, out-of-range EOS/prompt tokens, empty/NaN/`+Inf`/all-`-Inf` logits, and zero batch size; verified `max_new_tokens == 0` emits zero tokens.
+- **R6.3 GGUF Loading Reliability:** Hardened GGUF v2/v3 parser to reject duplicate metadata keys/tensor names, unaligned or overlapping tensor byte ranges, invalid `rms_norm_eps`/`rope_theta`/`context_length`, quantized norm weights, and non-block-divisible quantized dimensions, with zero-leak failure cleanup tests.
+- **R6.4 C ABI & FFI Hardening:** Added `cpp/kernels/abi_validate.hpp` (`OVERFLOW`, `MISALIGNED`, `INVALID_ARG` checks), `jxvgpu-api` matmul overflow checks, explicit allocator/ownership documentation in `bindings/c/jxvgpu.h`, and negative C/C++ FFI tests.
+- **R7.2 Tokenizer & Chat Templates:** Added special-token literal splitting, `tokenizer.chat_template` reading, `ChatTemplateFormat::{ChatMl, Llama2Inst, Llama3}`, and verified **6/6 exact token-ID parity** against `llama.cpp b13269 llama-tokenize.exe`.
+- **R7.3 / R7.4 / R7.6 Genuine Batched Decode, KV Pool & Budget Pre-Check:** Implemented `TransformerModel::forward_batch_step`, L1d-tiled (`~24 KiB`) quantized linear projections, `KvCachePool` with reuse metrics and sliding-window sink eviction, upfront `ModelMemoryManager::check_budget()`, and `jxvgpu benchmark batch --model <PATH>` verified at `B=1, 2, 4, 8, 16` (`1.68x` speedup on `stories15M-q4_0`, 100% exact parity).
+- **R8.2–R8.5 Distributed Compute Hardening:** Added 128-bit CSPRNG nonce `ReplayGuard`, per-IP sliding-window `PeerRateLimiter`, resource-aware `score_worker_capabilities` + capacity-weighted partitioning + communication-vs-compute `evaluate_offload_cost`, distributed `Q8_0`/`Q4_0` quantized matvec kernels with local-vs-remote parity tests, live execution/transfer/throughput cluster telemetry, CLI `jxvgpu cluster status` & `jxvgpu worker start`, and `docs/architecture/DISTRIBUTED_TWO_HOST_TESTING.md`.
+- **R9.2 CI/CD & R10 Benchmarking & DX:** Pinned all GitHub Actions in `.github/workflows/{ci,release}.yml` to immutable 40-char commit SHAs with least-privilege `permissions:` and `cargo-audit`; added `InferenceEngine::generate_streaming` / `generate_text_streaming` + `AtomicBool` cancellation; added CLI `jxvgpu info`, `jxvgpu model inspect`, and `jxvgpu model run`; added reproducible `benchmarks/run_r10_comparison.py` (`docs/benchmarks/r10_baseline.{json,md}`) and `IMPLEMENTATION_STATUS.md`.
+
 ## [0.2.0-rc.1] - 2026-12-15
 
 ### Security, Safety & Concurrency Fixes (Phases R1–R5)

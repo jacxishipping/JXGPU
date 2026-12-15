@@ -109,6 +109,20 @@ pub struct GgufBatchBenchmarkReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GgufModelInspection {
+    pub model_path: String,
+    pub gguf_version: u32,
+    pub file_size_bytes: u64,
+    pub total_tensor_bytes: u64,
+    pub alignment: usize,
+    pub spec: ValidatedModelSpec,
+    pub tokenizer_model: Option<String>,
+    pub has_chat_template: bool,
+    pub tensor_dtype_counts: std::collections::BTreeMap<String, usize>,
+    pub unexpected_tensors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GgufInferenceReport {
     pub model_path: String,
     pub spec: ValidatedModelSpec,
@@ -888,6 +902,50 @@ impl JxVgpuRuntime {
         });
 
         Ok(self.wrap_benchmark_report(cases))
+    }
+
+    /// Inspects and validates a `.gguf` model file via read-only OS `mmap` without allocating
+    /// transformer weights or KV cache buffers (Section 7 `jxvgpu model inspect`).
+    pub fn inspect_gguf(&self, model_path: &Path) -> JxResult<GgufModelInspection> {
+        let file_size_bytes = std::fs::metadata(model_path)?.len();
+        let gguf = jxvgpu_ai::GgufFile::open(model_path)?;
+        let spec = gguf.validate_for_inference()?;
+        gguf.validate_transformer_tensors(&spec)?;
+        let unexpected_tensors = gguf.unexpected_transformer_tensors(&spec);
+
+        let mut tensor_dtype_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut total_tensor_bytes = 0u64;
+        for t in gguf.tensors.values() {
+            *tensor_dtype_counts
+                .entry(format!("{:?}", t.ggml_type))
+                .or_insert(0) += 1;
+            total_tensor_bytes = total_tensor_bytes.saturating_add(t.size_bytes as u64);
+        }
+
+        let tokenizer_model = gguf
+            .metadata
+            .get("tokenizer.ggml.model")
+            .and_then(jxvgpu_ai::GgufMetadataValue::as_str)
+            .map(std::string::ToString::to_string);
+        let has_chat_template = gguf
+            .metadata
+            .get("tokenizer.chat_template")
+            .and_then(jxvgpu_ai::GgufMetadataValue::as_str)
+            .is_some();
+
+        Ok(GgufModelInspection {
+            model_path: model_path.display().to_string(),
+            gguf_version: gguf.version,
+            file_size_bytes,
+            total_tensor_bytes,
+            alignment: gguf.alignment,
+            spec,
+            tokenizer_model,
+            has_chat_template,
+            tensor_dtype_counts,
+            unexpected_tensors,
+        })
     }
 
     /// Loads a real pretrained `.gguf` model via read-only OS `mmap` and executes end-to-end

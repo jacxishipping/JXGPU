@@ -384,6 +384,8 @@ dependencies = [
  "jxvgpu-dist-protocol",
  "jxvgpu-dist-transport",
  "jxvgpu-dist-worker",
+ "jxvgpu-kernels",
+ "jxvgpu-scheduler",
  "rustls",
  "serde",
 ]

@@ -6,19 +6,39 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  security-audit:
+    name: Dependency Security Audit (RustSec)
+    runs-on: runcloud-standard-2
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Run cargo-audit against RustSec advisory database
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit
+
   linux:
     name: Build & Test (Linux / Run Cloud)
     runs-on: runcloud-standard-4
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -64,10 +84,12 @@ jobs:
       - name: Run live CLI diagnostics and distributed mTLS self-test (Linux)
         run: |
           ./target/release/jxvgpu --version
+          ./target/release/jxvgpu info
           ./target/release/jxvgpu doctor
           ./target/release/jxvgpu device list
           ./target/release/jxvgpu memory status
           ./target/release/jxvgpu kernel list
+          ./target/release/jxvgpu cluster status
           ./target/release/jxvgpu benchmark system --json
           ./target/release/jxvgpu server start --bind 127.0.0.1:0 --local-workers 2 --self-test-dim 64
 
@@ -76,10 +98,10 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -116,9 +138,11 @@ jobs:
         shell: pwsh
         run: |
           .\target\release\jxvgpu.exe --version
+          .\target\release\jxvgpu.exe info
           .\target\release\jxvgpu.exe doctor
           .\target\release\jxvgpu.exe device list
           .\target\release\jxvgpu.exe memory status
           .\target\release\jxvgpu.exe kernel list
+          .\target\release\jxvgpu.exe cluster status
           .\target\release\jxvgpu.exe benchmark system --json
           .\target\release\jxvgpu.exe server start --bind 127.0.0.1:0 --local-workers 2 --self-test-dim 64

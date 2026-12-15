@@ -17,7 +17,7 @@ pub use gguf::{
 pub use inference::{
     validate_logits, BatchExecutionMetrics, BatchSequenceOutput, ContinuousBatchScheduler,
     GenerationConfig, GenerationResult, InferenceEngine, InferenceRequest, JxAiBackendAdapter,
-    Sampler, TextGenerationResult,
+    Sampler, StreamToken, TextGenerationResult,
 };
 pub use model_memory::{
     ModelMemoryBreakdown, ModelMemoryManager, TrackedActivationBuffer, TrackedKvBuffer,

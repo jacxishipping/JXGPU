@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -139,6 +140,14 @@ pub struct TextGenerationResult {
     pub prompt: String,
     pub generated_text: String,
     pub raw: GenerationResult,
+}
+
+/// Incremental token event emitted during streaming autoregressive decoding (Section 7 & 8).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamToken {
+    pub token_id: u32,
+    pub text_delta: String,
+    pub step_index: usize,
 }
 
 /// Deterministic SplitMix64-backed token sampler implementing greedy argmax,
@@ -336,6 +345,22 @@ impl InferenceEngine {
         prompt: &str,
         gen_cfg: &GenerationConfig,
     ) -> JxResult<TextGenerationResult> {
+        self.generate_text_streaming(prompt, gen_cfg, None, |_| true)
+    }
+
+    /// Runs end-to-end streaming text inference, invoking `on_token` after every decoded token
+    /// with incremental UTF-8 text deltas and supporting cooperative cancellation via `cancel_flag`
+    /// or returning `false` from `on_token`.
+    pub fn generate_text_streaming<F>(
+        &self,
+        prompt: &str,
+        gen_cfg: &GenerationConfig,
+        cancel_flag: Option<&AtomicBool>,
+        mut on_token: F,
+    ) -> JxResult<TextGenerationResult>
+    where
+        F: FnMut(&StreamToken) -> bool,
+    {
         if prompt.is_empty() {
             return Err(JxError::InvalidArgument(
                 "text prompt cannot be empty".into(),
@@ -357,7 +382,28 @@ impl InferenceEngine {
         if effective_cfg.eos_token_id.is_none() {
             effective_cfg.eos_token_id = tokenizer.eos_token_id();
         }
-        let raw = self.generate(&prompt_tokens, &effective_cfg)?;
+
+        let mut emitted_tokens: Vec<u32> = Vec::new();
+        let mut emitted_text = String::new();
+        let raw = self.generate_streaming(
+            &prompt_tokens,
+            &effective_cfg,
+            cancel_flag,
+            |tok_id, step_index| {
+                emitted_tokens.push(tok_id);
+                let full_now = tokenizer.decode(&emitted_tokens, true);
+                let delta = full_now
+                    .strip_prefix(&emitted_text)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| tokenizer.decode(&[tok_id], true));
+                emitted_text = full_now;
+                on_token(&StreamToken {
+                    token_id: tok_id,
+                    text_delta: delta,
+                    step_index,
+                })
+            },
+        )?;
         let generated_text = tokenizer.decode(&raw.generated_tokens, true);
         Ok(TextGenerationResult {
             prompt: prompt.to_string(),
@@ -372,9 +418,28 @@ impl InferenceEngine {
         prompt_tokens: &[u32],
         gen_cfg: &GenerationConfig,
     ) -> JxResult<GenerationResult> {
+        self.generate_streaming(prompt_tokens, gen_cfg, None, |_, _| true)
+    }
+
+    /// Runs token-level prompt prefill + KV-cached autoregressive decoding with streaming callback
+    /// `on_token(token_id, step_index) -> continue` and cooperative `cancel_flag`.
+    pub fn generate_streaming<F>(
+        &self,
+        prompt_tokens: &[u32],
+        gen_cfg: &GenerationConfig,
+        cancel_flag: Option<&AtomicBool>,
+        mut on_token: F,
+    ) -> JxResult<GenerationResult>
+    where
+        F: FnMut(u32, usize) -> bool,
+    {
         let vocab_size = self.model.config().vocab_size;
         let max_ctx = self.model.config().max_seq_len;
         gen_cfg.validate(Some(vocab_size))?;
+
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(JxError::Cancelled);
+        }
 
         if prompt_tokens.is_empty() {
             return Err(JxError::InvalidArgument(
@@ -413,6 +478,7 @@ impl InferenceEngine {
 
         let mut generated = Vec::with_capacity(gen_cfg.max_new_tokens);
         let mut stopped_on_eos = false;
+        let mut stopped_by_callback = false;
 
         if gen_cfg.max_new_tokens == 0 {
             let prefill_tps = (prompt_tokens.len() as f64) / (prefill_us * 1e-6).max(1e-9);
@@ -428,19 +494,29 @@ impl InferenceEngine {
             });
         }
 
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(JxError::Cancelled);
+        }
+
         let mut next_tok = sampler.sample(&logits, &history, gen_cfg)?;
         if gen_cfg.stop_on_eos && gen_cfg.eos_token_id == Some(next_tok) {
             stopped_on_eos = true;
         } else {
             generated.push(next_tok);
             history.push(next_tok);
+            if !on_token(next_tok, 0) {
+                stopped_by_callback = true;
+            }
         }
 
         // 2. Autoregressive KV-cached decode phase
         let t_decode = Instant::now();
         let mut decode_steps = 0usize;
-        if !stopped_on_eos {
-            for _step in 1..gen_cfg.max_new_tokens {
+        if !stopped_on_eos && !stopped_by_callback {
+            for step in 1..gen_cfg.max_new_tokens {
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(JxError::Cancelled);
+                }
                 let pos = kv_cache.current_seq_len();
                 if pos >= max_ctx {
                     break;
@@ -459,6 +535,9 @@ impl InferenceEngine {
                 }
                 generated.push(next_tok);
                 history.push(next_tok);
+                if !on_token(next_tok, step) {
+                    break;
+                }
             }
         }
         let decode_us = t_decode.elapsed().as_secs_f64() * 1e6;
@@ -887,6 +966,24 @@ impl JxAiBackendAdapter {
         gen_cfg: &GenerationConfig,
     ) -> JxResult<TextGenerationResult> {
         self.engine.generate_text(prompt, gen_cfg)
+    }
+
+    pub fn infer_text_streaming<F>(
+        &self,
+        prompt: &str,
+        gen_cfg: &GenerationConfig,
+        cancel_flag: Option<&AtomicBool>,
+        on_token: F,
+    ) -> JxResult<TextGenerationResult>
+    where
+        F: FnMut(&StreamToken) -> bool,
+    {
+        self.engine
+            .generate_text_streaming(prompt, gen_cfg, cancel_flag, on_token)
+    }
+
+    pub fn memory_breakdown(&self) -> ModelMemoryBreakdown {
+        self.engine.model().memory_manager().breakdown()
     }
 }
 
@@ -1553,5 +1650,72 @@ mod tests {
         .unwrap();
         drop(kv);
         assert_eq!(mm.breakdown().kv_cache_bytes, 0);
+    }
+
+    #[test]
+    fn streaming_generation_supports_callback_stop_and_external_cancellation() {
+        let host = detect_cpu_capabilities().expect("host");
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            2,
+            SchedulingPolicy::Balanced,
+        )));
+        let disp = SimdDispatcher::new(&host, None, 2);
+        let mem = VirtualMemoryEngine::new(
+            "JX-TEST-STREAM",
+            MemoryPolicy::with_budget(64 * 1024 * 1024),
+        );
+        let mm = Arc::new(ModelMemoryManager::new(mem));
+        let cfg = TransformerConfig {
+            vocab_size: 16,
+            hidden_dim: 32,
+            intermediate_dim: 64,
+            num_layers: 1,
+            num_q_heads: 2,
+            num_kv_heads: 2,
+            max_seq_len: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+        };
+        let model = Arc::new(
+            TransformerModel::new_deterministic(cfg, WeightFormat::F32, mm, disp, exec)
+                .expect("model"),
+        );
+        let engine = InferenceEngine::new(model);
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: 6,
+            temperature: 0.0,
+            stop_on_eos: false,
+            ..GenerationConfig::default()
+        };
+
+        // 1. Streaming callback receives exact tokens matching generate()
+        let full = engine.generate(&[1, 2], &gen_cfg).expect("full");
+        let mut streamed = Vec::new();
+        let stream_res = engine
+            .generate_streaming(&[1, 2], &gen_cfg, None, |tok, _step| {
+                streamed.push(tok);
+                true
+            })
+            .expect("stream");
+        assert_eq!(streamed, full.generated_tokens);
+        assert_eq!(stream_res.generated_tokens, full.generated_tokens);
+
+        // 2. Callback returning false halts generation early cleanly
+        let mut stopped = Vec::new();
+        let early = engine
+            .generate_streaming(&[1, 2], &gen_cfg, None, |tok, step| {
+                stopped.push(tok);
+                step < 2
+            })
+            .expect("early stop");
+        assert_eq!(stopped.len(), 3);
+        assert_eq!(early.generated_tokens, &full.generated_tokens[..3]);
+
+        // 3. External AtomicBool cancellation returns JxError::Cancelled
+        let cancel = AtomicBool::new(true);
+        let err = engine
+            .generate_streaming(&[1, 2], &gen_cfg, Some(&cancel), |_, _| true)
+            .unwrap_err();
+        assert!(matches!(err, JxError::Cancelled));
     }
 }

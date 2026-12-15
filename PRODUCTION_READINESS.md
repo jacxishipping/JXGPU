@@ -83,13 +83,18 @@ Per Section 5 of the production specification, JX-VGPU explicitly avoids claimin
 | Gate | Status | Evidence |
 | --- | --- | --- |
 | Zero Critical / High unresolved code defects | **PASS** | All 7 Critical + 14 High findings closed & regression-tested |
+| Phase R6 Runtime Correctness (XSAVE, Sampler, GGUF, C ABI) | **PASS** | Verified by `r6_1..r6_4` unit, negative, C++, and Python tests |
+| Phase R7 Real Pretrained AI Inference, Tokenizer & Genuine Batching | **PASS** | 48/48 greedy parity & 6/6 token-ID parity vs `llama.cpp b13269`; `B=1..16` exact parity (`1.68x` speedup) |
+| Phase R8 Distributed Security, Cost Scheduling & Quantized Kernels | **PASS (Single-Host)** | Replay guard, rate limiting, resource scoring, `Q8_0`/`Q4_0` remote parity, and live telemetry tested |
+| Phase R9 SHA-Pinned CI/CD & Least-Privilege Workflows | **PASS (Local)** | All Actions pinned to 40-char SHAs; `cargo-audit` job added; awaiting PR CI verification |
+| Phase R10 Reproducible `llama.cpp` Comparison Suite | **PASS (Small Models)** | `benchmarks/run_r10_comparison.py` → `docs/benchmarks/r10_baseline.{json,md}` (1B/3B models pending) |
 | Rust workspace tests + stress tests + doc-tests | **PASS** | `cargo test --workspace` (all 15 crates, 0 failures) |
 | Strict Rust lint & formatting | **PASS** | `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` |
 | C++20 kernel & ABI `0.5.0` tests (MSVC `/W4 /WX` + GCC/Clang `-Werror` + ASan/UBSan) | **PASS** | `ctest --test-dir build-cpp --output-on-failure` + Linux CI ASan/UBSan |
-| External C++20 RAII SDK & Python 3 SDK verification | **PASS** | `test_cpp_sdk` + `bindings/python/test_jxvgpu.py` (added to both Linux & Windows CI) |
-| Real pretrained GGUF LLM parity vs `llama.cpp b13269` | **PASS** | 48/48 exact token parity on `stories15M-q4_0.gguf` (`450.0 tok/s`) & `stories15M-q8_0.gguf` (`441.4 tok/s`) |
-| Single-host mTLS + Ed25519 distributed cluster & failover | **PASS** | `jxvgpu-dist-coordinator` suite + CLI `init-pki` / `server start --pki-dir` smoke |
+| External C++20 RAII SDK & Python 3 SDK verification | **PASS** | `test_cpp_sdk` + `bindings/python/test_jxvgpu.py` |
 | Portable release packaging + SHA-256 + Cargo.lock SBOM | **PASS** | `scripts/package-release.{ps1,sh}` + `.github/workflows/release.yml` Sigstore provenance |
-| Two-physical-computer LAN cluster soak test | **PENDING (External Hardware)** | Requires 2 independent physical machines on a LAN |
-| Native Linux `aarch64` NEON hardware CI verification | **PENDING (External Hardware)** | `cpp/kernels/kernels_neon.cpp` implemented; requires ARM64 runner |
+| Two-physical-computer LAN cluster soak test | **PENDING (External Hardware)** | See `docs/architecture/DISTRIBUTED_TWO_HOST_TESTING.md` |
+| Native Linux `aarch64` / Windows ARM64 hardware CI verification | **PENDING (External Hardware)** | `cpp/kernels/kernels_neon.cpp` implemented; requires ARM64 runner |
 | Signed OS-native installers (Windows MSI / Linux `.deb`) | **PENDING (Release Signing Keys)** | Requires external Authenticode / GPG signing keys |
+
+See [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for the granular 6-tier status classification of every subsystem.

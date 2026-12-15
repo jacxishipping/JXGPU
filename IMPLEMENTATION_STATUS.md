@@ -1,0 +1,53 @@
+# JX-VGPU — Implementation Status Matrix
+
+**Last Updated:** 2026-12-15  
+**Branches Completed (Pending Human Review/Merge):** `feat/r6-runtime-correctness` → `feat/r7-high-perf-ai` → `feat/r8-distributed-compute` → `feat/r9-r10-release-validation`  
+**Base Release Tag on `origin/main`:** `v0.2.0-rc.1` (`b2b1f04`)
+
+## Status Taxonomy (Strictly Non-Interchangeable)
+
+- **`Not implemented`**: No working implementation exists.
+- **`Implemented`**: Source code exists and compiles, not yet wired end-to-end or tested on real hardware.
+- **`Integrated`**: Wired into the runtime / CLI / SDK end-to-end.
+- **`Tested`**: Verified by automated unit, integration, fuzz/negative, or stress tests.
+- **`Hardware-validated`**: Executed and verified against real workloads / reference engines on physical target hardware.
+- **`Production-ready`**: All hardware validation, security audits, platform gates, and release signing requirements satisfied.
+
+---
+
+## Component Status Matrix
+
+| Subsystem / Capability | Status | Evidence & Notes | Remaining Blockers for `Production-ready` |
+| --- | --- | --- | --- |
+| **R6.1 SIMD Dispatch Safety & OS XSAVE Verification** | **Hardware-validated** | `verify_os_xsave_state()` (`CPUID OSXSAVE` + `XGETBV(0)` XCR0 YMM/ZMM bits), `SimdDispatcher::try_new` / `with_isa_override -> JxResult`, hardware-independent + live Xeon AVX-512 tests. | Validate ARM64 NEON path on real `aarch64` hardware. |
+| **R6.2 Inference Config & Logit Validation** | **Tested** | `GenerationConfig::validate` & `validate_logits` reject NaN/Inf/negative temp, out-of-range top-p/EOS, all-`-Inf` logits, empty prompts, `max_batch_size == 0`; `max_new_tokens == 0` emits 0 tokens. | None (code complete; gated by overall release sign-off). |
+| **R6.3 GGUF Loading Reliability** | **Hardware-validated** | Zero-copy OS `mmap`, v2/v3 validation, rejects duplicate keys/tensors, unaligned/overlapping offsets, non-finite eps/theta, quantized norms, and leaks zero resources on failed load. Verified on real `stories15M-{q4_0,q8_0}.gguf`. | Validate on 1B+ and 3B+ pretrained GGUF files (LLaMA-3 / Mistral / Qwen). |
+| **R6.4 C ABI & FFI Hardening** | **Tested** | `cpp/kernels/abi_validate.hpp` (`OVERFLOW`, `MISALIGNED`, `INVALID_ARG`), `catch_unwind` + `jxvgpu_last_error()` in `crates/jxvgpu-api/src/c_abi.rs`, documented ownership in `bindings/c/jxvgpu.h`, MSVC `/W4 /WX` & Linux ASan/UBSan tests. | None (code complete; gated by overall release sign-off). |
+| **R7.1 Real Pretrained GGUF Execution (`Q4_0`, `Q8_0`, `F16`, `F32`)** | **Hardware-validated** | Verified **48/48 exact greedy token parity** against `llama.cpp b13269` on `stories15M-q4_0.gguf` & `stories15M-q8_0.gguf` (Windows x86_64 AVX-512). | Validate 1B & 3B pretrained models and Linux x86_64/ARM64 runs. |
+| **R7.2 Tokenizer Correctness & Chat Templates** | **Hardware-validated** | SentencePiece (`llama`) + GPT-2 Byte-Level BPE, special token literal splitting, `ChatTemplateFormat::{ChatMl, Llama2Inst, Llama3}`. **6/6 exact token-ID match** vs `llama-tokenize.exe` across punctuation, numbers, whitespace, and UTF-8 Unicode. | Validate against HuggingFace/llama.cpp reference IDs on Qwen & LLaMA-3 BPE GGUF files. |
+| **R7.3 Genuine Batched Decode (`ContinuousBatchScheduler`)** | **Hardware-validated** | `TransformerModel::forward_batch_step` + L1d-tiled (~24 KiB) quantized linear layers + dynamic slot refill + cancellation + backpressure. Verified **EXACT parity** at `B=1, 2, 4, 8, 16` (`1.68x` speedup on `stories15M-q4_0`). | Benchmark batch scaling on 1B/3B models where weights exceed L3 cache (higher expected speedup). |
+| **R7.4 KV-Cache Optimization & Pool** | **Tested** | Single-`DeviceBuffer` RAII `KvCache`, reusable `KvCachePool` with hit/miss metrics, sliding-window sink eviction (`evict_oldest_keeping_sinks`), zero-leak drain trimming. | Evaluate paged KV-cache only if benchmarks on long-context 1B+/3B+ models justify complexity. |
+| **R7.5 CPU Kernel Optimization (x86_64 AVX2/AVX-512/F16C)** | **Hardware-validated** | `6x16` AVX2+FMA (`47.15 GFLOP/s` 1T), `6x32` AVX-512F (`84.68 GFLOP/s` 1T, `278.09 GFLOP/s` 8T), 4-row F16C/Q8_0/Q4_0 GEMV, L1d-tiled batched projections. | Profile & benchmark on Linux x86_64 and AMD Zen4/Zen5 CPUs. |
+| **R7.5 CPU Kernel Optimization (ARM64 NEON)** | **Implemented** | Real `<arm_neon.h>` C++20 kernels in `cpp/kernels/kernels_neon.cpp` + conditional `build.rs` compilation. | **External Hardware Blocker:** Requires real Linux ARM64 (`aarch64`) / Windows ARM64 hardware execution. |
+| **R7.6 Memory Efficiency & Budget Pre-Check** | **Tested** | Zero-copy `mmap` weights, upfront `ModelMemoryManager::check_budget()` pre-check before allocation, RAII guards, accurate memory breakdown (`weight`, `kv_cache`, `activation`, `budget`). | Measure peak RSS on 1B/3B models under tight RAM budgets. |
+| **R8.1 Two-Host Physical Cluster Testing** | **Tested** (loopback multi-worker) | Automated multi-worker mTLS + failover tests pass locally; two-host LAN runbook written (`docs/architecture/DISTRIBUTED_TWO_HOST_TESTING.md`). | **External Hardware Blocker:** Requires 2 independent physical computers on a real LAN/network. |
+| **R8.2 Distributed Security (mTLS, Ed25519, Replay, Rate Limit)** | **Tested** | Mutual TLS (`rustls` + `WebPkiClientVerifier`), Ed25519 allowlist, 128-bit CSPRNG nonce `ReplayGuard`, `PeerRateLimiter`, bounded handshakes (`MAX_CONCURRENT_HANDSHAKES = 32`), 9 allowlisted kernels (Zero RCE). | External network penetration / fuzz soak test on multi-host LAN. |
+| **R8.3 Resource-Aware & Cost-Based Scheduling** | **Tested** | `score_worker_capabilities` (cores × SIMD × memory × load × EWMA RTT), `partition_ranges_by_weights`, job-level ranked worker snapshots, `evaluate_offload_cost` communication-vs-compute model. | Validate heterogeneous multi-host scheduling across 2+ distinct physical CPU classes. |
+| **R8.4 Distributed Kernels (`FP32` + `Q8_0` / `Q4_0`)** | **Tested** | 9 allowlisted kernels (`vec_add`, `vec_mul`, `dot`, `reduce_sum`, `rms_norm_rows`, `softmax_rows`, `matmul`, `matvec_q8_0`, `matvec_q4_0`) verified numerically against local SIMD execution. | Physical 2-host bandwidth/latency benchmarks. |
+| **R8.5 Cluster Observability & CLI** | **Tested** | Live `avg_execution_us`, `avg_transfer_us`, `avg_rtt_us`, `total_tasks_executed`, `total_tasks_failed`, `cluster_throughput_tasks_per_sec`; CLI `jxvgpu cluster status` & `jxvgpu worker start`. | Verify live remote `jxvgpu cluster status --coordinator <LAN_IP>:9443` across two hosts. |
+| **R9.1 Platform Validation — Windows x86_64** | **Hardware-validated** | Full Rust + MSVC C++20 `/W4 /WX` + Python 3 SDK + real GGUF inference & batch benchmarks verified locally and on GitHub Actions `windows-latest`. | Release signing (Authenticode) for Windows installer. |
+| **R9.1 Platform Validation — Linux x86_64** | **Hardware-validated** | Full Rust + GCC C++20 `-Werror` + ASan/UBSan + C++ SDK + Python SDK + live CLI & mTLS self-test verified on CI (`runcloud-standard-4`). | Run real GGUF inference benchmark on Linux x86_64 runner. |
+| **R9.1 Platform Validation — Linux ARM64 & Windows ARM64** | **Implemented** | NEON C++20 kernel source + Rust `aarch64` detection implemented. | **External Hardware Blocker:** No ARM64 runner or physical machine available yet. |
+| **R9.2 CI/CD Hardening** | **Tested** (local) / **Integrated** | `.github/workflows/{ci,release}.yml` pinned to immutable 40-char commit SHAs, explicit least-privilege `permissions:`, added `security-audit` (`cargo audit`) job, tag-gated release publishing. | Verify new SHA-pinned workflow run green on GitHub Actions after user approves pushing branch/PR. |
+| **R10 Reproducible `llama.cpp` Benchmark Suite** | **Hardware-validated** | `benchmarks/run_r10_comparison.py` generated verified `docs/benchmarks/r10_baseline.{json,md}` with SHA-256 checksums, hardware/toolchain provenance, tokenizer parity, greedy parity, and batch scaling. | Run suite on 1B-class and 3B-class pretrained GGUF models on dedicated quiet hardware. |
+| **Developer Experience (Rust/C/C++/Python SDK, Streaming API, CLI)** | **Tested** | Added `generate_streaming` / `generate_text_streaming` + `AtomicBool` cancellation on `InferenceEngine` & `JxAiBackendAdapter`; added CLI `info`, `model inspect`, `model run`, `cluster status`, `worker start`. | Expose streaming callback across C ABI / C++ / Python SDK bindings in future minor version. |
+| **Third-Party GPU API Compatibility (OpenCL / SPIR-V / CUDA)** | **Not implemented** | Research strategy documented in `COMPATIBILITY.md` and `docs/architecture/gpu-compatibility-strategy.md`. Never claims physical NVIDIA/AMD GPU compatibility. | Explicitly deferred beyond initial CPU runtime release. |
+
+---
+
+## Summary of Remaining External Blockers Before Stable `v1.0.0`
+
+1. **Physical Two-Host LAN Cluster Validation (`R8.1`)**: Execute `docs/architecture/DISTRIBUTED_TWO_HOST_TESTING.md` across two separate physical computers.
+2. **Real ARM64 Hardware Validation (`R9.1`)**: Build and run tests + NEON benchmarks on real Linux `aarch64` (and Windows ARM64 if targeted).
+3. **1B & 3B Pretrained Model Benchmarks (`R10`)**: Run `benchmarks/run_r10_comparison.py` against a 1B-class (e.g., Llama-3.2-1B / TinyLlama-1.1B) and 3B-class GGUF model on dedicated non-virtualized CPU hardware.
+4. **Release Signing & Native Installers (`R9.3`)**: Provision Authenticode / GPG signing keys if native Windows MSI or Linux `.deb`/`.rpm` packages are required beyond portable Sigstore-attested bundles.
