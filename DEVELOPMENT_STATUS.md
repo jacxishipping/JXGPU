@@ -5,6 +5,51 @@
 
 ---
 
+## Session 13 Report — ARM64 (aarch64) NEON Validation under QEMU Emulation (2026-12-15)
+
+### 1. Completed in This Session
+- **Rust workspace on aarch64:** Cross-built for `aarch64-unknown-linux-gnu` and ran the full workspace test suite under QEMU user-mode emulation: 31 test/doc-test suites, 51 tests passed, 0 failed.
+- **C++20 ABI/CTest on aarch64:** Built with `aarch64-linux-gnu-g++` and ran through QEMU: 1/1 passed.
+- **NEON parity coverage:** Reworked `cpp/tests/test_abi.cpp` so AVX2 checks are guarded by `__x86_64__` and a new `__aarch64__` branch compares every NEON ABI entry point (16/16: 10 FP32 kernels, 2 quantized dots, 4 matvec variants) against its scalar reference. The previous test called AVX2 kernels unconditionally and failed on aarch64 with `UNSUPPORTED_ISA`.
+- **Native x86_64 regression:** The same test source still passes the AVX2 CTest natively on x86_64.
+
+### 2. Environment and Honesty Caveat
+| Item | Value |
+| --- | --- |
+| Host | run.cloud sandbox `sbx_2ff4b4b1213517f7c93e`, AMD EPYC, 4 vCPU / 8 GiB, Ubuntu 24.04 **x86_64** |
+| Guest target | `aarch64` Linux, cross-compiled |
+| C/C++ cross toolchain | `aarch64-linux-gnu-g++` 13.3.0 |
+| Emulator | QEMU user-mode 8.2.2 (`qemu-aarch64-static`) |
+| Rust | 1.100.1, target `aarch64-unknown-linux-gnu` |
+
+This validates NEON numerical behavior only. It is **not** native ARM hardware validation: no NEON performance numbers and no real aarch64 CPU feature detection are claimed. Native aarch64 hardware remains a follow-up.
+
+### 3. NEON Parity Tolerances
+| Kernel group | Tolerance (max abs) |
+| --- | --- |
+| `vec_add`, `vec_mul` | 1e-6 |
+| `relu` | exact |
+| `dot`, `reduce_sum` | 1e-2 |
+| `matmul` (full and row sub-slice) | 1e-4 |
+| `rms_norm` | 1e-5 |
+| `layer_norm` (with and without bias) | 2e-4 |
+| `softmax` | 2e-6 (sum-to-1 within 1e-5) |
+| `gelu` | 2e-5 |
+| `dot_q8_0`, `dot_q4_0` | 1e-2 |
+| `matvec_f32` | 1e-3 |
+| `matvec_f16` | 1e-4 |
+| `matvec_q8_0`, `matvec_q4_0` | 1e-2 |
+
+### 4. Validation
+| Suite | Command | Result |
+| --- | --- | --- |
+| Rust workspace (aarch64, QEMU) | `cargo test --workspace --target aarch64-unknown-linux-gnu --no-fail-fast` | PASS (51 tests, 0 failed) |
+| C++20 ABI/CTest (aarch64, QEMU) | `ctest --test-dir build-cpp-aarch64 --output-on-failure` | PASS (1/1) |
+| C++20 ABI/CTest (native x86_64) | `ctest --test-dir build-cpp-native --output-on-failure` | PASS (1/1) |
+| C++20 ABI/CTest (native x86_64, MSVC) | `ctest --test-dir build-cpp-msvc-check --output-on-failure` | PASS (1/1, MSVC 19.52) |
+
+---
+
 ## Session 12 Report — Benchmark Sub-Benchmarks, SDK Surface Expansion & Python Packaging (2026-12-15)
 
 ### 1. Completed in This Session

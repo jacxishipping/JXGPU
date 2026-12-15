@@ -32,7 +32,7 @@ The original audit found 7 Critical, 14 High, 10 Medium, and 5 Low items. Curren
 | JXV-H01 | `mapped_flag` race | CLOSED - fixed | Session 8 record |
 | JXV-H02 | `free()`/`map()` TOCTOU and pool over-commit | CLOSED - fixed | Session 8 record |
 | JXV-H03 | Scheduler backpressure bypass | CLOSED - fixed | Session 8 record |
-| JXV-H04 | Missing SIMD implementations | PARTIAL - x86 SIMD and real NEON kernels exist; NEON has never run on aarch64 | RW-01 |
+| JXV-H04 | Missing SIMD implementations | PARTIAL - x86 SIMD and real NEON kernels exist; NEON passes parity under QEMU, native aarch64 hardware pending | RW-01 |
 | JXV-H05 | Misleading kernel capability flags | CLOSED - fixed | Session 8 record |
 | JXV-H06 | Linux thread affinity unimplemented | CLOSED - fixed | Session 8 record |
 | JXV-H07 | Tensor byte offset ignored, reshape mutates dtype | CLOSED - fixed | Session 8 record |
@@ -62,9 +62,11 @@ The original audit found 7 Critical, 14 High, 10 Medium, and 5 Low items. Curren
 ## 3. Open Item Definitions
 
 ### RW-01 - ARM NEON runtime validation
-**Priority:** P0 **Status:** BLOCKED (needs aarch64 hardware or documented emulation) **Audit:** JXV-H04 (residual)
+**Priority:** P0 **Status:** PARTIAL (QEMU-emulated aarch64 validation complete; native aarch64 hardware pending) **Audit:** JXV-H04 (residual)
 
 **Goal.** Prove that the ARM NEON kernels execute correctly, or explicitly stop claiming ARM support.
+
+**Current evidence.** `cargo test --workspace` (51 tests) and the C++20 ABI/CTest NEON parity suite pass on `aarch64-unknown-linux-gnu` under QEMU user-mode emulation; environment, tolerances, and the non-native caveat are recorded in `DEVELOPMENT_STATUS.md` (Session 13).
 
 **Scope.**
 - Build and run the workspace and the standalone C++20 ABI/CTest suite on `aarch64` (Linux native, or QEMU with the emulation caveat documented).
