@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.7] - 2026-12-15
+
+### Optimized — Zero-`hadd` 1-Row AVX2 `ActQ8_0` Kernels, Fused Single-Barrier QKV/SwiGLU, Zero-Alloc Logits & Parallel GQA
+- **Zero-`hadd` 1-Row AVX2 `ActQ8_0` GEMV Kernels (`cpp/kernels/kernels_avx2.cpp`):**
+  - Replaced Port-5-bound `vphaddd` trees and 2-row DRAM striding across all five quantized GEMV kernels (`Q4_0`, `Q8_0`, `Q5_0`, `Q4_K`, `Q6_K`) with hoisted activation scales/biases, direct 2-accumulator 256-bit FP32 FMAs, and tuned T0 prefetching (`Q4_0`: `20.4 GB/s` 4T; `Q6_K`: `23.9 GB/s` 4T, `+46%`).
+- **Fused Single-Barrier Projections (`crates/jxvgpu-ai/src/quantized_matmul.rs`, `transformer.rs`):**
+  - Added `QuantizedWeightMatrix::linear_forward_triple_vec` (1 activation quantization + 1 `parallel_for` barrier for `Q + K + V`) and `QuantizedWeightMatrix::linear_forward_swiglu_vec` (1 activation quantization + 1 `parallel_for` barrier computing `gate`, `up`, and L1d-hot in-place `silu(gate) * up`), verified bit-for-bit against sequential projections (`fused_triple_qkv_and_swiglu_match_sequential_bit_for_bit`).
+- **Zero-Allocation Logits & Parallel Long-Context GQA (`crates/jxvgpu-ai/src/{transformer,inference,attention}.rs`):**
+  - Added `TransformerModel::forward_tokens_into_logits` and reused a single pre-allocated logits buffer across all decode steps, eliminating `513–608 KiB/token` OS page faults on `128K–152K`-vocab models.
+  - Added stack-allocated scratch + 4-way unrolled dot products and multi-head parallelization for long contexts (`grouped_query_attention_f32_parallel`), verified bit-for-bit (`parallel_gqa_matches_sequential_bit_for_bit`).
+- **Measured Single-Request Decode Speedups vs `v0.2.0-rc.6` (4T, `docs/benchmarks/r10_fused_projections_comparison.md`, 4/4 EXACT tok-ID & greedy parity vs `llama.cpp b13269`):**
+  - `stories15M-q8_0.gguf`: `437.6 → 928.4 tok/s` (**`+112.1%`**, `0.78×` `llama.cpp`, `B=8: 1272.4 agg tok/s`).
+  - `qwen2.5-0.5b-instruct-q4_k_m.gguf`: `26.7 → 35.1 tok/s` (**`+31.5%`**, **`0.86×` `llama.cpp`**, `B=8: 72.0 agg tok/s`).
+  - `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`: `18.4 → 25.4 tok/s` (**`+38.0%`**, **`0.78×` `llama.cpp`**, **`0.91×` @ 1T**, `B=8: 42.0 agg tok/s`).
+  - `Llama-3.2-3B-Instruct-Q4_0.gguf`: `6.0 → 8.7 tok/s` (**`+45.0%`**, **`0.89×` `llama.cpp`**, **`0.90×` @ 1T**, `B=8: 13.0 agg tok/s`, EXACT `B=1..8`).
+
 ## [0.2.0-rc.6] - 2026-12-15
 
 ### Added & Optimized — C++20 Kernel ABI `0.9.0` (`ActQ8_0` AVX2 Integer SIMD GEMV) & Zero-Alloc `ForkJoinSlot`

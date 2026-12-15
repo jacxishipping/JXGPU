@@ -462,16 +462,18 @@ impl InferenceEngine {
 
         let mut kv_cache = self.model.allocate_kv_cache()?;
         let mut scratch = InferenceScratch::new();
+        let mut logits = vec![0.0f32; vocab_size];
         let mut sampler = Sampler::new(gen_cfg.seed);
         let mut history = prompt_tokens.to_vec();
 
         // 1. Prompt prefill phase
         let t_prefill = Instant::now();
-        let mut logits = self.model.forward_tokens_with_scratch(
+        self.model.forward_tokens_into_logits(
             prompt_tokens,
             0,
             &mut kv_cache,
             &mut scratch,
+            &mut logits,
         )?;
         let prefill_us = t_prefill.elapsed().as_secs_f64() * 1e6;
         validate_logits(&logits, Some(vocab_size))?;
@@ -521,11 +523,12 @@ impl InferenceEngine {
                 if pos >= max_ctx {
                     break;
                 }
-                logits = self.model.forward_tokens_with_scratch(
+                self.model.forward_tokens_into_logits(
                     &[next_tok],
                     pos,
                     &mut kv_cache,
                     &mut scratch,
+                    &mut logits,
                 )?;
                 decode_steps += 1;
                 next_tok = sampler.sample(&logits, &history, gen_cfg)?;
