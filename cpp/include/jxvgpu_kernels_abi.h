@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define JXVGPU_ABI_MAJOR 0u
-#define JXVGPU_ABI_MINOR 5u
+#define JXVGPU_ABI_MINOR 6u
 #define JXVGPU_ABI_PATCH 0u
 
 #define JXVGPU_RECOMMENDED_ALIGNMENT_BYTES 64u
@@ -166,6 +166,30 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_f32_avx512(
     const void* w_q4, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
 jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_f32_neon(
     const void* w_q4, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+
+/* GGML Q6_K (210 bytes / 256 weights per block) multi-row matrix-vector kernels (ABI 0.6.0) */
+jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_f32_scalar(
+    const void* w_q6k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_f32_avx2(
+    const void* w_q6k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_f32_avx512(
+    const void* w_q6k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_f32_neon(
+    const void* w_q6k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+
+/* Genuine batched quantized Q4_0 GEMM: out[seq_len, out_rows] = X[seq_len, blocks_per_row*32] * W_q4[out_rows, blocks_per_row]^T */
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_f32_scalar(
+    const void* w_q4, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_f32_avx2(
+    const void* w_q4, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_f32_avx512(
+    const void* w_q4, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_f32_neon(
+    const void* w_q4, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 
 #ifdef __cplusplus
 }

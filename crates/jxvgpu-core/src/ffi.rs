@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{JxError, JxResult};
 
 pub const EXPECTED_ABI_MAJOR: u32 = 0;
-pub const EXPECTED_ABI_MINOR: u32 = 5;
+pub const EXPECTED_ABI_MINOR: u32 = 6;
 
 const STATUS_OK: i32 = 0;
 const STATUS_INVALID_ARG: i32 = 1;
@@ -356,6 +356,72 @@ extern "C" {
         out: *mut f32,
         out_rows: usize,
         blocks_per_row: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matvec_q6_k_f32_scalar(
+        w_q6k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q6_k_f32_avx2(
+        w_q6k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q6_k_f32_avx512(
+        w_q6k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q6_k_f32_neon(
+        w_q6k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matmul_q4_0_f32_scalar(
+        w_q4: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_0_f32_avx2(
+        w_q4: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_0_f32_avx512(
+        w_q4: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_0_f32_neon(
+        w_q4: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
     ) -> i32;
 }
 
@@ -1300,6 +1366,264 @@ impl CppKernelBridge {
         map_status(st, "jxvgpu_kernel_matvec_q4_0_f32_neon")
     }
 
+    pub fn matvec_q6_k_f32_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        let bpr = Self::check_matvec_q6_k(w_bytes.len(), x.len(), out.len(), "matvec_q6_k_scalar")?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q6_k_f32_scalar(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q6_k_f32_scalar")
+    }
+
+    pub fn matvec_q6_k_f32_avx2(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_q6_k(w_bytes.len(), x.len(), out.len(), "matvec_q6_k_avx2")?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q6_k_f32_avx2(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q6_k_f32_avx2")
+    }
+
+    pub fn matvec_q6_k_f32_avx512(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matvec_q6_k(w_bytes.len(), x.len(), out.len(), "matvec_q6_k_avx512")?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q6_k_f32_avx512(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q6_k_f32_avx512")
+    }
+
+    pub fn matvec_q6_k_f32_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_q6_k(w_bytes.len(), x.len(), out.len(), "matvec_q6_k_neon")?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q6_k_f32_neon(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q6_k_f32_neon")
+    }
+
+    fn check_matvec_q6_k(
+        w_bytes: usize,
+        in_cols: usize,
+        out_rows: usize,
+        name: &str,
+    ) -> JxResult<usize> {
+        if !in_cols.is_multiple_of(256) {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: in_cols ({in_cols}) must be a multiple of 256"
+            )));
+        }
+        let bpr = in_cols / 256;
+        let expected = out_rows
+            .checked_mul(bpr)
+            .and_then(|v| v.checked_mul(210))
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: dimension overflow")))?;
+        if w_bytes != expected {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: q6_k bytes ({w_bytes}) != expected ({expected})"
+            )));
+        }
+        Ok(bpr)
+    }
+
+    pub fn matmul_q4_0_f32_scalar(
+        w_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        let bpr = Self::check_matmul_q4(
+            w_bytes.len(),
+            x.len(),
+            out.len(),
+            seq_len,
+            out_rows,
+            in_cols,
+            "matmul_q4_0_scalar",
+        )?;
+        if seq_len == 0 || out_rows == 0 {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q4_0_f32_scalar(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q4_0_f32_scalar")
+    }
+
+    pub fn matmul_q4_0_f32_avx2(
+        w_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matmul_q4(
+            w_bytes.len(),
+            x.len(),
+            out.len(),
+            seq_len,
+            out_rows,
+            in_cols,
+            "matmul_q4_0_avx2",
+        )?;
+        if seq_len == 0 || out_rows == 0 {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q4_0_f32_avx2(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q4_0_f32_avx2")
+    }
+
+    pub fn matmul_q4_0_f32_avx512(
+        w_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matmul_q4(
+            w_bytes.len(),
+            x.len(),
+            out.len(),
+            seq_len,
+            out_rows,
+            in_cols,
+            "matmul_q4_0_avx512",
+        )?;
+        if seq_len == 0 || out_rows == 0 {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q4_0_f32_avx512(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q4_0_f32_avx512")
+    }
+
+    pub fn matmul_q4_0_f32_neon(
+        w_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matmul_q4(
+            w_bytes.len(),
+            x.len(),
+            out.len(),
+            seq_len,
+            out_rows,
+            in_cols,
+            "matmul_q4_0_neon",
+        )?;
+        if seq_len == 0 || out_rows == 0 {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q4_0_f32_neon(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q4_0_f32_neon")
+    }
+
+    fn check_matmul_q4(
+        w_bytes: usize,
+        x_len: usize,
+        out_len: usize,
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+        name: &str,
+    ) -> JxResult<usize> {
+        let bpr = Self::check_matvec_quant(w_bytes, in_cols, out_rows, 18, name)?;
+        let exp_x = seq_len
+            .checked_mul(in_cols)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: x len overflow")))?;
+        let exp_out = seq_len
+            .checked_mul(out_rows)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: out len overflow")))?;
+        if x_len != exp_x || out_len != exp_out {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: x({x_len}/{exp_x}) or out({out_len}/{exp_out}) mismatch"
+            )));
+        }
+        Ok(bpr)
+    }
+
     fn check_matvec_dense(
         w_len: usize,
         in_cols: usize,
@@ -1616,6 +1940,145 @@ mod tests {
                     (q4_ref - q4_512).abs() < 1e-2,
                     "q4 512={q4_512} vs ref={q4_ref}"
                 );
+            }
+        }
+
+        // Q6_K (210B / 256 weights) multi-row scalar vs AVX2 vs AVX-512 parity (ABI 0.6.0)
+        let q6_rows = 5usize; // exercises 2-row unroll + 1-row tail
+        let q6_blocks_per_row = 2usize; // 512 cols
+        let q6_x: Vec<f32> = (0..q6_blocks_per_row * 256)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let mut q6_bytes = vec![0u8; q6_rows * q6_blocks_per_row * 210];
+        for r in 0..q6_rows {
+            for b in 0..q6_blocks_per_row {
+                let off = (r * q6_blocks_per_row + b) * 210;
+                for i in 0..128 {
+                    q6_bytes[off + i] = ((r * 17 + b * 7 + i * 3) & 0xFF) as u8;
+                }
+                for i in 0..64 {
+                    q6_bytes[off + 128 + i] = ((r * 13 + b * 5 + i * 11) & 0xFF) as u8;
+                }
+                for i in 0..16 {
+                    q6_bytes[off + 192 + i] = (((r + b + i) % 15) as i8 - 7) as u8;
+                }
+                let d_bits = 0x3400u16.to_le_bytes(); // f16 0.25
+                q6_bytes[off + 208] = d_bits[0];
+                q6_bytes[off + 209] = d_bits[1];
+            }
+        }
+        let mut q6_ref = vec![0.0f32; q6_rows];
+        CppKernelBridge::matvec_q6_k_f32_scalar(&q6_bytes, &q6_x, &mut q6_ref)
+            .expect("q6_k scalar");
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                let mut q6_avx2 = vec![0.0f32; q6_rows];
+                CppKernelBridge::matvec_q6_k_f32_avx2(&q6_bytes, &q6_x, &mut q6_avx2)
+                    .expect("q6_k avx2");
+                for r in 0..q6_rows {
+                    assert!(
+                        (q6_ref[r] - q6_avx2[r]).abs() < 1e-3,
+                        "q6_k avx2[{r}]={} vs ref={}",
+                        q6_avx2[r],
+                        q6_ref[r]
+                    );
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                let mut q6_512 = vec![0.0f32; q6_rows];
+                CppKernelBridge::matvec_q6_k_f32_avx512(&q6_bytes, &q6_x, &mut q6_512)
+                    .expect("q6_k avx512");
+                for r in 0..q6_rows {
+                    assert!(
+                        (q6_ref[r] - q6_512[r]).abs() < 1e-3,
+                        "q6_k avx512[{r}]={} vs ref={}",
+                        q6_512[r],
+                        q6_ref[r]
+                    );
+                }
+            }
+        }
+
+        // Genuine batched Q4_0 GEMM parity (seq_len=9 exercises 8-seq fast path + 1-seq tail; rows=5 exercises 2-row + 1-row tail)
+        let bm_seq = 9usize;
+        let bm_rows = 5usize;
+        let bm_cols = 128usize; // 4 blocks/row
+        let bm_x: Vec<f32> = (0..bm_seq * bm_cols)
+            .map(|i| ((i % 27) as f32 - 13.0) * 0.08)
+            .collect();
+        let mut bm_w = Vec::with_capacity(bm_rows * (bm_cols / 32) * 18);
+        for r in 0..bm_rows {
+            for b in 0..(bm_cols / 32) {
+                bm_w.extend_from_slice(&0x3800u16.to_le_bytes()); // f16 0.5
+                for i in 0..16 {
+                    let lo = ((r * 3 + b + i) % 15) as u8;
+                    let hi = ((r * 5 + b * 2 + i + 4) % 15) as u8;
+                    bm_w.push(lo | (hi << 4));
+                }
+            }
+        }
+        let mut bm_ref = vec![0.0f32; bm_seq * bm_rows];
+        CppKernelBridge::matmul_q4_0_f32_scalar(
+            &bm_w,
+            &bm_x,
+            &mut bm_ref,
+            bm_seq,
+            bm_rows,
+            bm_cols,
+        )
+        .expect("matmul_q4 scalar");
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                let mut bm_avx2 = vec![0.0f32; bm_seq * bm_rows];
+                CppKernelBridge::matmul_q4_0_f32_avx2(
+                    &bm_w,
+                    &bm_x,
+                    &mut bm_avx2,
+                    bm_seq,
+                    bm_rows,
+                    bm_cols,
+                )
+                .expect("matmul_q4 avx2");
+                for i in 0..bm_ref.len() {
+                    assert!(
+                        (bm_ref[i] - bm_avx2[i]).abs() < 1e-3,
+                        "matmul_q4 avx2[{i}]={} vs ref={}",
+                        bm_avx2[i],
+                        bm_ref[i]
+                    );
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                let mut bm_512 = vec![0.0f32; bm_seq * bm_rows];
+                CppKernelBridge::matmul_q4_0_f32_avx512(
+                    &bm_w,
+                    &bm_x,
+                    &mut bm_512,
+                    bm_seq,
+                    bm_rows,
+                    bm_cols,
+                )
+                .expect("matmul_q4 avx512");
+                for i in 0..bm_ref.len() {
+                    assert!(
+                        (bm_ref[i] - bm_512[i]).abs() < 1e-3,
+                        "matmul_q4 avx512[{i}]={} vs ref={}",
+                        bm_512[i],
+                        bm_ref[i]
+                    );
+                }
             }
         }
     }

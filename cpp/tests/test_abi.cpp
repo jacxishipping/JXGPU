@@ -256,6 +256,47 @@ int main() {
         return fail("misaligned w_f16 must return MISALIGNED");
     }
 
+    // ABI 0.6.0 Q6_K multi-row SIMD parity & overflow checks
+    constexpr size_t Q6_ROWS = 5;
+    constexpr size_t Q6_BPR = 2;
+    std::vector<uint8_t> q6_w(Q6_ROWS * Q6_BPR * 210, 0);
+    std::vector<float> q6_x(Q6_BPR * 256, 0.0f);
+    for (size_t i = 0; i < q6_x.size(); ++i) {
+        q6_x[i] = (static_cast<float>(i % 23) - 11.0f) * 0.05f;
+    }
+    for (size_t r = 0; r < Q6_ROWS; ++r) {
+        for (size_t blk_idx = 0; blk_idx < Q6_BPR; ++blk_idx) {
+            uint8_t* blk = q6_w.data() + (r * Q6_BPR + blk_idx) * 210;
+            for (size_t i = 0; i < 128; ++i) blk[i] = static_cast<uint8_t>((r * 19 + blk_idx * 7 + i * 5) & 0xFFu);
+            for (size_t i = 0; i < 64; ++i) blk[128 + i] = static_cast<uint8_t>((r * 13 + blk_idx * 11 + i * 3) & 0xFFu);
+            for (size_t i = 0; i < 16; ++i) blk[192 + i] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((r + blk_idx + i) % 15) - 7));
+            blk[208] = 0x00; blk[209] = 0x38; // f16 0.5
+        }
+    }
+    std::vector<float> q6_ref(Q6_ROWS, 0.0f), q6_simd(Q6_ROWS, 0.0f);
+    if (jxvgpu_kernel_matvec_q6_k_f32_scalar(q6_w.data(), q6_x.data(), q6_ref.data(), Q6_ROWS, Q6_BPR) != JXVGPU_STATUS_OK) {
+        return fail("matvec_q6_k scalar failed");
+    }
+    if (jxvgpu_kernel_matvec_q6_k_f32_scalar(q6_w.data(), q6_x.data(), q6_ref.data(), huge, 2) != JXVGPU_STATUS_OVERFLOW) {
+        return fail("matvec_q6_k overflow must return OVERFLOW");
+    }
+    if (cpu.avx2_fma && cpu.f16c) {
+        if (jxvgpu_kernel_matvec_q6_k_f32_avx2(q6_w.data(), q6_x.data(), q6_simd.data(), Q6_ROWS, Q6_BPR) != JXVGPU_STATUS_OK) {
+            return fail("matvec_q6_k avx2 failed");
+        }
+        for (size_t r = 0; r < Q6_ROWS; ++r) {
+            if (std::fabs(q6_ref[r] - q6_simd[r]) > 1e-3f) return fail("matvec_q6_k avx2 mismatch");
+        }
+    }
+    if (cpu.avx512f && cpu.f16c) {
+        if (jxvgpu_kernel_matvec_q6_k_f32_avx512(q6_w.data(), q6_x.data(), q6_simd.data(), Q6_ROWS, Q6_BPR) != JXVGPU_STATUS_OK) {
+            return fail("matvec_q6_k avx512 failed");
+        }
+        for (size_t r = 0; r < Q6_ROWS; ++r) {
+            if (std::fabs(q6_ref[r] - q6_simd[r]) > 1e-3f) return fail("matvec_q6_k avx512 mismatch");
+        }
+    }
+
     std::printf(
         "PASS: jxvgpu_abi_tests (ABI %u.%u.%u, compiler=%s, std=%s, profile=%s, avx2=%d, f16c=%d, avx512=%d)\n",
         info.abi_major,

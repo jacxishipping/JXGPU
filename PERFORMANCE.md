@@ -156,3 +156,31 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 
 Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse prompts covering prose, punctuation, multi-digit numbers, contractions, em-dash, newline (`\n`), tab (`\t`), double spaces, and accented UTF-8 Unicode (`"Café naïve résumé"`):
 - **Result:** **6 / 6 (100% exact token-ID match)** against `llama-tokenize.exe --ids`.
+
+## 9. Phase R10 Real 1.1B Pretrained GQA Model Validation & ABI `0.6.0` Optimization (2026-12-15)
+
+- **Model (Real Pretrained 1B-Class Weights, Zero Synthetic Weights):**
+  - `TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF` → `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`
+  - **SHA-256:** `da3087fb14ae...` (full hash recorded in `docs/benchmarks/r10_1b_comparison.json`)
+  - **Architecture:** LLaMA 22 layers, `H=2048`, `I=5632`, **32Q / 4KV Grouped-Query Attention (8:1 GQA)**, `vocab=32,000`, `ctx=2048` (`608.16 MiB` file, `606.53 MiB` resident `mmap` weights: `45 F32`, `155 Q4_0`, `1 Q6_K` `output.weight` `32000×2048`).
+- **Optimizations Applied (C++20 Kernel ABI `0.6.0`):**
+  1. 2-row unrolled C++20 SIMD `matvec_q6_k_f32` (`Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C` 16-wide exact sub-block vectorization, and `ARM NEON`) eliminating the scalar Rust `Q6_K` `lm_head` bottleneck.
+  2. Genuine batched `matmul_q4_0_f32` (`Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C` 2-row × 8-sequence register-resident ZMM micro-kernel, `ARM NEON`), unpacking each 4-bit block once and reusing across up to 8 batch/prefill vectors simultaneously.
+  3. `_mm_prefetch(..., _MM_HINT_T0)` software prefetching across streaming `Q8_0`, `Q4_0`, and `Q6_K` weight rows.
+
+### 9.1 Single-Request Parity & Speed vs `llama.cpp b13269` (4 Threads, `ctx=256`, Greedy, 32 Tokens)
+
+| Engine / Version | Tokenizer ID Parity | Greedy Parity (32 tok) | Load Time (ms) | Decode (tok/s) | Speedup vs Before |
+| --- | :---: | :---: | ---: | ---: | ---: |
+| `llama.cpp b13269` (Reference) | Baseline | Baseline | 1027.8 | **20.0 – 23.3** | — |
+| `JX-VGPU` ABI `0.5.0` (Before `Q6_K` SIMD) | **EXACT** | **32/32 EXACT (100%)** | 73.0 | 8.0 | 1.00× |
+| `JX-VGPU` **ABI `0.6.0` (After `Q6_K` SIMD)** | **EXACT** | **32/32 EXACT (100%)** | **104.1** | **9.4 – 12.9** | **up to 1.61×** |
+
+### 9.2 Genuine Batched Decode Scaling on `TinyLlama-1.1B` (`Q4_0`, 4T, AVX-512, 32 tok/req, `docs/benchmarks/r10_1b_comparison.md`)
+
+| Batch Size | Total Wall Time (ms) | Latency / Req (ms) | Aggregate Decode (tok/s) | Speedup vs B=1 | Parity vs B=1 |
+| ---: | ---: | ---: | ---: | ---: | :---: |
+| 1 | 3123.5 | 3123.51 | 9.9 | 1.00× | **EXACT (100%)** |
+| 2 | 5616.8 | 2808.41 | 11.0 | 1.11× | **EXACT (100%)** |
+| 4 | 9514.6 | 2378.66 | 13.0 | 1.31× | **EXACT (100%)** |
+| 8 | 9823.2 | 1227.90 | **25.2** | **2.54×** | **EXACT (100%)** |

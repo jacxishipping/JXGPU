@@ -455,6 +455,28 @@ impl QuantizedWeightMatrix {
                     let out_chunk =
                         unsafe { std::slice::from_raw_parts_mut(pout.get().add(o_start), rows) };
                     matvec_weight_chunk(fmt, w_chunk, x_row, out_chunk, row_bytes, &disp)?;
+                } else if fmt == WeightFormat::Q4_0 {
+                    // Genuine batched Q4_0 GEMM: unpack each 4-bit block once and reuse across up to 8 batch/prefill vectors.
+                    let x_all = unsafe { std::slice::from_raw_parts(pin.get(), seq_len * in_f) };
+                    let mut local_out = vec![0.0f32; seq_len * rows];
+                    disp.dispatch_matmul_q4_0_f32(
+                        w_chunk,
+                        x_all,
+                        &mut local_out,
+                        seq_len,
+                        rows,
+                        in_f,
+                    )?;
+                    for s in 0..seq_len {
+                        // SAFETY: Disjoint column slice `[o_start..o_start+rows)` for each sequence `s`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                pout.get().add(s * out_f + o_start),
+                                rows,
+                            )
+                        };
+                        dst.copy_from_slice(&local_out[s * rows..(s + 1) * rows]);
+                    }
                 } else {
                     for t_start in (0..rows).step_by(tile_rows) {
                         let t_end = (t_start + tile_rows).min(rows);
@@ -480,6 +502,8 @@ impl QuantizedWeightMatrix {
             })
         } else if seq_len == 1 {
             matvec_weight_chunk(fmt, all_bytes, input, out, row_bytes, dispatcher)
+        } else if fmt == WeightFormat::Q4_0 {
+            dispatcher.dispatch_matmul_q4_0_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else {
             for t_start in (0..out_f).step_by(tile_rows) {
                 let t_end = (t_start + tile_rows).min(out_f);
@@ -534,7 +558,8 @@ fn matvec_weight_chunk(
         }
         WeightFormat::Q8_0 => dispatcher.dispatch_matvec_q8_0_f32(w_chunk, x, out),
         WeightFormat::Q4_0 => dispatcher.dispatch_matvec_q4_0_f32(w_chunk, x, out),
-        WeightFormat::BF16 | WeightFormat::Q6K => {
+        WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_f32(w_chunk, x, out),
+        WeightFormat::BF16 => {
             for (o, dst) in out.iter_mut().enumerate() {
                 let w_row = &w_chunk[o * row_bytes..(o + 1) * row_bytes];
                 *dst = dot_weight_row(fmt, w_row, x, dispatcher)?;
