@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2026-12-15
+
+### Added & Hardware-Validated — C++20 Kernel ABI `0.8.0` (`Q4_K`/`Q5_0`) & `Qwen2`/`Qwen2.5` Support
+- **C++20 Kernel ABI `0.8.0`:**
+  - Added multi-row SIMD `matvec` and zero-spill compile-time `BS=1..8` batched `matmul` kernels for **GGML `Q4_K`** (`144 B / 256 weights`, type `12`) and **GGML `Q5_0`** (`22 B / 32 weights`, type `6`, using single-instruction AVX-512F masked 5th-bit unpack) across `Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C`, and `ARM NEON`.
+- **`Qwen2` / `Qwen2.5` Architecture & Tokenizer:**
+  - Added `general.architecture == "qwen2"` support with optional QKV biases (`blk.{l}.attn_{q,k,v}.bias`) across prefill, single-decode, and genuine batched decode.
+  - Added **NeoX half-split RoPE** (`RopeTable::with_neox_style(true)`) and exact **Qwen2 single-digit BPE pre-tokenization** (`\p{N}`).
+  - Hardware-validated **`qwen2.5-0.5b-instruct-q4_k_m.gguf`** (`468.6 MiB`, 291 tensors: `F32`/`Q5_0`/`Q8_0`/`Q4_K`/`Q6_K`, `vocab=151,936`): **6/6 exact Qwen2 BPE token-ID parity** vs `llama-tokenize.exe`, **24/24 exact greedy parity** vs `llama.cpp b13269`, **`3.10×` batched decode scaling (`58.2 agg tok/s` at `B=8`)** (`docs/benchmarks/r10_qwen2_q4km_comparison.{json,md}`), and end-to-end C++20/Python 3 SDK streaming & batch validation.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Added & Optimized — C++20 Kernel ABI `0.7.0` & Public SDK ABI `0.2.0`

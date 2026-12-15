@@ -1,7 +1,7 @@
 # JX-VGPU — Implementation Status Matrix
 
 **Last Updated:** 2026-12-15  
-**Release Candidate Tag:** `v0.2.0-rc.4` (C++20 Kernel ABI `0.7.0`, Public SDK ABI `0.2.0` C/C++/Python AI Streaming & Batch SDK, 15M/1.1B/3.2B hardware-validated, RustSec 0 advisories)
+**Release Candidate Tag:** `v0.2.0-rc.5` (C++20 Kernel ABI `0.8.0` `Q4_K`/`Q5_0`, `Qwen2`/`Qwen2.5` + `LLaMA-3.2` + `TinyLlama` + `stories15M` hardware-validated, Public SDK ABI `0.2.0`, RustSec 0 advisories)
 
 ## Status Taxonomy (Strictly Non-Interchangeable)
 
