@@ -1,7 +1,7 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-15  
-**Current Phase:** **Phases R6–R10 Hardware-Validated** (`perf/r7-5-fused-projections-and-simd-attention` ahead of `v0.2.0-rc.6`: zero-`hadd` 1-row AVX2 `ActQ8_0` kernels + fused single-barrier QKV/SwiGLU + zero-alloc logits + parallel long-context GQA — `0.78×–0.89×` of `llama.cpp b13269` at 4T & `0.90×–0.91×` at 1T with 4/4 EXACT parity)
+**Current Phase:** **Phases R6–R10 Hardware-Validated** (`v0.2.0-rc.7`: zero-`hadd` 1-row AVX2 `ActQ8_0` kernels + fused single-barrier QKV/SwiGLU + zero-alloc logits + parallel long-context GQA — `0.78×–0.89×` of `llama.cpp b13269` at 4T & `0.90×–0.91×` at 1T with 4/4 EXACT parity)
 
 ---
 

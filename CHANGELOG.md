@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.7] - 2026-12-15
+
 ### Optimized — Zero-`hadd` 1-Row AVX2 `ActQ8_0` Kernels, Fused Single-Barrier QKV/SwiGLU, Zero-Alloc Logits & Parallel GQA
 - **Zero-`hadd` 1-Row AVX2 `ActQ8_0` GEMV Kernels (`cpp/kernels/kernels_avx2.cpp`):**
   - Replaced Port-5-bound `vphaddd` trees and 2-row DRAM striding across all five quantized GEMV kernels (`Q4_0`, `Q8_0`, `Q5_0`, `Q4_K`, `Q6_K`) with hoisted activation scales/biases, direct 2-accumulator 256-bit FP32 FMAs, and tuned T0 prefetching (`Q4_0`: `20.4 GB/s` 4T; `Q6_K`: `23.9 GB/s` 4T, `+46%`).
