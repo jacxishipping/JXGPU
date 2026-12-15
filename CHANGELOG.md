@@ -10,10 +10,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - C++20 SIMD LayerNorm, Softmax, and GELU kernels for Scalar, AVX2+FMA, AVX-512F, and ARM NEON, with Rust FFI/dispatcher wrappers and tensor/attention integration.
 - `jxvgpu benchmark norm --elements N` comparing Scalar 1T vs best SIMD 1T for LayerNorm, RMSNorm, Softmax, and GELU; measured AVX-512 speedups of 3.05x, 3.83x, 9.26x, and 14.61x respectively at `N=262,144`.
 - NEON backend plus SIMD/multi-row matvec, reduction, and RMSNorm kernels (ABI `0.5.0`).
-- Row-batched SIMD + parallel LayerNorm/RMSNorm/Softmax/GELU with a calibrated `ROW_MT_THRESHOLD_ELEMENTS = 1,048,576`; `jxvgpu benchmark norm` reports 8T parallel-row cases above the threshold (13.65x/6.46x/29.22x/34.61x vs Scalar 1T at `N=1,048,576`).- SIMD + parallel GQA attention: QK dot products dispatch through `dispatch_dot`, independent `(query position, head)` pairs fan out across the `ParallelExecutor`, and shapes are validated up front. Measured 8.35x over the scalar baseline on a 64-token prefill (`q=64, kv=128, 8/2 heads, head_dim=64`).
+- Row-batched SIMD + parallel LayerNorm/RMSNorm/Softmax/GELU with a calibrated `ROW_MT_THRESHOLD_ELEMENTS = 1,048,576`; `jxvgpu benchmark norm` reports 8T parallel-row cases above the threshold (13.65x/6.46x/29.22x/34.61x vs Scalar 1T at `N=1,048,576`).
+- `PRODUCTION_READINESS.md` documenting the verified release gates, open GA gates, and risk register.
+- `jxvgpu benchmark memory|alloc|scheduler` sub-benchmarks: page-aligned memory write/read/copy bandwidth, fresh-vs-pooled allocation latency, and command-queue/`parallel_for` scheduler overhead, also included in the aggregate `jxvgpu benchmark`.
+- C ABI, C++ and Python SDKs now expose FP32 dot product, Softmax, GELU, LayerNorm (optional bias), and RMSNorm alongside vector add/multiply, matmul, and ReLU.
+- Python SDK packaging (`bindings/python/pyproject.toml`) with a `numpy` extra; `Buffer.write_f32` accepts contiguous NumPy `float32` arrays zero-copy and `read_into_f32` downloads into lists or NumPy arrays.
+- SIMD + parallel GQA attention: QK dot products dispatch through `dispatch_dot`, independent `(query position, head)` pairs fan out across the `ParallelExecutor`, and shapes are validated up front. Measured 8.35x over the scalar baseline on a 64-token prefill (`q=64, kv=128, 8/2 heads, head_dim=64`).
+
+### Fixed
+- Monitor telemetry now detects static host CPU capabilities once and refreshes only live System RAM counters per polling tick (previously it ran full CPUID/registry/topology detection every tick).
+- Removed dead worker-reassignment bookkeeping from `ClusterCoordinator::distributed_matmul_f32`.
+- CLI `config set` is handled by a single validated `apply_config_set` path instead of a silent no-op match arm, and `jxvgpu-cli` now has unit tests for command parsing and config persistence.
 
 ### Changed
 - Tensor normalization/activation operations and GQA attention softmax now dispatch through the SIMD kernel bridge; the kernel catalog reports SIMD and parallel support for Softmax, GELU, LayerNorm, and RMSNorm.
+- `CommandQueue` enqueue semantics are documented explicitly: queued commands may execute concurrently, so dependent kernels require a `synchronize` between them.
 
 ## [0.1.0] - 2026-12-14
 

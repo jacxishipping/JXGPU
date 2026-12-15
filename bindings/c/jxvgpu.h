@@ -76,6 +76,13 @@ int32_t jxvgpu_queue_vec_add_f32(
     const JxVgpuBufferHandle* out,
     size_t elements
 );
+int32_t jxvgpu_queue_vec_mul_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* a,
+    const JxVgpuBufferHandle* b,
+    const JxVgpuBufferHandle* out,
+    size_t elements
+);
 int32_t jxvgpu_queue_matmul_f32(
     const JxVgpuQueueHandle* queue,
     const JxVgpuBufferHandle* a,
@@ -84,6 +91,48 @@ int32_t jxvgpu_queue_matmul_f32(
     size_t m,
     size_t k,
     size_t n
+);
+int32_t jxvgpu_queue_relu_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* input,
+    const JxVgpuBufferHandle* out,
+    size_t elements
+);
+int32_t jxvgpu_queue_dot_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* a,
+    const JxVgpuBufferHandle* b,
+    const JxVgpuBufferHandle* out,
+    size_t elements
+);
+int32_t jxvgpu_queue_softmax_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* input,
+    const JxVgpuBufferHandle* out,
+    size_t elements
+);
+int32_t jxvgpu_queue_gelu_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* input,
+    const JxVgpuBufferHandle* out,
+    size_t elements
+);
+int32_t jxvgpu_queue_layer_norm_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* input,
+    const JxVgpuBufferHandle* weight,
+    const JxVgpuBufferHandle* bias,
+    const JxVgpuBufferHandle* out,
+    size_t elements,
+    float eps
+);
+int32_t jxvgpu_queue_rms_norm_f32(
+    const JxVgpuQueueHandle* queue,
+    const JxVgpuBufferHandle* input,
+    const JxVgpuBufferHandle* weight,
+    const JxVgpuBufferHandle* out,
+    size_t elements,
+    float eps
 );
 int32_t jxvgpu_queue_synchronize(const JxVgpuQueueHandle* queue);
 

@@ -1,10 +1,47 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-15  
-**Current Phase:** Production Completion — **Phase R3 (CPU & SIMD Optimization) in progress** (SIMD + parallel normalization/activation and GQA attention complete; remaining items tracked in Session 10)
+**Current Phase:** Production Completion — **Phase R3 (CPU & SIMD Optimization)** (SIMD + parallel normalization/activation and GQA attention complete) with **audit remediation in progress** (Session 12: benchmark sub-benchmarks, SDK surface, Python packaging)
 
 ---
 
+## Session 12 Report — Benchmark Sub-Benchmarks, SDK Surface Expansion & Python Packaging (2026-12-15)
+
+### 1. Completed in This Session
+- **JXV-L04 (Benchmarks):** Added `benchmark_memory(bytes)`, `benchmark_allocation(bytes, iters)`, and `benchmark_scheduler(tasks)` to `jxvgpu-runtime`, exposed as `jxvgpu benchmark memory|alloc|scheduler`, and included in the aggregate benchmark. Memory uses page-aligned buffers with four independent checksum accumulators; allocation compares fresh `AlignedBlock` against pooled `VirtualMemoryEngine`; scheduler measures submit/wait round-trips and multi-worker `parallel_for` dispatch overhead. Write/copy loops use `black_box` to prevent dead-store elimination.
+- **JXV-M08 (SDK surface):** Extended `ComputeKernel` and the C ABI with FP32 dot product, Softmax, GELU, LayerNorm (optional bias), and RMSNorm; mirrored them in the C header, C++20 RAII SDK, and Python ctypes SDK. Python `Buffer`/`CommandQueue` are context managers.
+- **JXV-L05 (Python packaging):** Added `bindings/python/pyproject.toml` (setuptools, `numpy` extra), zero-copy `write_f32` for contiguous NumPy `float32` arrays, and `read_into_f32` for list/NumPy destinations.
+- **Queue ordering:** Found that `CommandQueue` tasks execute concurrently and out of order; documented the requirement to `synchronize` between dependent kernels and updated the C++/Python SDK tests accordingly.
+
+### 2. Validation
+| Suite | Command | Result |
+| --- | --- | --- |
+| Runtime + CLI tests | `cargo test -p jxvgpu-runtime -p jxvgpu-cli` | PASS |
+| API tests | `cargo test -p jxvgpu-api` | PASS |
+| Strict clippy | `cargo clippy -p jxvgpu-api -p jxvgpu-runtime -p jxvgpu-cli --all-targets -- -D warnings` | PASS |
+| Python SDK | `python bindings/python/test_jxvgpu.py` | PASS (vec_add, matmul, vec_mul, relu, dot, softmax, gelu, layer_norm, rms_norm) |
+| C++ SDK | `cl`/`cmake` unavailable in this shell | NOT RUN — header/test updated but not compiled locally |
+
+Reference-host measurements (Xeon 8259CL, 4P/8L): memory 64 MiB write/read/copy 6.65/9.86/8.74 GB/s; 1 MiB allocation fresh 14.4 µs vs pooled 41.3 µs; 4096-task submit/wait 25.2 µs (1T) vs 28.7 µs (8T).
+
+---
+
+## Session 11 Report — Audit Remediation: Monitor Detection Caching, CLI Config Tests & Dead Code (2026-12-15)
+
+### 1. Completed in This Session
+- **JXV-M07 (Monitor):** `TelemetryCollector` now detects full host capabilities once and caches them; each polling tick refreshes only live System RAM counters via the newly re-exported `jxvgpu_core::detect_system_memory`. Added a regression test asserting the cached host snapshot stays stable across ticks.
+- **JXV-M10 (CLI):** Extracted `config set` persistence into `apply_config_set`, still handled before runtime initialization so a broken persisted config remains repairable; replaced the silent no-op match arm with an explicit invariant, and added the first `jxvgpu-cli` unit tests (clap parsing + config round-trip/rejection).
+- **JXV-L02 (Distributed):** Removed the dead `reassigned_counter` read from `ClusterCoordinator::distributed_matmul_f32`.
+- **JXV-M09 (Repo hygiene):** Verified `.agents/`, `.claude/`, and `.codex/` are already covered by `.gitignore`; no change required.
+- **JXV-M06 (C++ ABI) / JXV-L01 (Docs):** Verified AVX2+FMA kernels are only selected when FMA is present (otherwise Scalar), so JXV-M06 needs no further change; added honest `PRODUCTION_READINESS.md` with a readiness matrix, verified gates, open GA gates, and a risk register.
+
+### 2. Validation
+| Suite | Command | Result |
+| --- | --- | --- |
+| Workspace tests | `cargo test --workspace` | PASS (all crates, including new CLI/monitor tests) |
+| Strict clippy | `cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) |
+
+---
 ## Session 10 Report — Phase R3 SIMD/Parallel GQA Attention & Prefill GEMM Investigation (2026-12-15)
 
 ### 1. Completed in This Session

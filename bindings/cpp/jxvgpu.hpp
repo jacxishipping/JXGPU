@@ -87,6 +87,69 @@ public:
             throw std::runtime_error("jxvgpu::CommandQueue::vec_add_f32 failed" + last_error_detail());
         }
     }
+    void vec_mul_f32(const Buffer& a, const Buffer& b, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_vec_mul_f32(handle_, a.raw(), b.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::vec_mul_f32 failed" + last_error_detail());
+        }
+    }
+
+    void relu_f32(const Buffer& input, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_relu_f32(handle_, input.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::relu_f32 failed" + last_error_detail());
+        }
+    }
+
+    /// Writes the dot product of `a` and `b` into `out[0]`; `out` must hold at least one float.
+    void dot_f32(const Buffer& a, const Buffer& b, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_dot_f32(handle_, a.raw(), b.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::dot_f32 failed" + last_error_detail());
+        }
+    }
+
+    void softmax_f32(const Buffer& input, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_softmax_f32(handle_, input.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::softmax_f32 failed" + last_error_detail());
+        }
+    }
+
+    void gelu_f32(const Buffer& input, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_gelu_f32(handle_, input.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::gelu_f32 failed" + last_error_detail());
+        }
+    }
+
+    void layer_norm_f32(
+        const Buffer& input,
+        const Buffer& weight,
+        const Buffer& out,
+        size_t elements,
+        float eps = 1e-5f
+    ) const {
+        layer_norm_f32(input, weight, nullptr, out, elements, eps);
+    }
+
+    void layer_norm_f32(
+        const Buffer& input,
+        const Buffer& weight,
+        const Buffer& bias,
+        const Buffer& out,
+        size_t elements,
+        float eps = 1e-5f
+    ) const {
+        layer_norm_f32(input, weight, &bias, out, elements, eps);
+    }
+
+    void rms_norm_f32(
+        const Buffer& input,
+        const Buffer& weight,
+        const Buffer& out,
+        size_t elements,
+        float eps = 1e-5f
+    ) const {
+        if (jxvgpu_queue_rms_norm_f32(handle_, input.raw(), weight.raw(), out.raw(), elements, eps) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::rms_norm_f32 failed" + last_error_detail());
+        }
+    }
 
     void matmul_f32(
         const Buffer& a,
@@ -108,6 +171,20 @@ public:
     }
 
 private:
+    void layer_norm_f32(
+        const Buffer& input,
+        const Buffer& weight,
+        const Buffer* bias,
+        const Buffer& out,
+        size_t elements,
+        float eps
+    ) const {
+        const JxVgpuBufferHandle* raw_bias = bias != nullptr ? bias->raw() : nullptr;
+        if (jxvgpu_queue_layer_norm_f32(handle_, input.raw(), weight.raw(), raw_bias, out.raw(), elements, eps) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::layer_norm_f32 failed" + last_error_detail());
+        }
+    }
+
     JxVgpuQueueHandle* handle_ = nullptr;
 };
 

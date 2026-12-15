@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::hint::black_box;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,11 +23,14 @@ use jxvgpu_kernels::{
     rms_norm_rows_f32, softmax_rows_f32, vector_add_f32, KernelDescriptor, KernelEngine,
     SimdDispatcher, ROW_MT_THRESHOLD_ELEMENTS,
 };
-use jxvgpu_memory::{MemoryPolicy, MemorySnapshot, VirtualMemoryEngine};
+use jxvgpu_memory::{
+    AlignedBlock, MemoryPolicy, MemorySnapshot, VirtualMemoryEngine, DEFAULT_ALIGNMENT_BYTES,
+    PAGE_ALIGNMENT_BYTES,
+};
 use jxvgpu_monitor::{
     DeviceTelemetry, KernelTelemetryCounters, TelemetryCollector, TelemetrySnapshot,
 };
-use jxvgpu_scheduler::{ParallelExecutor, SchedulerConfig, SchedulingPolicy};
+use jxvgpu_scheduler::{ParallelExecutor, SchedulerConfig, SchedulingPolicy, TaskPriority};
 use jxvgpu_tensor::{Shape, Tensor, TensorBackend};
 
 pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -859,6 +864,230 @@ impl JxVgpuRuntime {
         Ok(self.wrap_benchmark_report(cases))
     }
 
+    /// Runs live host-memory bandwidth benchmarks (sequential write, read, and copy).
+    pub fn benchmark_memory(&self, bytes: usize) -> JxResult<BenchmarkReport> {
+        let size = bytes.max(4096);
+        let warmup = 3usize;
+        let iters = 15usize;
+
+        let mut src = AlignedBlock::allocate(size, PAGE_ALIGNMENT_BYTES)?;
+        let mut dst = AlignedBlock::allocate(size, PAGE_ALIGNMENT_BYTES)?;
+        for (i, byte) in src.as_mut_slice().iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+
+        for _ in 0..warmup {
+            dst.as_mut_slice().fill(0xA5);
+        }
+        let t0 = Instant::now();
+        for i in 0..iters {
+            dst.as_mut_slice().fill((i as u8).wrapping_mul(37));
+            black_box(dst.as_slice());
+        }
+        let write_us = (t0.elapsed().as_secs_f64() * 1e6 / iters as f64).max(0.01);
+
+        let mut sink = 0u64;
+        for _ in 0..warmup {
+            sink = sink.wrapping_add(checksum_bytes(src.as_slice()));
+        }
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            sink = sink.wrapping_add(checksum_bytes(black_box(src.as_slice())));
+        }
+        let read_us = (t1.elapsed().as_secs_f64() * 1e6 / iters as f64).max(0.01);
+        black_box(sink);
+
+        for _ in 0..warmup {
+            dst.as_mut_slice().copy_from_slice(src.as_slice());
+        }
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            dst.as_mut_slice().copy_from_slice(src.as_slice());
+            black_box(dst.as_slice());
+        }
+        let copy_us = (t2.elapsed().as_secs_f64() * 1e6 / iters as f64).max(0.01);
+
+        let size_f = size as f64;
+        let dims = format!("N={}", format_byte_size(size));
+        let case = |workload: &str, us: f64, gbs: f64| BenchmarkCaseResult {
+            workload: workload.to_string(),
+            backend_label: "Host RAM (page-aligned)".to_string(),
+            isa: SimdTier::Scalar,
+            threads: 1,
+            dimensions: dims.clone(),
+            warmup_iterations: warmup,
+            measured_iterations: iters,
+            mean_latency_us: us,
+            throughput_value: gbs,
+            throughput_unit: "GB/s".to_string(),
+            speedup_vs_scalar_1t: 1.0,
+            max_abs_error_vs_ref: 0.0,
+        };
+
+        Ok(self.wrap_benchmark_report(vec![
+            case(
+                "memory_write",
+                write_us,
+                (size_f / (write_us * 1e-6)) / 1e9,
+            ),
+            case("memory_read", read_us, (size_f / (read_us * 1e-6)) / 1e9),
+            case(
+                "memory_copy",
+                copy_us,
+                (2.0 * size_f / (copy_us * 1e-6)) / 1e9,
+            ),
+        ]))
+    }
+
+    /// Runs live allocation-latency benchmarks for fresh aligned blocks and pooled device buffers.
+    pub fn benchmark_allocation(
+        &self,
+        bytes: usize,
+        iters: usize,
+    ) -> JxResult<BenchmarkReport> {
+        let size = bytes.max(64);
+        let iters = iters.max(1);
+        let warmup = 3usize;
+
+        for _ in 0..warmup {
+            let block = AlignedBlock::allocate(size, DEFAULT_ALIGNMENT_BYTES)?;
+            black_box(block.as_ptr());
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let block = AlignedBlock::allocate(size, DEFAULT_ALIGNMENT_BYTES)?;
+            black_box(block.as_ptr());
+        }
+        let fresh_us = (t0.elapsed().as_secs_f64() * 1e6 / iters as f64).max(0.001);
+
+        let mut policy =
+            MemoryPolicy::with_budget((size as u64).saturating_mul(4).max(64 * 1024 * 1024));
+        policy.max_pooled_block_bytes = policy.max_pooled_block_bytes.max(size);
+        let engine = VirtualMemoryEngine::new("bench-alloc", policy);
+        for _ in 0..warmup {
+            drop(engine.allocate(size)?);
+        }
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            drop(engine.allocate(size)?);
+        }
+        let pooled_us = (t1.elapsed().as_secs_f64() * 1e6 / iters as f64).max(0.001);
+        engine.trim_pool()?;
+
+        let dims = format!("N={} x {iters}", format_byte_size(size));
+        let case = |workload: &str, backend: &str, us: f64, speedup: f64| BenchmarkCaseResult {
+            workload: workload.to_string(),
+            backend_label: backend.to_string(),
+            isa: SimdTier::Scalar,
+            threads: 1,
+            dimensions: dims.clone(),
+            warmup_iterations: warmup,
+            measured_iterations: iters,
+            mean_latency_us: us,
+            throughput_value: 1.0 / us,
+            throughput_unit: "Mops/s".to_string(),
+            speedup_vs_scalar_1t: speedup,
+            max_abs_error_vs_ref: 0.0,
+        };
+
+        Ok(self.wrap_benchmark_report(vec![
+            case("alloc_aligned", "AlignedBlock (fresh)", fresh_us, 1.0),
+            case(
+                "alloc_pooled",
+                "VirtualMemoryEngine (slab pool)",
+                pooled_us,
+                fresh_us / pooled_us,
+            ),
+        ]))
+    }
+
+    /// Runs live scheduler-overhead benchmarks for task submit/wait and parallel_for dispatch.
+    pub fn benchmark_scheduler(&self, tasks: usize) -> JxResult<BenchmarkReport> {
+        let tasks = tasks.max(16);
+        let warmup = 8usize;
+        let logical = self.host.logical_cores.max(1);
+        let worker_counts: Vec<usize> = if logical > 1 { vec![1, logical] } else { vec![1] };
+        let mut cases = Vec::new();
+        let mut submit_baseline = 1.0f64;
+
+        for &threads in &worker_counts {
+            let exec = ParallelExecutor::new(SchedulerConfig::for_workers(
+                threads,
+                SchedulingPolicy::Throughput,
+            ));
+
+            for _ in 0..warmup {
+                exec.submit("bench_warmup", TaskPriority::Normal, None, |_| Ok(()))?
+                    .wait()?;
+            }
+
+            let counter = Arc::new(AtomicUsize::new(0));
+            let t0 = Instant::now();
+            for _ in 0..tasks {
+                let counter = Arc::clone(&counter);
+                exec.submit(
+                    "bench_submit_wait",
+                    TaskPriority::Normal,
+                    None,
+                    move |_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )?
+                .wait()?;
+            }
+            let submit_us = (t0.elapsed().as_secs_f64() * 1e6 / tasks as f64).max(0.001);
+            debug_assert_eq!(counter.load(Ordering::Relaxed), tasks);
+            if threads == worker_counts[0] {
+                submit_baseline = submit_us;
+            }
+            cases.push(BenchmarkCaseResult {
+                workload: "sched_submit_wait".to_string(),
+                backend_label: format!("{threads}T Executor"),
+                isa: SimdTier::Scalar,
+                threads,
+                dimensions: format!("tasks={tasks}"),
+                warmup_iterations: warmup,
+                measured_iterations: tasks,
+                mean_latency_us: submit_us,
+                throughput_value: 1.0 / submit_us,
+                throughput_unit: "Mtasks/s".to_string(),
+                speedup_vs_scalar_1t: submit_baseline / submit_us,
+                max_abs_error_vs_ref: 0.0,
+            });
+
+            // A single-worker executor runs `parallel_for` inline, so only multi-worker
+            // dispatch has measurable per-chunk overhead.
+            if threads > 1 {
+                exec.parallel_for(tasks, 1, |_, _| Ok(()))?;
+                let counter = Arc::new(AtomicUsize::new(0));
+                let body_counter = Arc::clone(&counter);
+                let t1 = Instant::now();
+                exec.parallel_for(tasks, 1, move |start, end| {
+                    body_counter.fetch_add(end - start, Ordering::Relaxed);
+                    Ok(())
+                })?;
+                let pfor_us = (t1.elapsed().as_secs_f64() * 1e6 / tasks as f64).max(0.001);
+                debug_assert_eq!(counter.load(Ordering::Relaxed), tasks);
+                cases.push(BenchmarkCaseResult {
+                    workload: "sched_parallel_for".to_string(),
+                    backend_label: format!("{threads}T Executor"),
+                    isa: SimdTier::Scalar,
+                    threads,
+                    dimensions: format!("chunks={tasks}"),
+                    warmup_iterations: 1,
+                    measured_iterations: tasks,
+                    mean_latency_us: pfor_us,
+                    throughput_value: 1.0 / pfor_us,
+                    throughput_unit: "Mchunks/s".to_string(),
+                    speedup_vs_scalar_1t: 1.0,
+                    max_abs_error_vs_ref: 0.0,
+                });
+            }
+        }
+
+        Ok(self.wrap_benchmark_report(cases))
+    }
     /// Loads a real pretrained `.gguf` model via read-only OS `mmap` and executes end-to-end
     /// text tokenization, prefill, KV-cached autoregressive decoding, and detokenization.
     pub fn infer_gguf(
@@ -1227,6 +1456,40 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .map(|(&x, &y)| (x - y).abs())
         .fold(0.0f32, f32::max)
 }
+/// Sums 64-bit words of `data` with four independent accumulators, giving the memory-read
+/// benchmark an observable sink without serializing on a single add dependency chain.
+fn checksum_bytes(data: &[u8]) -> u64 {
+    let mut acc = [0u64; 4];
+    let mut chunks = data.chunks_exact(32);
+    for chunk in &mut chunks {
+        for (lane, word) in acc.iter_mut().zip(chunk.chunks_exact(8)) {
+            let word = u64::from_ne_bytes(word.try_into().expect("word is 8 bytes"));
+            *lane = lane.wrapping_add(word);
+        }
+    }
+    let mut tail = chunks.remainder().chunks_exact(8);
+    for word in &mut tail {
+        let word = u64::from_ne_bytes(word.try_into().expect("word is 8 bytes"));
+        acc[0] = acc[0].wrapping_add(word);
+    }
+    for &byte in tail.remainder() {
+        acc[1] = acc[1].wrapping_add(byte as u64);
+    }
+    acc.iter().fold(0u64, |a, &b| a.wrapping_add(b))
+}
+
+/// Formats a byte count using binary units for benchmark dimensions.
+fn format_byte_size(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 /// Benchmarks one dispatched elementwise kernel against its Scalar 1T reference and
 /// returns one benchmark case per backend.
@@ -1373,5 +1636,34 @@ mod tests {
                 check
             );
         }
+    }
+
+    #[test]
+    fn benchmark_sub_benchmarks_report_live_metrics() {
+        let rt = JxVgpuRuntime::initialize_default().expect("runtime init failed");
+
+        let mem = rt.benchmark_memory(64 * 1024).expect("memory benchmark");
+        assert_eq!(mem.cases.len(), 3);
+        for case in &mem.cases {
+            assert!(case.mean_latency_us.is_finite() && case.mean_latency_us > 0.0);
+            assert!(case.throughput_value.is_finite() && case.throughput_value > 0.0);
+            assert_eq!(case.throughput_unit, "GB/s");
+        }
+
+        let alloc = rt
+            .benchmark_allocation(4096, 8)
+            .expect("allocation benchmark");
+        assert_eq!(alloc.cases.len(), 2);
+        assert!(alloc
+            .cases
+            .iter()
+            .all(|c| c.mean_latency_us > 0.0 && c.throughput_value > 0.0));
+
+        let sched = rt.benchmark_scheduler(32).expect("scheduler benchmark");
+        assert!(!sched.cases.is_empty());
+        assert!(sched
+            .cases
+            .iter()
+            .all(|c| c.mean_latency_us > 0.0 && c.throughput_value > 0.0));
     }
 }

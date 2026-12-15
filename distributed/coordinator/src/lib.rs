@@ -285,8 +285,6 @@ impl ClusterCoordinator {
             let task_id = (task_idx + 1) as u64;
             let state_ref = Arc::clone(&self.state);
             let preferred_idx = task_idx;
-            let reassigned_counter = self.tasks_reassigned.load(Ordering::Relaxed);
-            let _ = reassigned_counter;
 
             // Dispatch partitions concurrently across workers; retry on failover if a worker drops!
             let state_for_thread = Arc::clone(&state_ref);

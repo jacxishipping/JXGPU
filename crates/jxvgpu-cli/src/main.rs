@@ -182,6 +182,27 @@ enum BenchmarkCommands {
         #[arg(long, default_value_t = 8)]
         gen_tokens: usize,
     },
+    /// Benchmark host memory bandwidth (sequential write, read, and copy)
+    Memory {
+        /// Bytes per buffer (default: 64 MiB)
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        bytes: usize,
+    },
+    /// Benchmark allocation latency (fresh aligned blocks vs pooled reuse)
+    Alloc {
+        /// Allocation size in bytes (default: 1 MiB)
+        #[arg(long, default_value_t = 1_048_576)]
+        bytes: usize,
+        /// Measured iterations (default: 200)
+        #[arg(long, default_value_t = 200)]
+        iters: usize,
+    },
+    /// Benchmark scheduler overhead (task submit/wait and parallel_for dispatch)
+    Scheduler {
+        /// Number of no-op tasks (default: 4096)
+        #[arg(long, default_value_t = 4096)]
+        tasks: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -292,6 +313,44 @@ fn print_benchmark_report(report: &BenchmarkReport) {
     }
 }
 
+fn emit_benchmark(json: bool, report: &BenchmarkReport) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
+        );
+    } else {
+        print_benchmark_report(report);
+    }
+    Ok(())
+}
+fn apply_config_set(
+    cfg_path: &std::path::Path,
+    key: &str,
+    value: &str,
+    json: bool,
+) -> Result<bool, String> {
+    let mut updated = RuntimeConfig::load_from_path(cfg_path).map_err(|e| e.to_string())?;
+    let host = detect_cpu_capabilities().map_err(|e| e.to_string())?;
+    updated
+        .set_key(key, value, &host)
+        .map_err(|e| e.to_string())?;
+    updated.save_to_path(cfg_path).map_err(|e| e.to_string())?;
+    if json {
+        let payload = serde_json::json!({
+            "path": cfg_path.display().to_string(),
+            "config": updated,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Updated {key} = {value} in {}", cfg_path.display());
+    }
+    Ok(true)
+}
+
 fn run(cli: Cli) -> Result<bool, String> {
     let cfg_path = RuntimeConfig::default_config_path();
     let active_cfg = RuntimeConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
@@ -300,25 +359,7 @@ fn run(cli: Cli) -> Result<bool, String> {
         action: ConfigCommands::Set { key, value },
     } = &cli.command
     {
-        let host = detect_cpu_capabilities().map_err(|e| e.to_string())?;
-        let mut updated = active_cfg;
-        updated
-            .set_key(key, value, &host)
-            .map_err(|e| e.to_string())?;
-        updated.save_to_path(&cfg_path).map_err(|e| e.to_string())?;
-        if cli.json {
-            let payload = serde_json::json!({
-                "path": cfg_path.display().to_string(),
-                "config": updated,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-            );
-        } else {
-            println!("Updated {key} = {value} in {}", cfg_path.display());
-        }
-        return Ok(true);
+        return apply_config_set(&cfg_path, key, value, cli.json);
     }
 
     let runtime = JxVgpuRuntime::initialize(active_cfg).map_err(|e| e.to_string())?;
@@ -615,6 +656,27 @@ fn run(cli: Cli) -> Result<bool, String> {
                 }
                 Ok(true)
             }
+            Some(BenchmarkCommands::Memory { bytes }) => {
+                let report = runtime
+                    .benchmark_memory(bytes)
+                    .map_err(|e| e.to_string())?;
+                emit_benchmark(cli.json, &report)?;
+                Ok(true)
+            }
+            Some(BenchmarkCommands::Alloc { bytes, iters }) => {
+                let report = runtime
+                    .benchmark_allocation(bytes, iters)
+                    .map_err(|e| e.to_string())?;
+                emit_benchmark(cli.json, &report)?;
+                Ok(true)
+            }
+            Some(BenchmarkCommands::Scheduler { tasks }) => {
+                let report = runtime
+                    .benchmark_scheduler(tasks)
+                    .map_err(|e| e.to_string())?;
+                emit_benchmark(cli.json, &report)?;
+                Ok(true)
+            }
             None => {
                 let mut vec_rep = runtime
                     .benchmark_vector(1_048_576)
@@ -629,10 +691,22 @@ fn run(cli: Cli) -> Result<bool, String> {
                 let ai_rep = runtime
                     .benchmark_ai(2, 256, 16, 8)
                     .map_err(|e| e.to_string())?;
+                let mem_rep = runtime
+                    .benchmark_memory(64 * 1024 * 1024)
+                    .map_err(|e| e.to_string())?;
+                let alloc_rep = runtime
+                    .benchmark_allocation(1_048_576, 200)
+                    .map_err(|e| e.to_string())?;
+                let sched_rep = runtime
+                    .benchmark_scheduler(4096)
+                    .map_err(|e| e.to_string())?;
                 vec_rep.cases.extend(norm_rep.cases);
                 vec_rep.cases.extend(mat_rep.cases);
                 vec_rep.cases.extend(ten_rep.cases);
                 vec_rep.cases.extend(ai_rep.cases);
+                vec_rep.cases.extend(mem_rep.cases);
+                vec_rep.cases.extend(alloc_rep.cases);
+                vec_rep.cases.extend(sched_rep.cases);
                 if cli.json {
                     println!(
                         "{}",
@@ -737,7 +811,11 @@ fn run(cli: Cli) -> Result<bool, String> {
                 println!("{text}");
                 Ok(true)
             }
-            ConfigCommands::Set { .. } => Ok(true),
+            // Handled before runtime initialization so a broken persisted config
+            // can still be repaired with `config set`.
+            ConfigCommands::Set { .. } => {
+                unreachable!("config set is handled before runtime initialization")
+            }
         },
         Commands::Server { action } => match action {
             ServerCommands::InitPki {
@@ -1034,5 +1112,89 @@ fn main() -> ExitCode {
             eprintln!("jxvgpu error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn temp_config_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("jxvgpu-cli-{}-{tag}", std::process::id()))
+            .join("config.json")
+    }
+
+    #[test]
+    fn parses_config_subcommands() {
+        let cli = Cli::try_parse_from(["jxvgpu", "config", "set", "max_virtual_devices", "4"])
+            .expect("parse config set");
+        match cli.command {
+            Commands::Config {
+                action: ConfigCommands::Set { key, value },
+            } => {
+                assert_eq!(key, "max_virtual_devices");
+                assert_eq!(value, "4");
+            }
+            _ => panic!("expected config set"),
+        }
+
+        let show = Cli::try_parse_from(["jxvgpu", "config", "show"]).expect("parse config show");
+        assert!(matches!(
+            show.command,
+            Commands::Config {
+                action: ConfigCommands::Show
+            }
+        ));
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn config_set_round_trips_and_rejects_invalid_input() {
+        let path = temp_config_path("roundtrip");
+        apply_config_set(&path, "max_total_threads", "1", false).expect("valid set");
+        let saved = RuntimeConfig::load_from_path(&path).expect("load saved config");
+        assert_eq!(saved.max_total_threads, Some(1));
+
+        assert!(apply_config_set(&path, "max_host_ram_fraction", "0.99", false).is_err());
+        assert!(apply_config_set(&path, "unknown_key", "1", false).is_err());
+        let after = RuntimeConfig::load_from_path(&path).expect("load unchanged config");
+        assert_eq!(after, saved, "rejected updates must not persist");
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn parses_benchmark_subcommands() {
+        let cli = Cli::try_parse_from(["jxvgpu", "benchmark", "memory", "--bytes", "4096"])
+            .expect("parse benchmark memory");
+        match cli.command {
+            Commands::Benchmark {
+                target: Some(BenchmarkCommands::Memory { bytes }),
+            } => assert_eq!(bytes, 4096),
+            _ => panic!("expected benchmark memory"),
+        }
+
+        let cli = Cli::try_parse_from(["jxvgpu", "benchmark", "alloc", "--iters", "7"])
+            .expect("parse benchmark alloc");
+        match cli.command {
+            Commands::Benchmark {
+                target: Some(BenchmarkCommands::Alloc { bytes, iters }),
+            } => {
+                assert_eq!(bytes, 1_048_576);
+                assert_eq!(iters, 7);
+            }
+            _ => panic!("expected benchmark alloc"),
+        }
+
+        let cli = Cli::try_parse_from(["jxvgpu", "benchmark", "scheduler", "--tasks", "64"])
+            .expect("parse benchmark scheduler");
+        assert!(matches!(
+            cli.command,
+            Commands::Benchmark {
+                target: Some(BenchmarkCommands::Scheduler { tasks: 64 })
+            }
+        ));
     }
 }

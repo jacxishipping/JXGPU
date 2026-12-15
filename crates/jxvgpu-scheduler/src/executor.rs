@@ -270,6 +270,10 @@ pub struct CommandQueue {
 }
 
 impl CommandQueue {
+    /// Enqueues a command as an independent task.
+    ///
+    /// Tasks may execute concurrently or out of submission order, so callers must
+    /// [`CommandQueue::synchronize`] between commands that have data dependencies.
     pub fn enqueue<F>(&self, name: impl Into<String>, job: F) -> JxResult<TaskHandle>
     where
         F: FnOnce(&CancellationToken) -> JxResult<()> + Send + 'static,

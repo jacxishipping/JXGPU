@@ -42,6 +42,37 @@ pub enum ComputeKernel {
         out: DeviceBuffer,
         elements: usize,
     },
+    DotF32 {
+        a: DeviceBuffer,
+        b: DeviceBuffer,
+        out: DeviceBuffer,
+        elements: usize,
+    },
+    SoftmaxF32 {
+        input: DeviceBuffer,
+        out: DeviceBuffer,
+        elements: usize,
+    },
+    GeluF32 {
+        input: DeviceBuffer,
+        out: DeviceBuffer,
+        elements: usize,
+    },
+    LayerNormF32 {
+        input: DeviceBuffer,
+        weight: DeviceBuffer,
+        bias: Option<DeviceBuffer>,
+        out: DeviceBuffer,
+        elements: usize,
+        eps: f32,
+    },
+    RmsNormF32 {
+        input: DeviceBuffer,
+        weight: DeviceBuffer,
+        out: DeviceBuffer,
+        elements: usize,
+        eps: f32,
+    },
 }
 
 /// Top-level public SDK facade matching the documented JX-VGPU developer API:
@@ -244,6 +275,91 @@ impl VirtualCommandQueue {
                     if let Ok(mut g) = last_dispatch.lock() {
                         *g = Some(receipt);
                     }
+                    Ok(())
+                })?;
+                Ok(())
+            }
+            ComputeKernel::DotF32 {
+                a,
+                b,
+                out,
+                elements,
+            } => {
+                self.queue.enqueue("sdk_dot_f32", move |_| {
+                    let va = a.read_f32(elements)?;
+                    let vb = b.read_f32(elements)?;
+                    let (value, receipt) = kernels.dot_f32(&va, &vb)?;
+                    out.write_f32(&[value])?;
+                    if let Ok(mut g) = last_dispatch.lock() {
+                        *g = Some(receipt);
+                    }
+                    Ok(())
+                })?;
+                Ok(())
+            }
+            ComputeKernel::SoftmaxF32 {
+                input,
+                out,
+                elements,
+            } => {
+                self.queue.enqueue("sdk_softmax_f32", move |_| {
+                    let vin = input.read_f32(elements)?;
+                    let mut vout = vec![0.0f32; elements];
+                    kernels.softmax_f32(&vin, &mut vout)?;
+                    out.write_f32(&vout)?;
+                    Ok(())
+                })?;
+                Ok(())
+            }
+            ComputeKernel::GeluF32 {
+                input,
+                out,
+                elements,
+            } => {
+                self.queue.enqueue("sdk_gelu_f32", move |_| {
+                    let vin = input.read_f32(elements)?;
+                    let mut vout = vec![0.0f32; elements];
+                    kernels.gelu_f32(&vin, &mut vout)?;
+                    out.write_f32(&vout)?;
+                    Ok(())
+                })?;
+                Ok(())
+            }
+            ComputeKernel::LayerNormF32 {
+                input,
+                weight,
+                bias,
+                out,
+                elements,
+                eps,
+            } => {
+                self.queue.enqueue("sdk_layer_norm_f32", move |_| {
+                    let vin = input.read_f32(elements)?;
+                    let vw = weight.read_f32(elements)?;
+                    let vb = match bias.as_ref() {
+                        Some(buf) => Some(buf.read_f32(elements)?),
+                        None => None,
+                    };
+                    let mut vout = vec![0.0f32; elements];
+                    kernels.layer_norm_f32(&vin, &vw, vb.as_deref(), &mut vout, eps)?;
+                    out.write_f32(&vout)?;
+                    Ok(())
+                })?;
+                Ok(())
+            }
+            ComputeKernel::RmsNormF32 {
+                input,
+                weight,
+                out,
+                elements,
+                eps,
+            } => {
+                self.queue.enqueue("sdk_rms_norm_f32", move |_| {
+                    let vin = input.read_f32(elements)?;
+                    let vw = weight.read_f32(elements)?;
+                    let mut vout = vec![0.0f32; elements];
+                    kernels.rms_norm_f32(&vin, &vw, &mut vout, eps)?;
+                    out.write_f32(&vout)?;
                     Ok(())
                 })?;
                 Ok(())

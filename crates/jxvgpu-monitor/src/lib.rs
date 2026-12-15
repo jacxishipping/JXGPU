@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use jxvgpu_core::{detect_cpu_capabilities, CpuCapabilities};
+use jxvgpu_core::{detect_cpu_capabilities, detect_system_memory, CpuCapabilities};
 use jxvgpu_memory::MemorySnapshot;
 use jxvgpu_scheduler::ExecutorMetrics;
 
@@ -174,6 +174,8 @@ pub struct TelemetrySnapshot {
 /// Stateful telemetry collector computing real CPU utilization deltas across polling intervals.
 pub struct TelemetryCollector {
     last_cpu_sample: Option<CpuTimeSample>,
+    /// Static host capabilities detected once and reused across polling ticks.
+    cached_host: Option<CpuCapabilities>,
 }
 
 impl Default for TelemetryCollector {
@@ -186,6 +188,7 @@ impl TelemetryCollector {
     pub fn new() -> Self {
         Self {
             last_cpu_sample: CpuTimeSample::capture(),
+            cached_host: None,
         }
     }
 
@@ -214,7 +217,12 @@ impl TelemetryCollector {
             _ => None,
         };
 
-        let live_host = detect_cpu_capabilities().unwrap_or_else(|_| host_fallback.clone());
+        // Full CPU detection (CPUID, registry/sysfs, topology, NUMA) is static and
+        // comparatively expensive; detect it once and refresh only live memory counters.
+        let live_host = self.cached_host.get_or_insert_with(|| {
+            detect_cpu_capabilities().unwrap_or_else(|_| host_fallback.clone())
+        });
+        let live_memory = detect_system_memory().unwrap_or_else(|_| live_host.memory.clone());
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -222,15 +230,15 @@ impl TelemetryCollector {
 
         TelemetrySnapshot {
             timestamp_unix_ms: ts,
-            cpu_model: live_host.model_name,
+            cpu_model: live_host.model_name.clone(),
             physical_cores: live_host.physical_cores,
             logical_cores: live_host.logical_cores,
             cpu_utilization_percent: cpu_util,
             nominal_frequency_mhz: live_host.frequency.base_mhz,
             thermal_celsius: read_thermal_celsius(),
             cache_perf_counters_available: false,
-            host_total_ram_bytes: live_host.memory.total_ram,
-            host_available_ram_bytes: live_host.memory.available_ram,
+            host_total_ram_bytes: live_memory.total_ram,
+            host_available_ram_bytes: live_memory.available_ram,
             devices,
         }
     }
@@ -323,5 +331,24 @@ mod tests {
         let frame = TelemetryCollector::format_terminal_frame(&snap);
         assert!(frame.contains("JX-VGPU Live Monitor"));
         assert!(frame.contains("System RAM"));
+    }
+
+    #[test]
+    fn caches_static_host_capabilities_across_ticks() {
+        let host = detect_cpu_capabilities().expect("host");
+        let mut collector = TelemetryCollector::new();
+        let first = collector.collect(&host, Vec::new(), Duration::ZERO);
+        let cached = collector
+            .cached_host
+            .clone()
+            .expect("host cached after first tick");
+        let second = collector.collect(&host, Vec::new(), Duration::ZERO);
+
+        assert_eq!(collector.cached_host.as_ref(), Some(&cached));
+        assert_eq!(first.cpu_model, second.cpu_model);
+        assert_eq!(first.physical_cores, second.physical_cores);
+        assert_eq!(first.logical_cores, second.logical_cores);
+        assert!(second.host_total_ram_bytes > 0);
+        assert!(second.host_available_ram_bytes <= second.host_total_ram_bytes);
     }
 }

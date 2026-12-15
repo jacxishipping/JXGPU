@@ -131,6 +131,14 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_size_t,
     ]
     lib.jxvgpu_queue_vec_add_f32.restype = ctypes.c_int32
+    lib.jxvgpu_queue_vec_mul_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.jxvgpu_queue_vec_mul_f32.restype = ctypes.c_int32
 
     lib.jxvgpu_queue_matmul_f32.argtypes = [
         ctypes.c_void_p,
@@ -143,8 +151,74 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.jxvgpu_queue_matmul_f32.restype = ctypes.c_int32
 
+    lib.jxvgpu_queue_relu_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.jxvgpu_queue_relu_f32.restype = ctypes.c_int32
+
+    lib.jxvgpu_queue_dot_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.jxvgpu_queue_dot_f32.restype = ctypes.c_int32
+
+    for _name in ("jxvgpu_queue_softmax_f32", "jxvgpu_queue_gelu_f32"):
+        _fn = getattr(lib, _name)
+        _fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        _fn.restype = ctypes.c_int32
+
+    lib.jxvgpu_queue_layer_norm_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_float,
+    ]
+    lib.jxvgpu_queue_layer_norm_f32.restype = ctypes.c_int32
+
+    lib.jxvgpu_queue_rms_norm_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_float,
+    ]
+    lib.jxvgpu_queue_rms_norm_f32.restype = ctypes.c_int32
+
     lib.jxvgpu_queue_synchronize.argtypes = [ctypes.c_void_p]
     lib.jxvgpu_queue_synchronize.restype = ctypes.c_int32
+
+
+def _float32_view(values: object) -> Tuple[object, ctypes.POINTER(ctypes.c_float), int]:
+    """Returns ``(owner, pointer, count)`` for a float32 sequence.
+
+    Contiguous NumPy ``float32`` arrays are passed through without copying. Any other
+    sequence is materialized into a ctypes array whose owner keeps it alive for the call.
+    """
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        np = None
+    if np is not None and isinstance(values, np.ndarray):
+        arr = np.ascontiguousarray(values, dtype=np.float32)
+        return arr, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), int(arr.size)
+    seq = list(values)  # type: ignore[call-overload]
+    arr = (ctypes.c_float * len(seq))(*seq)
+    return arr, arr, len(seq)
 
 
 def _check_status(lib: ctypes.CDLL, fn_name: str, status: int) -> None:
@@ -160,8 +234,9 @@ class Buffer:
         self._handle = handle
 
     def write_f32(self, values: Sequence[float]) -> None:
-        arr = (ctypes.c_float * len(values))(*values)
-        status = self._lib.jxvgpu_buffer_write_f32(self._handle, arr, len(values))
+        """Uploads float32 values. Contiguous NumPy float32 arrays are used zero-copy."""
+        _owner, ptr, count = _float32_view(values)
+        status = self._lib.jxvgpu_buffer_write_f32(self._handle, ptr, count)
         _check_status(self._lib, "jxvgpu_buffer_write_f32", status)
 
     def read_f32(self, count: int) -> List[float]:
@@ -170,10 +245,36 @@ class Buffer:
         _check_status(self._lib, "jxvgpu_buffer_read_f32", status)
         return [arr[i] for i in range(count)]
 
+    def read_into_f32(self, out: object) -> None:
+        """Downloads into a writable sequence or contiguous float32 NumPy array."""
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            np = None
+        if np is not None and isinstance(out, np.ndarray):
+            if out.dtype != np.float32 or not out.flags["C_CONTIGUOUS"] or not out.flags["WRITEABLE"]:
+                raise ValueError("out must be a writable contiguous float32 NumPy array")
+            ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            status = self._lib.jxvgpu_buffer_read_f32(self._handle, ptr, int(out.size))
+            _check_status(self._lib, "jxvgpu_buffer_read_f32", status)
+            return
+        count = len(out)  # type: ignore[arg-type]
+        arr = (ctypes.c_float * count)()
+        status = self._lib.jxvgpu_buffer_read_f32(self._handle, arr, count)
+        _check_status(self._lib, "jxvgpu_buffer_read_f32", status)
+        for i in range(count):
+            out[i] = arr[i]  # type: ignore[index]
+
     def close(self) -> None:
         if self._handle:
             self._lib.jxvgpu_buffer_free(self._handle)
             self._handle = None
+
+    def __enter__(self) -> "Buffer":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def __del__(self) -> None:
         self.close()
@@ -190,6 +291,69 @@ class CommandQueue:
         )
         _check_status(self._lib, "jxvgpu_queue_vec_add_f32", status)
 
+    def vec_mul_f32(self, a: Buffer, b: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_vec_mul_f32(
+            self._handle, a._handle, b._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_vec_mul_f32", status)
+
+    def relu_f32(self, input: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_relu_f32(
+            self._handle, input._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_relu_f32", status)
+
+    def dot_f32(self, a: Buffer, b: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_dot_f32(
+            self._handle, a._handle, b._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_dot_f32", status)
+
+    def softmax_f32(self, input: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_softmax_f32(
+            self._handle, input._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_softmax_f32", status)
+
+    def gelu_f32(self, input: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_gelu_f32(
+            self._handle, input._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_gelu_f32", status)
+
+    def layer_norm_f32(
+        self,
+        input: Buffer,
+        weight: Buffer,
+        out: Buffer,
+        elements: int,
+        eps: float = 1e-5,
+        bias: Optional[Buffer] = None,
+    ) -> None:
+        status = self._lib.jxvgpu_queue_layer_norm_f32(
+            self._handle,
+            input._handle,
+            weight._handle,
+            bias._handle if bias is not None else None,
+            out._handle,
+            elements,
+            eps,
+        )
+        _check_status(self._lib, "jxvgpu_queue_layer_norm_f32", status)
+
+    def rms_norm_f32(
+        self,
+        input: Buffer,
+        weight: Buffer,
+        out: Buffer,
+        elements: int,
+        eps: float = 1e-5,
+    ) -> None:
+        status = self._lib.jxvgpu_queue_rms_norm_f32(
+            self._handle, input._handle, weight._handle, out._handle, elements, eps
+        )
+        _check_status(self._lib, "jxvgpu_queue_rms_norm_f32", status)
+
     def matmul_f32(self, a: Buffer, b: Buffer, c: Buffer, m: int, k: int, n: int) -> None:
         status = self._lib.jxvgpu_queue_matmul_f32(
             self._handle, a._handle, b._handle, c._handle, m, k, n
@@ -204,6 +368,12 @@ class CommandQueue:
         if self._handle:
             self._lib.jxvgpu_queue_destroy(self._handle)
             self._handle = None
+
+    def __enter__(self) -> "CommandQueue":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def __del__(self) -> None:
         self.close()

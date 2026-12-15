@@ -362,6 +362,32 @@ pub unsafe extern "C" fn jxvgpu_queue_vec_add_f32(
         })
     })
 }
+/// Enqueues FP32 element-wise multiplication `out = a * b` on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_vec_mul_f32(
+    queue: *const JxVgpuQueueHandle,
+    a: *const JxVgpuBufferHandle,
+    b: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || a.is_null() || b.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_vec_mul_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::VectorMulF32 {
+            a: (*a).0.clone(),
+            b: (*b).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
 
 /// Enqueues dense FP32 matrix multiplication `c[m, n] = a[m, k] * b[k, n]` on `queue`.
 ///
@@ -390,6 +416,174 @@ pub unsafe extern "C" fn jxvgpu_queue_matmul_f32(
             m,
             k,
             n,
+        })
+    })
+}
+
+/// Enqueues FP32 ReLU `out = max(input, 0)` on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_relu_f32(
+    queue: *const JxVgpuQueueHandle,
+    input: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || input.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_relu_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::ReluF32 {
+            input: (*input).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
+
+/// Enqueues FP32 dot product `out[0] = sum(a[i] * b[i])` on `queue`.
+/// `out` must reference a buffer of at least one `f32`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_dot_f32(
+    queue: *const JxVgpuQueueHandle,
+    a: *const JxVgpuBufferHandle,
+    b: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || a.is_null() || b.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_dot_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::DotF32 {
+            a: (*a).0.clone(),
+            b: (*b).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
+
+/// Enqueues FP32 row-wise Softmax over a flat `elements`-length vector on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_softmax_f32(
+    queue: *const JxVgpuQueueHandle,
+    input: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || input.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_softmax_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::SoftmaxF32 {
+            input: (*input).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
+
+/// Enqueues elementwise FP32 GELU on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_gelu_f32(
+    queue: *const JxVgpuQueueHandle,
+    input: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || input.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_gelu_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::GeluF32 {
+            input: (*input).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
+
+/// Enqueues FP32 LayerNorm over `elements` values. `bias` may be NULL.
+///
+/// # Safety
+/// `queue`, `input`, `weight` and `out` must be valid non-null pointers; `bias` must be
+/// NULL or a valid buffer handle.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_layer_norm_f32(
+    queue: *const JxVgpuQueueHandle,
+    input: *const JxVgpuBufferHandle,
+    weight: *const JxVgpuBufferHandle,
+    bias: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+    eps: f32,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || input.is_null() || weight.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_layer_norm_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::LayerNormF32 {
+            input: (*input).0.clone(),
+            weight: (*weight).0.clone(),
+            bias: if bias.is_null() {
+                None
+            } else {
+                Some((*bias).0.clone())
+            },
+            out: (*out).0.clone(),
+            elements,
+            eps,
+        })
+    })
+}
+
+/// Enqueues FP32 RMSNorm over `elements` values on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_rms_norm_f32(
+    queue: *const JxVgpuQueueHandle,
+    input: *const JxVgpuBufferHandle,
+    weight: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+    eps: f32,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || input.is_null() || weight.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_rms_norm_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::RmsNormF32 {
+            input: (*input).0.clone(),
+            weight: (*weight).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+            eps,
         })
     })
 }
@@ -438,5 +632,194 @@ mod tests {
         assert!(jxvgpu_last_error().is_null());
         // SAFETY: `dev` was created by `jxvgpu_device_create_cpu`.
         unsafe { jxvgpu_device_destroy(dev) };
+    }
+
+    #[test]
+    fn c_abi_vec_mul_and_relu_round_trip() {
+        let mut dev: *mut JxVgpuDeviceHandle = std::ptr::null_mut();
+        // SAFETY: `&mut dev` is a valid out pointer.
+        assert_eq!(
+            unsafe { jxvgpu_device_create_cpu(2, 32 * 1024 * 1024, &mut dev) },
+            JXVGPU_OK
+        );
+
+        let mut a: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut b: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut prod: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut act: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut queue: *mut JxVgpuQueueHandle = std::ptr::null_mut();
+        let values = [-2.0f32, -0.5, 0.0, 0.5, 1.5, 2.0, -3.0, 4.0];
+        let scale = [2.0f32; 8];
+        let bytes = values.len() * std::mem::size_of::<f32>();
+
+        // SAFETY: every handle is written by the matching create/allocate call and freed below.
+        unsafe {
+            for slot in [&mut a, &mut b, &mut prod, &mut act] {
+                assert_eq!(jxvgpu_buffer_allocate(dev, bytes, slot), JXVGPU_OK);
+            }
+            assert_eq!(jxvgpu_queue_create(dev, &mut queue), JXVGPU_OK);
+            assert_eq!(
+                jxvgpu_buffer_write_f32(a, values.as_ptr(), values.len()),
+                JXVGPU_OK
+            );
+            assert_eq!(
+                jxvgpu_buffer_write_f32(b, scale.as_ptr(), scale.len()),
+                JXVGPU_OK
+            );
+            assert_eq!(
+                jxvgpu_queue_vec_mul_f32(queue, a, b, prod, values.len()),
+                JXVGPU_OK
+            );
+            // Queued commands may execute concurrently; the ReLU depends on vec_mul output.
+            assert_eq!(jxvgpu_queue_synchronize(queue), JXVGPU_OK);
+            assert_eq!(
+                jxvgpu_queue_relu_f32(queue, prod, act, values.len()),
+                JXVGPU_OK
+            );
+            assert_eq!(jxvgpu_queue_synchronize(queue), JXVGPU_OK);
+
+            let mut out = [0.0f32; 8];
+            assert_eq!(
+                jxvgpu_buffer_read_f32(act, out.as_mut_ptr(), out.len()),
+                JXVGPU_OK
+            );
+            for (got, value) in out.iter().zip(values.iter()) {
+                assert_eq!(*got, (value * 2.0).max(0.0));
+            }
+
+            jxvgpu_queue_destroy(queue);
+            jxvgpu_buffer_free(a);
+            jxvgpu_buffer_free(b);
+            jxvgpu_buffer_free(prod);
+            jxvgpu_buffer_free(act);
+            jxvgpu_device_destroy(dev);
+        }
+    }
+
+    #[test]
+    fn c_abi_dot_and_tensor_ops_round_trip() {
+        let mut dev: *mut JxVgpuDeviceHandle = std::ptr::null_mut();
+        // SAFETY: `&mut dev` is a valid out pointer.
+        assert_eq!(
+            unsafe { jxvgpu_device_create_cpu(2, 64 * 1024 * 1024, &mut dev) },
+            JXVGPU_OK
+        );
+
+        let values = [1.0f32, 2.0, 3.0, 4.0];
+        let scale = [5.0f32, 6.0, 7.0, 8.0];
+        let n = values.len();
+        let bytes = n * std::mem::size_of::<f32>();
+        let one = [1.0f32; 4];
+        let zero = [0.0f32; 4];
+        let eps = 1e-5f32;
+
+        let mut a: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut b: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut out: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut scalar: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut weight: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut bias: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut norm_out: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut rms_out: *mut JxVgpuBufferHandle = std::ptr::null_mut();
+        let mut queue: *mut JxVgpuQueueHandle = std::ptr::null_mut();
+
+        // SAFETY: every handle is written by the matching create/allocate call and freed below.
+        unsafe {
+            for slot in [
+                &mut a,
+                &mut b,
+                &mut out,
+                &mut weight,
+                &mut bias,
+                &mut norm_out,
+                &mut rms_out,
+            ] {
+                assert_eq!(jxvgpu_buffer_allocate(dev, bytes, slot), JXVGPU_OK);
+            }
+            assert_eq!(
+                jxvgpu_buffer_allocate(dev, std::mem::size_of::<f32>(), &mut scalar),
+                JXVGPU_OK
+            );
+            assert_eq!(jxvgpu_queue_create(dev, &mut queue), JXVGPU_OK);
+            assert_eq!(
+                jxvgpu_buffer_write_f32(a, values.as_ptr(), n),
+                JXVGPU_OK
+            );
+            assert_eq!(jxvgpu_buffer_write_f32(b, scale.as_ptr(), n), JXVGPU_OK);
+            assert_eq!(
+                jxvgpu_buffer_write_f32(weight, one.as_ptr(), n),
+                JXVGPU_OK
+            );
+            assert_eq!(
+                jxvgpu_buffer_write_f32(bias, zero.as_ptr(), n),
+                JXVGPU_OK
+            );
+
+            assert_eq!(jxvgpu_queue_dot_f32(queue, a, b, scalar, n), JXVGPU_OK);
+            assert_eq!(jxvgpu_queue_softmax_f32(queue, a, out, n), JXVGPU_OK);
+            assert_eq!(jxvgpu_queue_gelu_f32(queue, a, out, n), JXVGPU_OK);
+            assert_eq!(
+                jxvgpu_queue_layer_norm_f32(queue, a, weight, bias, norm_out, n, eps),
+                JXVGPU_OK
+            );
+            assert_eq!(
+                jxvgpu_queue_rms_norm_f32(queue, a, weight, rms_out, n, eps),
+                JXVGPU_OK
+            );
+            assert_eq!(jxvgpu_queue_synchronize(queue), JXVGPU_OK);
+
+            let mut dot = [0.0f32; 1];
+            assert_eq!(
+                jxvgpu_buffer_read_f32(scalar, dot.as_mut_ptr(), 1),
+                JXVGPU_OK
+            );
+            let expected_dot: f32 = values.iter().zip(scale.iter()).map(|(x, y)| x * y).sum();
+            assert!((dot[0] - expected_dot).abs() < 1e-5);
+
+            let mut gelu = [0.0f32; 4];
+            assert_eq!(
+                jxvgpu_buffer_read_f32(out, gelu.as_mut_ptr(), n),
+                JXVGPU_OK
+            );
+            const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+            for (x, got) in values.iter().zip(gelu.iter()) {
+                let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
+                let expected = 0.5 * x * (1.0 + inner.tanh());
+                assert!((got - expected).abs() < 1e-5, "gelu({x}) = {got}, want {expected}");
+            }
+
+            let mut norm = [0.0f32; 4];
+            assert_eq!(
+                jxvgpu_buffer_read_f32(norm_out, norm.as_mut_ptr(), n),
+                JXVGPU_OK
+            );
+            let mean = values.iter().sum::<f32>() / n as f32;
+            let var = values.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n as f32;
+            let inv_std = 1.0 / (var + eps).sqrt();
+            for (x, got) in values.iter().zip(norm.iter()) {
+                let expected = (x - mean) * inv_std;
+                assert!((got - expected).abs() < 1e-5, "layer_norm({x}) = {got}, want {expected}");
+            }
+
+            let mut rms = [0.0f32; 4];
+            assert_eq!(
+                jxvgpu_buffer_read_f32(rms_out, rms.as_mut_ptr(), n),
+                JXVGPU_OK
+            );
+            let mean_sq = values.iter().map(|x| x * x).sum::<f32>() / n as f32;
+            let inv_rms = 1.0 / (mean_sq + eps).sqrt();
+            for (x, got) in values.iter().zip(rms.iter()) {
+                let expected = x * inv_rms;
+                assert!((got - expected).abs() < 1e-5, "rms_norm({x}) = {got}, want {expected}");
+            }
+
+            jxvgpu_queue_destroy(queue);
+            for ptr in [
+                a, b, out, scalar, weight, bias, norm_out, rms_out,
+            ] {
+                jxvgpu_buffer_free(ptr);
+            }
+            jxvgpu_device_destroy(dev);
+        }
     }
 }

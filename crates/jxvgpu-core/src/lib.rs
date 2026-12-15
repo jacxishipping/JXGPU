@@ -8,6 +8,6 @@ pub use cpu::capabilities::{
     AffinityCapabilities, CacheHierarchy, CacheLevelInfo, CpuCapabilities, FrequencyInfo,
     MemoryCapabilities, NumaTopology, SimdCapabilities, SimdTier,
 };
-pub use cpu::detection::detect_cpu_capabilities;
+pub use cpu::detection::{detect_cpu_capabilities, detect_system_memory};
 pub use error::{JxError, JxResult};
 pub use ffi::{AbiInfo, CppKernelBridge};
