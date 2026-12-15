@@ -22,7 +22,7 @@ pub use model_memory::{
 pub use quantized_matmul::{
     BlockQ4_0, BlockQ8_0, QuantizedWeightMatrix, WeightFormat, QK4_0, QK8_0, QK_K,
 };
-pub use tokenizer::{GgufTokenizer, TokenizerKind};
+pub use tokenizer::{ChatMessage, ChatTemplateFormat, GgufTokenizer, TokenizerKind};
 pub use transformer::{
     InferenceScratch, TransformerConfig, TransformerLayerWeights, TransformerModel,
 };

@@ -13,7 +13,34 @@ pub enum TokenizerKind {
     ByteLevelBpe,
 }
 
-/// Real GGUF vocabulary & tokenizer supporting both SentencePiece (`llama`) and GPT-2 Byte-Level BPE (`gpt2`).
+/// Supported chat prompt template families for multi-turn conversation formatting (R7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTemplateFormat {
+    /// ChatML (`<|im_start|>role\ncontent<|im_end|>\n`, used by Qwen2/SmolLM/OpenHermes).
+    ChatMl,
+    /// LLaMA-2 / Mistral `[INST] ... [/INST]` template.
+    Llama2Inst,
+    /// LLaMA-3 `<|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>` template.
+    Llama3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+        }
+    }
+}
+
+/// Real GGUF vocabulary & tokenizer supporting both SentencePiece (`llama`) and GPT-2 Byte-Level BPE (`gpt2`),
+/// embedded special/control token splitting, UTF-8 byte fallback, and chat template formatting.
 #[derive(Debug, Clone)]
 pub struct GgufTokenizer {
     kind: TokenizerKind,
@@ -22,6 +49,8 @@ pub struct GgufTokenizer {
     token_types: Vec<i32>,
     token_to_id: HashMap<String, u32>,
     bpe_ranks: HashMap<(String, String), usize>,
+    special_tokens: Vec<(String, u32)>,
+    chat_template: Option<String>,
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     unk_token_id: u32,
@@ -138,6 +167,30 @@ impl GgufTokenizer {
             .and_then(GgufMetadataValue::as_bool)
             .unwrap_or(kind == TokenizerKind::SentencePiece);
 
+        let chat_template = gguf
+            .metadata
+            .get("tokenizer.chat_template")
+            .and_then(GgufMetadataValue::as_str)
+            .map(str::to_string);
+
+        // Collect control / user-defined special tokens sorted longest-first for greedy literal splitting (R7.2).
+        let mut special_tokens: Vec<(String, u32)> = Vec::new();
+        for (idx, piece) in tokens.iter().enumerate() {
+            if piece.is_empty() {
+                continue;
+            }
+            let id = idx as u32;
+            let tt = token_types.get(idx).copied().unwrap_or(1);
+            let is_ctrl = tt == 3
+                || tt == 4
+                || bos_token_id == Some(id)
+                || eos_token_id == Some(id);
+            if is_ctrl {
+                special_tokens.push((piece.clone(), id));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
         Ok(Self {
             kind,
             tokens,
@@ -145,6 +198,8 @@ impl GgufTokenizer {
             token_types,
             token_to_id,
             bpe_ranks,
+            special_tokens,
+            chat_template,
             bos_token_id,
             eos_token_id,
             unk_token_id,
@@ -152,6 +207,97 @@ impl GgufTokenizer {
             add_space_prefix,
             byte_tokens,
         })
+    }
+
+    pub fn chat_template(&self) -> Option<&str> {
+        self.chat_template.as_deref()
+    }
+
+    /// Infers the most likely chat template format from vocabulary control tokens and `tokenizer.chat_template`.
+    pub fn detect_chat_format(&self) -> ChatTemplateFormat {
+        if self.token_to_id.contains_key("<|start_header_id|>")
+            || self
+                .chat_template
+                .as_deref()
+                .is_some_and(|t| t.contains("<|start_header_id|>"))
+        {
+            ChatTemplateFormat::Llama3
+        } else if self.token_to_id.contains_key("<|im_start|>")
+            || self
+                .chat_template
+                .as_deref()
+                .is_some_and(|t| t.contains("<|im_start|>"))
+        {
+            ChatTemplateFormat::ChatMl
+        } else {
+            ChatTemplateFormat::Llama2Inst
+        }
+    }
+
+    /// Formats multi-turn `messages` into a chat prompt string using `format`.
+    pub fn format_chat_prompt(
+        &self,
+        messages: &[ChatMessage],
+        format: ChatTemplateFormat,
+        add_generation_prompt: bool,
+    ) -> String {
+        let mut out = String::new();
+        match format {
+            ChatTemplateFormat::ChatMl => {
+                for msg in messages {
+                    out.push_str("<|im_start|>");
+                    out.push_str(&msg.role);
+                    out.push('\n');
+                    out.push_str(&msg.content);
+                    out.push_str("<|im_end|>\n");
+                }
+                if add_generation_prompt {
+                    out.push_str("<|im_start|>assistant\n");
+                }
+            }
+            ChatTemplateFormat::Llama3 => {
+                for msg in messages {
+                    out.push_str("<|start_header_id|>");
+                    out.push_str(&msg.role);
+                    out.push_str("<|end_header_id|>\n\n");
+                    out.push_str(msg.content.trim());
+                    out.push_str("<|eot_id|>");
+                }
+                if add_generation_prompt {
+                    out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                }
+            }
+            ChatTemplateFormat::Llama2Inst => {
+                let mut pending_system: Option<&str> = None;
+                for msg in messages {
+                    match msg.role.as_str() {
+                        "system" => pending_system = Some(msg.content.as_str()),
+                        "user" => {
+                            out.push_str("[INST] ");
+                            if let Some(sys) = pending_system.take() {
+                                out.push_str("<<SYS>>\n");
+                                out.push_str(sys);
+                                out.push_str("\n<</SYS>>\n\n");
+                            }
+                            out.push_str(&msg.content);
+                            out.push_str(" [/INST]");
+                        }
+                        "assistant" => {
+                            out.push(' ');
+                            out.push_str(&msg.content);
+                            out.push_str(" </s>");
+                        }
+                        _ => {
+                            out.push_str(&msg.content);
+                        }
+                    }
+                }
+                if add_generation_prompt && !out.ends_with("[/INST]") {
+                    out.push(' ');
+                }
+            }
+        }
+        out
     }
 
     pub fn kind(&self) -> TokenizerKind {
@@ -185,8 +331,19 @@ impl GgufTokenizer {
             || self.eos_token_id == Some(id)
     }
 
-    /// Encodes UTF-8 text into model token IDs using the GGUF's native vocabulary and merge rules.
+    /// Encodes UTF-8 text into model token IDs using the GGUF's native vocabulary, special token
+    /// splitting, and merge rules.
     pub fn encode(&self, text: &str, add_bos: Option<bool>) -> Vec<u32> {
+        self.encode_with_options(text, add_bos, true)
+    }
+
+    /// Encodes UTF-8 text with explicit control over BOS insertion and special-token parsing (R7.2).
+    pub fn encode_with_options(
+        &self,
+        text: &str,
+        add_bos: Option<bool>,
+        parse_special: bool,
+    ) -> Vec<u32> {
         let mut out = Vec::new();
         let should_bos = add_bos.unwrap_or(self.add_bos_token);
         if should_bos {
@@ -198,16 +355,60 @@ impl GgufTokenizer {
             return out;
         }
 
-        match self.kind {
-            TokenizerKind::SentencePiece => self.encode_sentencepiece(text, &mut out),
-            TokenizerKind::ByteLevelBpe => self.encode_byte_level_bpe(text, &mut out),
+        if !parse_special || self.special_tokens.is_empty() {
+            self.encode_plain_segment(text, true, &mut out);
+            return out;
+        }
+
+        // Split around literal control/special tokens (longest match first).
+        let mut cursor = 0usize;
+        let mut plain_start = 0usize;
+        let mut is_first_segment = true;
+        while cursor < text.len() {
+            let tail = &text[cursor..];
+            let matched = self
+                .special_tokens
+                .iter()
+                .find(|(tok, _)| tail.starts_with(tok.as_str()));
+
+            if let Some((tok_str, tok_id)) = matched {
+                if cursor > plain_start {
+                    self.encode_plain_segment(
+                        &text[plain_start..cursor],
+                        is_first_segment,
+                        &mut out,
+                    );
+                }
+                out.push(*tok_id);
+                cursor += tok_str.len();
+                plain_start = cursor;
+                is_first_segment = false;
+            } else {
+                let ch_len = tail.chars().next().map(char::len_utf8).unwrap_or(1);
+                cursor += ch_len;
+            }
+        }
+        if plain_start < text.len() {
+            self.encode_plain_segment(&text[plain_start..], is_first_segment, &mut out);
         }
         out
     }
 
-    fn encode_sentencepiece(&self, text: &str, out: &mut Vec<u32>) {
+    fn encode_plain_segment(&self, text: &str, allow_space_prefix: bool, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.kind {
+            TokenizerKind::SentencePiece => {
+                self.encode_sentencepiece(text, allow_space_prefix, out)
+            }
+            TokenizerKind::ByteLevelBpe => self.encode_byte_level_bpe(text, out),
+        }
+    }
+
+    fn encode_sentencepiece(&self, text: &str, allow_space_prefix: bool, out: &mut Vec<u32>) {
         let mut normalized = String::with_capacity(text.len() + 4);
-        if self.add_space_prefix && !text.starts_with(' ') {
+        if allow_space_prefix && self.add_space_prefix && !text.starts_with(' ') {
             normalized.push('\u{2581}');
         }
         for ch in text.chars() {
@@ -522,5 +723,102 @@ mod tests {
         let ids = tok.encode("hi hi", Some(false));
         assert_eq!(ids, vec![3, 5]);
         assert_eq!(tok.decode(&ids, true), "hi hi");
+    }
+
+    #[test]
+    fn r7_2_special_tokens_unicode_multilingual_whitespace_and_chat_templates() {
+        // 1. SentencePiece UTF-8 byte fallback + special tokens (LLaMA/Mistral style)
+        let mut sp_tokens = vec![
+            GgufMetadataValue::String("<unk>".into()),
+            GgufMetadataValue::String("<s>".into()),
+            GgufMetadataValue::String("</s>".into()),
+            GgufMetadataValue::String("\u{2581}".into()),
+            GgufMetadataValue::String("a".into()),
+        ];
+        let mut sp_types = vec![
+            GgufMetadataValue::Int32(2),
+            GgufMetadataValue::Int32(3),
+            GgufMetadataValue::Int32(3),
+            GgufMetadataValue::Int32(1),
+            GgufMetadataValue::Int32(1),
+        ];
+        // Add full 256 byte fallback tokens `<0x00>`..`<0xFF>` so arbitrary multilingual UTF-8 roundtrips!
+        for b in 0..=255u8 {
+            sp_tokens.push(GgufMetadataValue::String(format!("<0x{b:02X}>")));
+            sp_types.push(GgufMetadataValue::Int32(6));
+        }
+        let sp_raw = build_synthetic_gguf_v3(
+            &[
+                (
+                    "tokenizer.ggml.model",
+                    GgufMetadataValue::String("llama".into()),
+                ),
+                ("tokenizer.ggml.tokens", GgufMetadataValue::Array(sp_tokens)),
+                (
+                    "tokenizer.ggml.token_type",
+                    GgufMetadataValue::Array(sp_types),
+                ),
+                ("tokenizer.ggml.bos_token_id", GgufMetadataValue::UInt32(1)),
+                ("tokenizer.ggml.eos_token_id", GgufMetadataValue::UInt32(2)),
+            ],
+            &[],
+        );
+        let sp = GgufTokenizer::from_gguf(&GgufFile::from_bytes(sp_raw).unwrap()).unwrap();
+        let multi = "a café 日本語 🚀</s>";
+        let sp_ids = sp.encode(multi, Some(true));
+        assert_eq!(sp_ids.first().copied(), Some(1)); // BOS
+        assert_eq!(sp_ids.last().copied(), Some(2)); // literal </s> parsed as control token ID 2
+        assert_eq!(sp.decode(&sp_ids, true), " a café 日本語 🚀");
+        assert_eq!(sp.decode(&sp_ids, false), "<s> a café 日本語 🚀</s>");
+
+        // 2. Byte-Level BPE (Qwen2/ChatML style) special token parsing & chat template
+        let b2u = gpt2_bytes_to_unicode();
+        let mut bpe_tokens: Vec<GgufMetadataValue> = (0..256usize)
+            .map(|b| GgufMetadataValue::String(b2u[b].to_string()))
+            .collect();
+        let mut bpe_types: Vec<GgufMetadataValue> = vec![GgufMetadataValue::Int32(1); 256];
+        let im_start_id = bpe_tokens.len() as u32;
+        bpe_tokens.push(GgufMetadataValue::String("<|im_start|>".into()));
+        bpe_types.push(GgufMetadataValue::Int32(3));
+        let im_end_id = bpe_tokens.len() as u32;
+        bpe_tokens.push(GgufMetadataValue::String("<|im_end|>".into()));
+        bpe_types.push(GgufMetadataValue::Int32(3));
+
+        let bpe_raw = build_synthetic_gguf_v3(
+            &[
+                (
+                    "tokenizer.ggml.model",
+                    GgufMetadataValue::String("gpt2".into()),
+                ),
+                (
+                    "tokenizer.ggml.tokens",
+                    GgufMetadataValue::Array(bpe_tokens),
+                ),
+                (
+                    "tokenizer.ggml.token_type",
+                    GgufMetadataValue::Array(bpe_types),
+                ),
+                (
+                    "tokenizer.ggml.eos_token_id",
+                    GgufMetadataValue::UInt32(im_end_id),
+                ),
+            ],
+            &[],
+        );
+        let bpe = GgufTokenizer::from_gguf(&GgufFile::from_bytes(bpe_raw).unwrap()).unwrap();
+        assert_eq!(bpe.detect_chat_format(), ChatTemplateFormat::ChatMl);
+
+        let prompt = bpe.format_chat_prompt(
+            &[ChatMessage::new("user", "Bonjour, 世界!")],
+            ChatTemplateFormat::ChatMl,
+            true,
+        );
+        let chat_ids = bpe.encode(&prompt, Some(false));
+        assert_eq!(chat_ids[0], im_start_id);
+        assert!(chat_ids.contains(&im_end_id));
+        // Decoded without special tokens preserves multilingual UTF-8 & whitespace faithfully
+        let decoded = bpe.decode(&chat_ids, true);
+        assert!(decoded.contains("Bonjour, 世界!"));
+        assert!(decoded.contains("assistant\n"));
     }
 }
