@@ -120,6 +120,22 @@ impl ModelMemoryManager {
         &self.inner.memory
     }
 
+    /// Upfront budget check so model loading or KV cache reservation fails early with
+    /// `JxError::OutOfMemory` before touching layers or allocating partial tensors (R7.6).
+    pub fn check_budget(&self, requested_bytes: u64) -> JxResult<()> {
+        let budget = self.inner.memory.policy().budget_bytes;
+        let current = self.inner.weight_bytes.load(Ordering::Acquire)
+            + self.inner.kv_cache_bytes.load(Ordering::Acquire)
+            + self.inner.activation_bytes.load(Ordering::Acquire);
+        if current.saturating_add(requested_bytes) > budget {
+            return Err(JxError::OutOfMemory {
+                requested_bytes,
+                available_bytes: budget.saturating_sub(current),
+            });
+        }
+        Ok(())
+    }
+
     /// Registers weight bytes backed by demand-paged OS `mmap` (or owned weight storage)
     /// without double-allocating an unused `DeviceBuffer`, while enforcing the configured budget.
     pub fn track_weight_region(

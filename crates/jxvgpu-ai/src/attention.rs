@@ -199,6 +199,71 @@ impl KvCache {
         self.current_seq_len = 0;
     }
 
+    /// Returns whether this cache matches the requested geometry for safe pool reuse (R7.4).
+    pub fn matches_shape(
+        &self,
+        num_layers: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> bool {
+        self.num_layers == num_layers
+            && self.max_seq_len == max_seq_len
+            && self.num_kv_heads == num_kv_heads
+            && self.head_dim == head_dim
+    }
+
+    /// Evicts `drop_count` oldest tokens immediately after `sink_tokens` across all layers in-place
+    /// inside the aligned `DeviceBuffer`, preserving attention sinks and newest context (R7.4).
+    pub fn evict_oldest_keeping_sinks(
+        &mut self,
+        sink_tokens: usize,
+        drop_count: usize,
+    ) -> JxResult<usize> {
+        if drop_count == 0 {
+            return Ok(self.current_seq_len);
+        }
+        if sink_tokens >= self.current_seq_len {
+            return Err(JxError::InvalidArgument(format!(
+                "sink_tokens ({sink_tokens}) must be < current_seq_len ({})",
+                self.current_seq_len
+            )));
+        }
+        let max_droppable = self.current_seq_len - sink_tokens;
+        let actual_drop = drop_count.min(max_droppable);
+        let tail_tokens = self.current_seq_len - sink_tokens - actual_drop;
+        let stride = self.num_kv_heads * self.head_dim;
+        let total_f32 = self.num_layers * 2 * self.elems_per_layer;
+
+        if tail_tokens > 0 {
+            let mut guard = self.storage.buffer().map_mut()?;
+            // SAFETY: `DeviceBuffer` guarantees >= 64-byte alignment and capacity >= `total_f32 * 4`.
+            let buf_f32 = unsafe {
+                std::slice::from_raw_parts_mut(guard.as_mut_ptr() as *mut f32, total_f32)
+            };
+            let dst_off = sink_tokens * stride;
+            let src_off = (sink_tokens + actual_drop) * stride;
+            let copy_elems = tail_tokens * stride;
+
+            for layer in 0..self.num_layers {
+                let layer_base = layer * 2 * self.elems_per_layer;
+                // Shift K
+                buf_f32.copy_within(
+                    layer_base + src_off..layer_base + src_off + copy_elems,
+                    layer_base + dst_off,
+                );
+                // Shift V
+                let v_base = layer_base + self.elems_per_layer;
+                buf_f32.copy_within(
+                    v_base + src_off..v_base + src_off + copy_elems,
+                    v_base + dst_off,
+                );
+            }
+        }
+        self.current_seq_len -= actual_drop;
+        Ok(self.current_seq_len)
+    }
+
     /// Writes `new_tokens` of `k` and `v` (`[new_tokens, num_kv_heads, head_dim]`) for `layer` at `start_pos`
     /// directly into the aligned `DeviceBuffer` with zero auxiliary heap copies.
     pub fn write_layer(
@@ -341,4 +406,80 @@ pub fn grouped_query_attention_f32(
     }
 
     Ok(())
+}
+
+/// Policy governing KV-cache behavior when a sequence reaches `max_seq_len` (R7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvCacheEvictionPolicy {
+    /// Strict context window enforcement: stop or return `ResourceLimitExceeded` at `max_seq_len`.
+    ErrorOnFull,
+    /// Evict oldest tokens after `sink_tokens` when context fills so long sessions stay bounded.
+    SlidingWindow { sink_tokens: usize },
+}
+
+/// Reusable pool of pre-allocated aligned `KvCache` buffers eliminating repeated `DeviceBuffer`
+/// allocations across slots in `ContinuousBatchScheduler` (R7.4).
+#[derive(Debug)]
+pub struct KvCachePool {
+    max_cached: usize,
+    cached: Vec<KvCache>,
+    hits: u64,
+    misses: u64,
+}
+
+impl KvCachePool {
+    pub fn new(max_cached: usize) -> Self {
+        Self {
+            max_cached,
+            cached: Vec::with_capacity(max_cached),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn acquire(
+        &mut self,
+        memory_mgr: &ModelMemoryManager,
+        num_layers: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> JxResult<KvCache> {
+        if let Some(pos) = self
+            .cached
+            .iter()
+            .position(|c| c.matches_shape(num_layers, max_seq_len, num_kv_heads, head_dim))
+        {
+            let mut cache = self.cached.swap_remove(pos);
+            cache.reset();
+            self.hits += 1;
+            return Ok(cache);
+        }
+        self.misses += 1;
+        KvCache::allocate(memory_mgr, num_layers, max_seq_len, num_kv_heads, head_dim)
+    }
+
+    pub fn release(&mut self, mut cache: KvCache) {
+        cache.reset();
+        if self.cached.len() < self.max_cached {
+            self.cached.push(cache);
+        }
+        // Else dropped immediately, releasing DeviceBuffer & decrementing kv_cache_bytes.
+    }
+
+    pub fn trim(&mut self) {
+        self.cached.clear();
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.cached.len()
+    }
 }

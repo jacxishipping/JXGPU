@@ -77,6 +77,7 @@ pub struct InferenceScratch {
     gate_buf: Vec<f32>,
     up_buf: Vec<f32>,
     final_normed: Vec<f32>,
+    logits_batch: Vec<f32>,
 }
 
 impl InferenceScratch {
@@ -97,7 +98,7 @@ impl InferenceScratch {
         self.proj_out.resize(sh, 0.0);
         self.gate_buf.resize(si, 0.0);
         self.up_buf.resize(si, 0.0);
-        self.final_normed.resize(h, 0.0);
+        self.final_normed.resize(sh, 0.0);
     }
 }
 
@@ -188,6 +189,34 @@ impl TransformerModel {
         let kv = config.kv_dim();
         let inter = config.intermediate_dim;
         let vocab = config.vocab_size;
+
+        // R7.6 early memory budget pre-check: estimate total weight + norm footprint before mapping layers.
+        let mut estimated_weight_bytes = ((config.num_layers * 2 + 1) * h * 4) as u64;
+        if let Some(t) = gguf.tensors.get("token_embd.weight") {
+            estimated_weight_bytes = estimated_weight_bytes.saturating_add(t.size_bytes as u64);
+        }
+        if !spec.tied_embeddings {
+            if let Some(t) = gguf.tensors.get("output.weight") {
+                estimated_weight_bytes = estimated_weight_bytes.saturating_add(t.size_bytes as u64);
+            }
+        }
+        for l in 0..config.num_layers {
+            for suffix in [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "ffn_gate.weight",
+                "ffn_up.weight",
+                "ffn_down.weight",
+            ] {
+                if let Some(t) = gguf.tensors.get(&format!("blk.{l}.{suffix}")) {
+                    estimated_weight_bytes =
+                        estimated_weight_bytes.saturating_add(t.size_bytes as u64);
+                }
+            }
+        }
+        memory_mgr.check_budget(estimated_weight_bytes)?;
 
         let load_mat = |name: &str, out_f: usize, in_f: usize| -> JxResult<QuantizedWeightMatrix> {
             let (info, region) = gguf.tensor_region(name)?;
@@ -557,18 +586,226 @@ impl TransformerModel {
         self.dispatcher.dispatch_rms_norm(
             last_hidden,
             &self.final_norm,
-            &mut scratch.final_normed,
+            &mut scratch.final_normed[..h],
             eps,
         )?;
 
         let mut logits = vec![0.0f32; self.config.vocab_size];
         self.lm_head.linear_forward(
-            &scratch.final_normed,
+            &scratch.final_normed[..h],
             1,
             &mut logits,
             &self.dispatcher,
             Some(&self.executor),
         )?;
         Ok(logits)
+    }
+
+    /// Genuine batched transformer decode step executing `B` independent sequences simultaneously
+    /// (`batch_tokens.len() == B`, independent `positions[b]` and isolated `kv_caches[b]`) (R7.3).
+    ///
+    /// All linear projections (`wq`, `wk`, `wv`, `wo`, `w_gate`, `w_up`, `w_down`, `lm_head`)
+    /// execute as batched `[B, in_dim] * W^T` matrix operations with L1-tiled weight reuse across
+    /// all `B` sequences, while RoPE and causal GQA run against each sequence's isolated KV cache.
+    pub fn forward_batch_step(
+        &self,
+        batch_tokens: &[u32],
+        positions: &[usize],
+        kv_caches: &mut [&mut KvCache],
+        scratch: &mut InferenceScratch,
+    ) -> JxResult<Vec<Vec<f32>>> {
+        let bsz = batch_tokens.len();
+        if bsz == 0 {
+            return Err(JxError::InvalidArgument(
+                "forward_batch_step requires at least 1 sequence".into(),
+            ));
+        }
+        if positions.len() != bsz || kv_caches.len() != bsz {
+            return Err(JxError::InvalidArgument(format!(
+                "forward_batch_step length mismatch: tokens={bsz}, positions={}, kv_caches={}",
+                positions.len(),
+                kv_caches.len()
+            )));
+        }
+        for (b, (&tok, &pos)) in batch_tokens.iter().zip(positions.iter()).enumerate() {
+            if (tok as usize) >= self.config.vocab_size {
+                return Err(JxError::InvalidArgument(format!(
+                    "batch[{b}] token id {tok} exceeds vocab_size {}",
+                    self.config.vocab_size
+                )));
+            }
+            if pos >= self.config.max_seq_len {
+                return Err(JxError::ResourceLimitExceeded(format!(
+                    "batch[{b}] position {pos} exceeds max_seq_len {}",
+                    self.config.max_seq_len
+                )));
+            }
+        }
+
+        let h = self.config.hidden_dim;
+        let kv_dim = self.config.kv_dim();
+        let inter = self.config.intermediate_dim;
+        let head_dim = self.config.head_dim();
+        let vocab = self.config.vocab_size;
+        let eps = self.config.rms_norm_eps;
+
+        scratch.prepare(bsz, h, kv_dim, inter);
+        scratch.logits_batch.resize(bsz * vocab, 0.0);
+
+        // 1. Batched embedding lookup -> [B, H]
+        for (b, &tok) in batch_tokens.iter().enumerate() {
+            self.token_embeddings
+                .dequantize_row_to_f32(tok as usize, &mut scratch.hidden[b * h..(b + 1) * h])?;
+        }
+
+        // 2. Batched transformer layers
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            for b in 0..bsz {
+                self.dispatcher.dispatch_rms_norm(
+                    &scratch.hidden[b * h..(b + 1) * h],
+                    &layer.attn_norm,
+                    &mut scratch.normed[b * h..(b + 1) * h],
+                    eps,
+                )?;
+            }
+
+            // Genuine batched Q/K/V linear projections across all B sequences simultaneously
+            layer.wq.linear_forward(
+                &scratch.normed,
+                bsz,
+                &mut scratch.q,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            layer.wk.linear_forward(
+                &scratch.normed,
+                bsz,
+                &mut scratch.k,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            layer.wv.linear_forward(
+                &scratch.normed,
+                bsz,
+                &mut scratch.v,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+
+            // Independent per-sequence RoPE, isolated KV-cache write, and causal GQA
+            for (b, (&pos, kv_cache)) in positions.iter().zip(kv_caches.iter_mut()).enumerate() {
+                let q_b = &mut scratch.q[b * h..(b + 1) * h];
+                let k_b = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
+                let v_b = &scratch.v[b * kv_dim..(b + 1) * kv_dim];
+                let attn_b = &mut scratch.attn_out[b * h..(b + 1) * h];
+
+                self.rope_table.apply_inplace_f32(
+                    q_b,
+                    1,
+                    self.config.num_q_heads,
+                    head_dim,
+                    pos,
+                )?;
+                self.rope_table.apply_inplace_f32(
+                    k_b,
+                    1,
+                    self.config.num_kv_heads,
+                    head_dim,
+                    pos,
+                )?;
+
+                kv_cache.write_layer(layer_idx, pos, 1, k_b, v_b)?;
+                let total_seq = pos + 1;
+                kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
+                    grouped_query_attention_f32(
+                        q_b,
+                        k_hist,
+                        v_hist,
+                        attn_b,
+                        1,
+                        pos,
+                        self.config.num_q_heads,
+                        self.config.num_kv_heads,
+                        head_dim,
+                    )
+                })?;
+            }
+
+            // Batched output projection + residual add
+            layer.wo.linear_forward(
+                &scratch.attn_out,
+                bsz,
+                &mut scratch.proj_out,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            for i in 0..(bsz * h) {
+                scratch.hidden[i] += scratch.proj_out[i];
+            }
+
+            // Post-attention RMSNorm across B sequences
+            for b in 0..bsz {
+                self.dispatcher.dispatch_rms_norm(
+                    &scratch.hidden[b * h..(b + 1) * h],
+                    &layer.ffn_norm,
+                    &mut scratch.normed[b * h..(b + 1) * h],
+                    eps,
+                )?;
+            }
+
+            // Genuine batched SwiGLU FFN across B sequences
+            layer.w_gate.linear_forward(
+                &scratch.normed,
+                bsz,
+                &mut scratch.gate_buf,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            layer.w_up.linear_forward(
+                &scratch.normed,
+                bsz,
+                &mut scratch.up_buf,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            for i in 0..(bsz * inter) {
+                let g = scratch.gate_buf[i];
+                let silu = g / (1.0 + (-g).exp());
+                scratch.gate_buf[i] = silu * scratch.up_buf[i];
+            }
+            layer.w_down.linear_forward(
+                &scratch.gate_buf,
+                bsz,
+                &mut scratch.proj_out,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            for i in 0..(bsz * h) {
+                scratch.hidden[i] += scratch.proj_out[i];
+            }
+        }
+
+        // 3. Batched final RMSNorm + batched LM head projection -> [B, vocab_size]
+        for b in 0..bsz {
+            self.dispatcher.dispatch_rms_norm(
+                &scratch.hidden[b * h..(b + 1) * h],
+                &self.final_norm,
+                &mut scratch.final_normed[b * h..(b + 1) * h],
+                eps,
+            )?;
+        }
+        self.lm_head.linear_forward(
+            &scratch.final_normed[..bsz * h],
+            bsz,
+            &mut scratch.logits_batch[..bsz * vocab],
+            &self.dispatcher,
+            Some(&self.executor),
+        )?;
+
+        let mut out = Vec::with_capacity(bsz);
+        for b in 0..bsz {
+            out.push(scratch.logits_batch[b * vocab..(b + 1) * vocab].to_vec());
+        }
+        Ok(out)
     }
 }

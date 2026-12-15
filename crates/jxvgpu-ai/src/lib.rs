@@ -6,14 +6,18 @@ pub mod quantized_matmul;
 pub mod tokenizer;
 pub mod transformer;
 
-pub use attention::{apply_rope_inplace_f32, grouped_query_attention_f32, KvCache, RopeTable};
+pub use attention::{
+    apply_rope_inplace_f32, grouped_query_attention_f32, KvCache, KvCacheEvictionPolicy,
+    KvCachePool, RopeTable,
+};
 pub use gguf::{
     build_synthetic_gguf_v3, GgmlType, GgufBacking, GgufFile, GgufMetadataValue, GgufTensorInfo,
     MmapFile, SharedByteRegion, ValidatedModelSpec,
 };
 pub use inference::{
-    validate_logits, ContinuousBatchScheduler, GenerationConfig, GenerationResult, InferenceEngine,
-    InferenceRequest, JxAiBackendAdapter, Sampler, TextGenerationResult,
+    validate_logits, BatchExecutionMetrics, BatchSequenceOutput, ContinuousBatchScheduler,
+    GenerationConfig, GenerationResult, InferenceEngine, InferenceRequest, JxAiBackendAdapter,
+    Sampler, TextGenerationResult,
 };
 pub use model_memory::{
     ModelMemoryBreakdown, ModelMemoryManager, TrackedActivationBuffer, TrackedKvBuffer,

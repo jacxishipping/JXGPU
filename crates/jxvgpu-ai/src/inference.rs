@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use jxvgpu_core::{JxError, JxResult};
 
-use crate::attention::KvCache;
+use crate::attention::{KvCache, KvCachePool};
 use crate::model_memory::ModelMemoryBreakdown;
 use crate::transformer::{InferenceScratch, TransformerModel};
 
@@ -492,32 +492,62 @@ pub struct InferenceRequest {
     pub generation_config: Option<GenerationConfig>,
 }
 
+/// Completed sequence output tuple `(request_id, generated_tokens)` from batched inference.
+pub type BatchSequenceOutput = (u64, Vec<u32>);
+
+/// Measured batch execution telemetry returned by `ContinuousBatchScheduler::run_until_empty_with_metrics` (R7.3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BatchExecutionMetrics {
+    pub completed_requests: usize,
+    pub cancelled_requests: usize,
+    pub total_prefill_tokens: usize,
+    pub total_decode_tokens: usize,
+    pub batched_decode_steps: usize,
+    pub mean_active_batch_size: f64,
+    pub kv_cache_pool_hits: u64,
+    pub kv_cache_pool_misses: u64,
+    pub elapsed_ms: f64,
+    pub aggregate_decode_tok_per_sec: f64,
+}
+
 struct ActiveSequence {
     request_id: u64,
     cfg: GenerationConfig,
     kv_cache: KvCache,
-    scratch: InferenceScratch,
     sampler: Sampler,
     history: Vec<u32>,
     generated: Vec<u32>,
     last_token: u32,
 }
 
-/// Continuous batching scheduler managing multiple concurrent LLM sequences across slots.
+/// Genuine continuous batching scheduler managing multiple concurrent LLM sequences across
+/// reusable `KvCachePool` slots, executing active sequences together via `forward_batch_step`
+/// with cancellation, backpressure, fairness, and graceful shutdown (R7.3, R7.4).
 pub struct ContinuousBatchScheduler {
     model: Arc<TransformerModel>,
     max_batch_size: usize,
+    max_waiting_queue: Option<usize>,
     waiting: VecDeque<InferenceRequest>,
     active: Vec<ActiveSequence>,
+    kv_pool: KvCachePool,
+    batch_scratch: InferenceScratch,
+    cancelled_count: usize,
+    shutting_down: bool,
 }
 
 impl ContinuousBatchScheduler {
     pub fn new(model: Arc<TransformerModel>, max_batch_size: usize) -> Self {
+        let cap = max_batch_size.max(1);
         Self {
             model,
-            max_batch_size: max_batch_size.max(1),
+            max_batch_size: cap,
+            max_waiting_queue: None,
             waiting: VecDeque::new(),
             active: Vec::new(),
+            kv_pool: KvCachePool::new(cap),
+            batch_scratch: InferenceScratch::new(),
+            cancelled_count: 0,
+            shutting_down: false,
         }
     }
 
@@ -531,13 +561,40 @@ impl ContinuousBatchScheduler {
         Ok(Self::new(model, max_batch_size))
     }
 
-    pub fn enqueue(&mut self, request: InferenceRequest) {
-        self.waiting.push_back(request);
+    /// Configures waiting-queue backpressure limit (`ResourceLimitExceeded` when full) (R7.3).
+    pub fn with_max_waiting_queue(mut self, max_waiting: usize) -> Self {
+        self.max_waiting_queue = Some(max_waiting);
+        self
     }
 
-    /// Validates `request` against model vocab, context limits, and `GenerationConfig` before
-    /// queueing it into the batch scheduler (R6.2).
+    pub fn waiting_len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub fn active_len(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn enqueue(&mut self, request: InferenceRequest) {
+        if !self.shutting_down {
+            self.waiting.push_back(request);
+        }
+    }
+
+    /// Validates `request` against backpressure, shutdown state, model vocab, context limits,
+    /// and `GenerationConfig` before queueing it into the batch scheduler (R6.2, R7.3).
     pub fn try_enqueue(&mut self, request: InferenceRequest) -> JxResult<()> {
+        if self.shutting_down {
+            return Err(JxError::Cancelled);
+        }
+        if let Some(limit) = self.max_waiting_queue {
+            if self.waiting.len() >= limit {
+                return Err(JxError::ResourceLimitExceeded(format!(
+                    "batch waiting queue full ({}/{limit})",
+                    self.waiting.len()
+                )));
+            }
+        }
         let vocab_size = self.model.config().vocab_size;
         let max_ctx = self.model.config().max_seq_len;
         if request.prompt_tokens.is_empty() {
@@ -571,14 +628,58 @@ impl ContinuousBatchScheduler {
         Ok(())
     }
 
-    /// Runs all queued and active sequences to completion via continuous slot refilling.
-    pub fn run_until_empty(&mut self) -> JxResult<Vec<(u64, Vec<u32>)>> {
-        let mut completed = Vec::new();
-        let max_ctx = self.model.config().max_seq_len;
-        let vocab_size = self.model.config().vocab_size;
+    /// Cancels a queued or active request by ID, immediately releasing its KV cache back to the pool.
+    pub fn cancel_request(&mut self, request_id: u64) -> bool {
+        if let Some(pos) = self.waiting.iter().position(|r| r.request_id == request_id) {
+            self.waiting.remove(pos);
+            self.cancelled_count += 1;
+            return true;
+        }
+        if let Some(pos) = self.active.iter().position(|s| s.request_id == request_id) {
+            let seq = self.active.swap_remove(pos);
+            self.kv_pool.release(seq.kv_cache);
+            self.cancelled_count += 1;
+            return true;
+        }
+        false
+    }
 
-        while !self.waiting.is_empty() || !self.active.is_empty() {
-            // Admit waiting sequences into free batch slots (Prefill)
+    /// Gracefully shuts down the scheduler, cancelling remaining requests and freeing all pooled KV caches.
+    pub fn shutdown(&mut self) {
+        self.shutting_down = true;
+        self.cancelled_count += self.waiting.len() + self.active.len();
+        self.waiting.clear();
+        for seq in self.active.drain(..) {
+            drop(seq.kv_cache);
+        }
+        self.kv_pool.trim();
+    }
+
+    /// Runs all queued and active sequences to completion via genuine batched execution and
+    /// continuous slot refilling, returning sorted `(request_id, generated_tokens)`.
+    pub fn run_until_empty(&mut self) -> JxResult<Vec<BatchSequenceOutput>> {
+        let (outputs, _) = self.run_until_empty_with_metrics()?;
+        Ok(outputs)
+    }
+
+    /// Runs all queued and active sequences to completion, returning both outputs and measured
+    /// batch execution & KV-cache pooling telemetry (R7.3, R7.4).
+    pub fn run_until_empty_with_metrics(
+        &mut self,
+    ) -> JxResult<(Vec<BatchSequenceOutput>, BatchExecutionMetrics)> {
+        let t_start = Instant::now();
+        let mut completed = Vec::new();
+        let cfg_model = self.model.config().clone();
+        let max_ctx = cfg_model.max_seq_len;
+        let vocab_size = cfg_model.vocab_size;
+
+        let mut total_prefill_tokens = 0usize;
+        let mut total_decode_tokens = 0usize;
+        let mut batched_decode_steps = 0usize;
+        let mut sum_active_batch_sizes = 0usize;
+
+        while !self.shutting_down && (!self.waiting.is_empty() || !self.active.is_empty()) {
+            // 1. Admit waiting sequences into free batch slots (Prefill) with KvCachePool reuse
             while self.active.len() < self.max_batch_size {
                 let Some(req) = self.waiting.pop_front() else {
                     break;
@@ -617,17 +718,24 @@ impl ContinuousBatchScheduler {
                     continue;
                 }
 
-                let mut kv_cache = self.model.allocate_kv_cache()?;
-                let mut scratch = InferenceScratch::new();
+                let mut kv_cache = self.kv_pool.acquire(
+                    self.model.memory_manager(),
+                    cfg_model.num_layers,
+                    cfg_model.max_seq_len,
+                    cfg_model.num_kv_heads,
+                    cfg_model.head_dim(),
+                )?;
                 let mut sampler = Sampler::new(cfg.seed);
                 let mut history = req.prompt_tokens.clone();
+                total_prefill_tokens += req.prompt_tokens.len();
 
                 let logits = self.model.forward_tokens_with_scratch(
                     &req.prompt_tokens,
                     0,
                     &mut kv_cache,
-                    &mut scratch,
+                    &mut self.batch_scratch,
                 )?;
+                validate_logits(&logits, Some(vocab_size))?;
                 let first_tok = sampler.sample(&logits, &history, &cfg)?;
                 let mut generated = Vec::with_capacity(cfg.max_new_tokens);
 
@@ -638,13 +746,13 @@ impl ContinuousBatchScheduler {
                 }
 
                 if hit_eos || generated.len() >= cfg.max_new_tokens {
+                    self.kv_pool.release(kv_cache);
                     completed.push((req.request_id, generated));
                 } else {
                     self.active.push(ActiveSequence {
                         request_id: req.request_id,
                         cfg,
                         kv_cache,
-                        scratch,
                         sampler,
                         history,
                         generated,
@@ -653,20 +761,49 @@ impl ContinuousBatchScheduler {
                 }
             }
 
-            // Step all active sequences by 1 decode token and retire finished ones
-            let mut still_active = Vec::with_capacity(self.active.len());
-            for mut seq in self.active.drain(..) {
-                let pos = seq.kv_cache.current_seq_len();
-                if pos >= max_ctx {
+            if self.active.is_empty() {
+                continue;
+            }
+
+            // 2. Retire any sequences already at max_ctx before launching batched decode
+            let mut ready_for_step = Vec::with_capacity(self.active.len());
+            for seq in self.active.drain(..) {
+                if seq.kv_cache.current_seq_len() >= max_ctx {
+                    self.kv_pool.release(seq.kv_cache);
                     completed.push((seq.request_id, seq.generated));
-                    continue;
+                } else {
+                    ready_for_step.push(seq);
                 }
-                let logits = self.model.forward_tokens_with_scratch(
-                    &[seq.last_token],
-                    pos,
-                    &mut seq.kv_cache,
-                    &mut seq.scratch,
-                )?;
+            }
+            if ready_for_step.is_empty() {
+                continue;
+            }
+
+            // 3. Genuine batched decode step across ALL active sequences simultaneously (R7.3)
+            let batch_tokens: Vec<u32> = ready_for_step.iter().map(|s| s.last_token).collect();
+            let positions: Vec<usize> = ready_for_step
+                .iter()
+                .map(|s| s.kv_cache.current_seq_len())
+                .collect();
+            let logits_batch = {
+                let mut kv_refs: Vec<&mut KvCache> =
+                    ready_for_step.iter_mut().map(|s| &mut s.kv_cache).collect();
+                self.model.forward_batch_step(
+                    &batch_tokens,
+                    &positions,
+                    &mut kv_refs,
+                    &mut self.batch_scratch,
+                )?
+            };
+
+            batched_decode_steps += 1;
+            sum_active_batch_sizes += ready_for_step.len();
+            total_decode_tokens += ready_for_step.len();
+
+            // 4. Independent per-sequence sampling, EOS checks, and dynamic slot retirement
+            let mut still_active = Vec::with_capacity(ready_for_step.len());
+            for (mut seq, logits) in ready_for_step.into_iter().zip(logits_batch) {
+                validate_logits(&logits, Some(vocab_size))?;
                 let tok = seq.sampler.sample(&logits, &seq.history, &seq.cfg)?;
                 let hit_eos = seq.cfg.stop_on_eos && seq.cfg.eos_token_id == Some(tok);
                 if !hit_eos {
@@ -676,6 +813,7 @@ impl ContinuousBatchScheduler {
                 }
 
                 if hit_eos || seq.generated.len() >= seq.cfg.max_new_tokens {
+                    self.kv_pool.release(seq.kv_cache);
                     completed.push((seq.request_id, seq.generated));
                 } else {
                     still_active.push(seq);
@@ -684,8 +822,33 @@ impl ContinuousBatchScheduler {
             self.active = still_active;
         }
 
+        // Release pooled KV caches when scheduler drains so host RAM is reclaimed cleanly.
+        self.kv_pool.trim();
+
+        let elapsed_secs = t_start.elapsed().as_secs_f64();
+        let metrics = BatchExecutionMetrics {
+            completed_requests: completed.len(),
+            cancelled_requests: self.cancelled_count,
+            total_prefill_tokens,
+            total_decode_tokens,
+            batched_decode_steps,
+            mean_active_batch_size: if batched_decode_steps > 0 {
+                (sum_active_batch_sizes as f64) / (batched_decode_steps as f64)
+            } else {
+                0.0
+            },
+            kv_cache_pool_hits: self.kv_pool.hits(),
+            kv_cache_pool_misses: self.kv_pool.misses(),
+            elapsed_ms: elapsed_secs * 1e3,
+            aggregate_decode_tok_per_sec: if elapsed_secs > 0.0 {
+                (total_decode_tokens as f64) / elapsed_secs
+            } else {
+                0.0
+            },
+        };
+
         completed.sort_by_key(|(id, _)| *id);
-        Ok(completed)
+        Ok((completed, metrics))
     }
 }
 
@@ -1248,5 +1411,147 @@ mod tests {
             .expect("enqueue zero-token request");
         let out = sched.run_until_empty().expect("run");
         assert_eq!(out, vec![(3, vec![])]);
+    }
+
+    #[test]
+    fn r7_3_r7_4_genuine_batched_decode_parity_kv_pool_cancellation_and_eviction() {
+        let host = detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 2);
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            2,
+            SchedulingPolicy::Balanced,
+        )));
+        let cfg = TransformerConfig {
+            vocab_size: 32,
+            hidden_dim: 64,
+            intermediate_dim: 128,
+            num_layers: 2,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            max_seq_len: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+        };
+        let mem = VirtualMemoryEngine::new("R7-BATCH", MemoryPolicy::with_budget(64 * 1024 * 1024));
+        let mm = Arc::new(ModelMemoryManager::new(mem));
+        let model = Arc::new(
+            TransformerModel::new_deterministic(
+                cfg,
+                WeightFormat::Q4_0,
+                Arc::clone(&mm),
+                disp,
+                exec,
+            )
+            .expect("q4_0 model"),
+        );
+        let engine = InferenceEngine::new(Arc::clone(&model));
+
+        // Reference single-sequence greedy outputs for 6 variable-length prompts
+        let prompts: Vec<(u64, Vec<u32>, usize)> = vec![
+            (1, vec![1, 2], 5),
+            (2, vec![3, 4, 5, 6], 4),
+            (3, vec![7], 6),
+            (4, vec![8, 9, 10], 3),
+            (5, vec![11, 12, 13, 14, 15], 5),
+            (6, vec![16, 17], 4),
+        ];
+        let mut expected_map = Vec::new();
+        for (id, p, max_tok) in &prompts {
+            let res = engine
+                .generate(
+                    p,
+                    &GenerationConfig {
+                        max_new_tokens: *max_tok,
+                        temperature: 0.0,
+                        ..GenerationConfig::default()
+                    },
+                )
+                .expect("ref generate");
+            expected_map.push((*id, res.generated_tokens));
+        }
+
+        // Run all 6 through genuine batched ContinuousBatchScheduler (max_batch_size = 4)
+        // with backpressure limit = 7, plus enqueue + cancel a 7th request.
+        let mut sched = ContinuousBatchScheduler::try_new(Arc::clone(&model), 4)
+            .expect("sched")
+            .with_max_waiting_queue(7);
+        for (id, p, max_tok) in &prompts {
+            sched
+                .try_enqueue(InferenceRequest {
+                    request_id: *id,
+                    prompt_tokens: p.clone(),
+                    max_new_tokens: *max_tok,
+                    eos_token_id: None,
+                    generation_config: Some(GenerationConfig {
+                        max_new_tokens: *max_tok,
+                        temperature: 0.0,
+                        ..GenerationConfig::default()
+                    }),
+                })
+                .expect("enqueue");
+        }
+        // Enqueue 7th request (hits queue cap 7)
+        sched
+            .try_enqueue(InferenceRequest {
+                request_id: 99,
+                prompt_tokens: vec![1, 2],
+                max_new_tokens: 4,
+                eos_token_id: None,
+                generation_config: None,
+            })
+            .expect("enqueue 7th");
+        // 8th request must hit waiting-queue backpressure
+        assert!(matches!(
+            sched.try_enqueue(InferenceRequest {
+                request_id: 100,
+                prompt_tokens: vec![1],
+                max_new_tokens: 2,
+                eos_token_id: None,
+                generation_config: None,
+            }),
+            Err(JxError::ResourceLimitExceeded(_))
+        ));
+        // Cancel request 99 cleanly
+        assert!(sched.cancel_request(99));
+
+        let (batched_out, metrics) = sched.run_until_empty_with_metrics().expect("batched run");
+        assert_eq!(batched_out, expected_map);
+        assert_eq!(metrics.completed_requests, 6);
+        assert_eq!(metrics.cancelled_requests, 1);
+        assert!(
+            metrics.mean_active_batch_size > 1.5,
+            "expected genuine multi-sequence batching, got mean batch {:.2}",
+            metrics.mean_active_batch_size
+        );
+        assert!(
+            metrics.kv_cache_pool_hits >= 2,
+            "expected KvCachePool reuse hits for dynamic slot refill, got {}",
+            metrics.kv_cache_pool_hits
+        );
+        // After drain, all KV cache memory must be reclaimed to 0
+        assert_eq!(mm.breakdown().kv_cache_bytes, 0);
+
+        // Verify KV cache sliding-window eviction preserves sink token + newest tokens
+        let mut kv = model.allocate_kv_cache().expect("alloc kv");
+        let stride = model.config().kv_dim();
+        for pos in 0..6usize {
+            let k = vec![(pos as f32) + 1.0; stride];
+            let v = vec![(pos as f32) + 10.0; stride];
+            kv.write_layer(0, pos, 1, &k, &v).unwrap();
+        }
+        assert_eq!(kv.current_seq_len(), 6);
+        let new_len = kv.evict_oldest_keeping_sinks(1, 2).expect("evict");
+        assert_eq!(new_len, 4);
+        kv.with_layer_kv(0, 4, |k_hist, _| {
+            // Slot 0 = sink (1.0), Slot 1 = former pos 3 (4.0), Slot 2 = former pos 4 (5.0), Slot 3 = former pos 5 (6.0)
+            assert!((k_hist[0] - 1.0).abs() < 1e-6);
+            assert!((k_hist[stride] - 4.0).abs() < 1e-6);
+            assert!((k_hist[2 * stride] - 5.0).abs() < 1e-6);
+            assert!((k_hist[3 * stride] - 6.0).abs() < 1e-6);
+            Ok(())
+        })
+        .unwrap();
+        drop(kv);
+        assert_eq!(mm.breakdown().kv_cache_bytes, 0);
     }
 }

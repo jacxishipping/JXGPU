@@ -427,6 +427,16 @@ impl QuantizedWeightMatrix {
         let use_parallel =
             executor.is_some_and(|e| e.num_workers() > 1) && seq_len * out_f * in_f >= 131_072;
 
+        // L1d-resident weight row tile size (~24 KiB per tile, rounded to a multiple of 4 for 4-row GEMV).
+        // When `seq_len > 1` (prefill or batched decode), tiling across weight rows loads each weight
+        // block from DRAM once and reuses it across all `seq_len` activation vectors while hot in L1d (R7.3/R7.5).
+        let tile_rows = if seq_len > 1 {
+            let raw = (24_576 / row_bytes.max(1)).clamp(4, 64);
+            (raw / 4).max(1) * 4
+        } else {
+            out_f.max(1)
+        };
+
         if let (true, Some(exec)) = (use_parallel, executor) {
             let chunk = out_f.div_ceil(exec.num_workers()).max(32);
             let pin = SendConstPtr(input.as_ptr());
@@ -440,23 +450,46 @@ impl QuantizedWeightMatrix {
                 let w_chunk = unsafe {
                     std::slice::from_raw_parts(pb.get().add(o_start * row_bytes), rows * row_bytes)
                 };
-                for s in 0..seq_len {
-                    // SAFETY: `input` is read-only; output slice `out[s * out_f + o_start .. o_end]` is disjoint across workers;
-                    // `parallel_for` unconditionally joins all chunks before returning.
-                    let x_row =
-                        unsafe { std::slice::from_raw_parts(pin.get().add(s * in_f), in_f) };
-                    let out_chunk = unsafe {
-                        std::slice::from_raw_parts_mut(pout.get().add(s * out_f + o_start), rows)
-                    };
+                if seq_len == 1 {
+                    let x_row = unsafe { std::slice::from_raw_parts(pin.get(), in_f) };
+                    let out_chunk =
+                        unsafe { std::slice::from_raw_parts_mut(pout.get().add(o_start), rows) };
                     matvec_weight_chunk(fmt, w_chunk, x_row, out_chunk, row_bytes, &disp)?;
+                } else {
+                    for t_start in (0..rows).step_by(tile_rows) {
+                        let t_end = (t_start + tile_rows).min(rows);
+                        let t_rows = t_end - t_start;
+                        let w_tile = &w_chunk[t_start * row_bytes..t_end * row_bytes];
+                        for s in 0..seq_len {
+                            // SAFETY: `input` is read-only; output slice `out[s * out_f + o_start + t_start .. + t_rows]`
+                            // is disjoint across workers; `parallel_for` joins all chunks before returning.
+                            let x_row = unsafe {
+                                std::slice::from_raw_parts(pin.get().add(s * in_f), in_f)
+                            };
+                            let out_tile = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    pout.get().add(s * out_f + o_start + t_start),
+                                    t_rows,
+                                )
+                            };
+                            matvec_weight_chunk(fmt, w_tile, x_row, out_tile, row_bytes, &disp)?;
+                        }
+                    }
                 }
                 Ok(())
             })
+        } else if seq_len == 1 {
+            matvec_weight_chunk(fmt, all_bytes, input, out, row_bytes, dispatcher)
         } else {
-            for s in 0..seq_len {
-                let x_row = &input[s * in_f..(s + 1) * in_f];
-                let out_row = &mut out[s * out_f..(s + 1) * out_f];
-                matvec_weight_chunk(fmt, all_bytes, x_row, out_row, row_bytes, dispatcher)?;
+            for t_start in (0..out_f).step_by(tile_rows) {
+                let t_end = (t_start + tile_rows).min(out_f);
+                let t_rows = t_end - t_start;
+                let w_tile = &all_bytes[t_start * row_bytes..t_end * row_bytes];
+                for s in 0..seq_len {
+                    let x_row = &input[s * in_f..(s + 1) * in_f];
+                    let out_tile = &mut out[s * out_f + t_start..s * out_f + t_start + t_rows];
+                    matvec_weight_chunk(fmt, w_tile, x_row, out_tile, row_bytes, dispatcher)?;
+                }
             }
             Ok(())
         }
