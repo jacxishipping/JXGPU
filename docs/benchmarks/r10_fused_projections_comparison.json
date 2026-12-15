@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_utc": "2026-12-15T23:26:58Z",
+  "generated_utc": "2026-12-15T23:43:23Z",
   "environment": {
     "os": "Windows 2025Server (10.0.26100)",
     "architecture": "AMD64",
@@ -11,7 +11,7 @@
   },
   "host": {
     "architecture": "x86_64",
-    "available_host_ram_bytes": 13383979008,
+    "available_host_ram_bytes": 13692727296,
     "best_simd": "Avx512",
     "cpu_model": "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz",
     "default_device": {
@@ -38,7 +38,7 @@
       "kind": "VirtualCpuCompute",
       "max_threads": 8,
       "memory_backing": "HostSystemRam",
-      "memory_budget_bytes": 10037984256,
+      "memory_budget_bytes": 10269545472,
       "numa_nodes": 1,
       "opencl_compatible": false,
       "physical_gpu_required": false
@@ -76,20 +76,20 @@
       "measured_iterations": 3,
       "selected_isa": "Avx512",
       "jxvgpu": {
-        "load_time_ms": 19.17,
-        "ttft_ms": 6.93,
-        "prefill_tokens_per_sec": 733.91,
-        "decode_tokens_per_sec": 755.72,
+        "load_time_ms": 18.34,
+        "ttft_ms": 6.16,
+        "prefill_tokens_per_sec": 812.24,
+        "decode_tokens_per_sec": 928.42,
         "resident_weight_bytes": 25944192,
         "kv_cache_bytes": 1769472,
         "generated_text_preview": ", there was a little girl named Lily. She loved to play outside in the sunshine. One day,"
       },
       "llamacpp": {
         "binary": "C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\1490cc8e-9384-4978-a420-a57621129de9\\scratch\\llamacpp\\llama-completion.exe",
-        "load_time_ms": 61.85333333333333,
-        "ttft_ms": 23.41333333333333,
-        "prefill_tokens_per_sec": 1752.3133333333333,
-        "decode_tokens_per_sec": 715.7233333333334,
+        "load_time_ms": 70.1,
+        "ttft_ms": 1.8499999999999999,
+        "prefill_tokens_per_sec": 2714.63,
+        "decode_tokens_per_sec": 1195.17,
         "generated_text_preview": ", there was a little girl named Lily. She loved to play outside in the sunshine. One day,"
       },
       "parity": {
@@ -99,34 +99,34 @@
       "batch_scaling": [
         {
           "batch_size": 1,
-          "total_ms": 30.57,
-          "ms_per_req": 30.57,
-          "aggregate_decode_tok_per_sec": 752.34,
+          "total_ms": 35.75,
+          "ms_per_req": 35.75,
+          "aggregate_decode_tok_per_sec": 643.4,
           "speedup_vs_b1": 1.0,
           "exact_parity_vs_b1": true
         },
         {
           "batch_size": 2,
-          "total_ms": 50.99,
-          "ms_per_req": 25.5,
-          "aggregate_decode_tok_per_sec": 902.11,
-          "speedup_vs_b1": 1.199,
+          "total_ms": 51.16,
+          "ms_per_req": 25.58,
+          "aggregate_decode_tok_per_sec": 899.06,
+          "speedup_vs_b1": 1.397,
           "exact_parity_vs_b1": true
         },
         {
           "batch_size": 4,
-          "total_ms": 84.94,
-          "ms_per_req": 21.23,
-          "aggregate_decode_tok_per_sec": 1083.16,
-          "speedup_vs_b1": 1.44,
+          "total_ms": 94.11,
+          "ms_per_req": 23.53,
+          "aggregate_decode_tok_per_sec": 977.6,
+          "speedup_vs_b1": 1.519,
           "exact_parity_vs_b1": false
         },
         {
           "batch_size": 8,
-          "total_ms": 153.26,
-          "ms_per_req": 19.16,
-          "aggregate_decode_tok_per_sec": 1200.59,
-          "speedup_vs_b1": 1.596,
+          "total_ms": 144.61,
+          "ms_per_req": 18.08,
+          "aggregate_decode_tok_per_sec": 1272.41,
+          "speedup_vs_b1": 1.978,
           "exact_parity_vs_b1": false
         }
       ]
@@ -145,57 +145,57 @@
       "measured_iterations": 3,
       "selected_isa": "Avx512",
       "jxvgpu": {
-        "load_time_ms": 194.69,
-        "ttft_ms": 122.29,
-        "prefill_tokens_per_sec": 32.72,
-        "decode_tokens_per_sec": 31.09,
+        "load_time_ms": 212.11,
+        "ttft_ms": 121.47,
+        "prefill_tokens_per_sec": 32.94,
+        "decode_tokens_per_sec": 35.12,
         "resident_weight_bytes": 485452288,
         "kv_cache_bytes": 6291456,
-        "generated_text_preview": ", there was a young man named John who was very good at math. He loved to solve puzzles and problems that required"
+        "generated_text_preview": ", there was a young man named John who lived in a small village. He was very curious about the world around him"
       },
       "llamacpp": {
         "binary": "C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\1490cc8e-9384-4978-a420-a57621129de9\\scratch\\llamacpp\\llama-completion.exe",
-        "load_time_ms": 524.68,
-        "ttft_ms": 144.69,
-        "prefill_tokens_per_sec": 61.02,
-        "decode_tokens_per_sec": 33.64333333333333,
+        "load_time_ms": 462.62333333333333,
+        "ttft_ms": 43.01,
+        "prefill_tokens_per_sec": 93.13,
+        "decode_tokens_per_sec": 40.79333333333334,
         "generated_text_preview": ", there was a young man named John who lived in a small village. He was very curious about the world around him"
       },
       "parity": {
         "tokenizer_token_id_exact_match": true,
-        "greedy_text_exact_match": false
+        "greedy_text_exact_match": true
       },
       "batch_scaling": [
         {
           "batch_size": 1,
-          "total_ms": 1053.13,
-          "ms_per_req": 1053.13,
-          "aggregate_decode_tok_per_sec": 21.84,
+          "total_ms": 678.12,
+          "ms_per_req": 678.12,
+          "aggregate_decode_tok_per_sec": 33.92,
           "speedup_vs_b1": 1.0,
           "exact_parity_vs_b1": true
         },
         {
           "batch_size": 2,
-          "total_ms": 1246.44,
-          "ms_per_req": 623.22,
-          "aggregate_decode_tok_per_sec": 36.91,
-          "speedup_vs_b1": 1.69,
-          "exact_parity_vs_b1": false
+          "total_ms": 1281.58,
+          "ms_per_req": 640.79,
+          "aggregate_decode_tok_per_sec": 35.89,
+          "speedup_vs_b1": 1.058,
+          "exact_parity_vs_b1": true
         },
         {
           "batch_size": 4,
-          "total_ms": 1670.94,
-          "ms_per_req": 417.73,
-          "aggregate_decode_tok_per_sec": 55.06,
-          "speedup_vs_b1": 2.521,
+          "total_ms": 1628.73,
+          "ms_per_req": 407.18,
+          "aggregate_decode_tok_per_sec": 56.49,
+          "speedup_vs_b1": 1.665,
           "exact_parity_vs_b1": false
         },
         {
           "batch_size": 8,
-          "total_ms": 3167.58,
-          "ms_per_req": 395.95,
-          "aggregate_decode_tok_per_sec": 58.09,
-          "speedup_vs_b1": 2.66,
+          "total_ms": 2556.74,
+          "ms_per_req": 319.59,
+          "aggregate_decode_tok_per_sec": 71.97,
+          "speedup_vs_b1": 2.122,
           "exact_parity_vs_b1": false
         }
       ]
@@ -214,20 +214,20 @@
       "measured_iterations": 3,
       "selected_isa": "Avx512",
       "jxvgpu": {
-        "load_time_ms": 77.97,
-        "ttft_ms": 212.88,
-        "prefill_tokens_per_sec": 23.51,
-        "decode_tokens_per_sec": 20.17,
+        "load_time_ms": 68.88,
+        "ttft_ms": 205.99,
+        "prefill_tokens_per_sec": 24.29,
+        "decode_tokens_per_sec": 25.36,
         "resident_weight_bytes": 635990016,
         "kv_cache_bytes": 11534336,
         "generated_text_preview": ", there was a young girl named Lily. Lily was a kind and gentle girl who loved to play with her"
       },
       "llamacpp": {
         "binary": "C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\1490cc8e-9384-4978-a420-a57621129de9\\scratch\\llamacpp\\llama-completion.exe",
-        "load_time_ms": 682.2666666666667,
-        "ttft_ms": 84.45666666666666,
-        "prefill_tokens_per_sec": 62.239999999999995,
-        "decode_tokens_per_sec": 28.88,
+        "load_time_ms": 622.5600000000001,
+        "ttft_ms": 65.09,
+        "prefill_tokens_per_sec": 77.20666666666666,
+        "decode_tokens_per_sec": 32.67333333333333,
         "generated_text_preview": ", there was a young girl named Lily. Lily was a kind and gentle girl who loved to play with her"
       },
       "parity": {
@@ -237,35 +237,35 @@
       "batch_scaling": [
         {
           "batch_size": 1,
-          "total_ms": 1225.77,
-          "ms_per_req": 1225.77,
-          "aggregate_decode_tok_per_sec": 18.76,
+          "total_ms": 998.03,
+          "ms_per_req": 998.03,
+          "aggregate_decode_tok_per_sec": 23.05,
           "speedup_vs_b1": 1.0,
           "exact_parity_vs_b1": true
         },
         {
           "batch_size": 2,
-          "total_ms": 1929.87,
-          "ms_per_req": 964.93,
-          "aggregate_decode_tok_per_sec": 23.84,
-          "speedup_vs_b1": 1.27,
-          "exact_parity_vs_b1": true
+          "total_ms": 1900.71,
+          "ms_per_req": 950.35,
+          "aggregate_decode_tok_per_sec": 24.2,
+          "speedup_vs_b1": 1.05,
+          "exact_parity_vs_b1": false
         },
         {
           "batch_size": 4,
-          "total_ms": 2803.68,
-          "ms_per_req": 700.92,
-          "aggregate_decode_tok_per_sec": 32.81,
-          "speedup_vs_b1": 1.749,
-          "exact_parity_vs_b1": true
+          "total_ms": 2615.28,
+          "ms_per_req": 653.82,
+          "aggregate_decode_tok_per_sec": 35.18,
+          "speedup_vs_b1": 1.526,
+          "exact_parity_vs_b1": false
         },
         {
           "batch_size": 8,
-          "total_ms": 4986.4,
-          "ms_per_req": 623.3,
-          "aggregate_decode_tok_per_sec": 36.9,
-          "speedup_vs_b1": 1.967,
-          "exact_parity_vs_b1": true
+          "total_ms": 4375.77,
+          "ms_per_req": 546.97,
+          "aggregate_decode_tok_per_sec": 42.05,
+          "speedup_vs_b1": 1.825,
+          "exact_parity_vs_b1": false
         }
       ]
     },
@@ -283,20 +283,20 @@
       "measured_iterations": 3,
       "selected_isa": "Avx512",
       "jxvgpu": {
-        "load_time_ms": 334.17,
-        "ttft_ms": 636.25,
-        "prefill_tokens_per_sec": 7.86,
-        "decode_tokens_per_sec": 6.79,
+        "load_time_ms": 291.59,
+        "ttft_ms": 611.85,
+        "prefill_tokens_per_sec": 8.18,
+        "decode_tokens_per_sec": 8.71,
         "resident_weight_bytes": 1914071040,
         "kv_cache_bytes": 58720256,
         "generated_text_preview": ", in a small village nestled in the rolling hills of the countryside, there lived a young girl named Sophia. Sophia was"
       },
       "llamacpp": {
         "binary": "C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\1490cc8e-9384-4978-a420-a57621129de9\\scratch\\llamacpp\\llama-completion.exe",
-        "load_time_ms": 2050.3133333333335,
-        "ttft_ms": 215.14666666666668,
-        "prefill_tokens_per_sec": 23.426666666666666,
-        "decode_tokens_per_sec": 9.626666666666667,
+        "load_time_ms": 2091.58,
+        "ttft_ms": 269.02,
+        "prefill_tokens_per_sec": 20.323333333333334,
+        "decode_tokens_per_sec": 9.83,
         "generated_text_preview": ", in a small village nestled in the rolling hills of the countryside, there lived a young girl named Sophia. Sophia was"
       },
       "parity": {
@@ -306,35 +306,35 @@
       "batch_scaling": [
         {
           "batch_size": 1,
-          "total_ms": 3577.66,
-          "ms_per_req": 3577.66,
-          "aggregate_decode_tok_per_sec": 6.43,
+          "total_ms": 2884.36,
+          "ms_per_req": 2884.36,
+          "aggregate_decode_tok_per_sec": 7.97,
           "speedup_vs_b1": 1.0,
           "exact_parity_vs_b1": true
         },
         {
           "batch_size": 2,
-          "total_ms": 6436.31,
-          "ms_per_req": 3218.15,
-          "aggregate_decode_tok_per_sec": 7.15,
-          "speedup_vs_b1": 1.112,
+          "total_ms": 5502.91,
+          "ms_per_req": 2751.46,
+          "aggregate_decode_tok_per_sec": 8.36,
+          "speedup_vs_b1": 1.048,
           "exact_parity_vs_b1": true
         },
         {
           "batch_size": 4,
-          "total_ms": 8489.36,
-          "ms_per_req": 2122.34,
-          "aggregate_decode_tok_per_sec": 10.84,
-          "speedup_vs_b1": 1.686,
-          "exact_parity_vs_b1": false
+          "total_ms": 7636.96,
+          "ms_per_req": 1909.24,
+          "aggregate_decode_tok_per_sec": 12.05,
+          "speedup_vs_b1": 1.511,
+          "exact_parity_vs_b1": true
         },
         {
           "batch_size": 8,
-          "total_ms": 12953.49,
-          "ms_per_req": 1619.19,
-          "aggregate_decode_tok_per_sec": 14.2,
-          "speedup_vs_b1": 2.21,
-          "exact_parity_vs_b1": false
+          "total_ms": 14185.43,
+          "ms_per_req": 1773.18,
+          "aggregate_decode_tok_per_sec": 12.97,
+          "speedup_vs_b1": 1.627,
+          "exact_parity_vs_b1": true
         }
       ]
     }

@@ -1,30 +1,33 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-15  
-**Current Phase:** **Phases R6–R10 Hardware-Validated** (`perf/r7-5-fused-projections-and-simd-attention` ahead of `v0.2.0-rc.6`: fused single-barrier QKV/SwiGLU, zero-alloc logits buffer, parallel long-context GQA — `0.70×–1.06×` of `llama.cpp b13269` across all 4 models)
+**Current Phase:** **Phases R6–R10 Hardware-Validated** (`perf/r7-5-fused-projections-and-simd-attention` ahead of `v0.2.0-rc.6`: zero-`hadd` 1-row AVX2 `ActQ8_0` kernels + fused single-barrier QKV/SwiGLU + zero-alloc logits + parallel long-context GQA — `0.78×–0.89×` of `llama.cpp b13269` at 4T & `0.90×–0.91×` at 1T with 4/4 EXACT parity)
 
 ---
 
-## Session 11 Report — Fused Single-Barrier QKV/SwiGLU, Zero-Alloc Logits & Parallel Long-Context GQA (2026-12-15)
+## Session 11 Report — Zero-`hadd` 1-Row AVX2 `ActQ8_0` Kernels, Fused QKV/SwiGLU, Zero-Alloc Logits & Parallel GQA (2026-12-15)
 
 ### 1. Completed Milestones (`perf/r7-5-fused-projections-and-simd-attention`)
-- **Fused Single-Barrier QKV (`QuantizedWeightMatrix::linear_forward_triple_vec`):** Quantizes `attn_norm` activations once into `ActQ8_0` and runs `[0 .. q_rows + k_rows + v_rows)` inside a single `parallel_for` barrier (removing 2 quantizations + 2 thread barriers per layer). Verified bit-for-bit against sequential projections (`fused_triple_qkv_and_swiglu_match_sequential_bit_for_bit`).
+- **Zero-`hadd`, Strictly-Linear 1-Row AVX2 `ActQ8_0` Kernels (`cpp/kernels/kernels_avx2.cpp`):**
+  - Profiled `TinyLlama-1.1B` and `Llama-3.2-3B` against `llama-bench` (`ggml-cpu-skylakex.dll`), isolating Port-5 `vphaddd` throughput limits and 2-row DRAM striding penalties.
+  - Upgraded all five AVX2 `ActQ8_0` GEMV kernels (`Q4_0`, `Q8_0`, `Q5_0`, `Q4_K`, `Q6_K`) to 1-row strictly-linear streaming with hoisted per-block `d_x` / pre-folded bias arrays, direct 2-accumulator 256-bit FP32 FMAs (zero `vphaddd`), and tuned T0 prefetching (`Q4_0`: `6.43 → 7.78 GB/s` 1T / `16.95 → 19.42–20.44 GB/s` 4T; `Q6_K`: `5.35 → 7.94 GB/s` 1T / `16.36 → 23.93 GB/s` 4T).
+- **Fused Single-Barrier QKV (`QuantizedWeightMatrix::linear_forward_triple_vec`):** Quantizes `attn_norm` activations once into `ActQ8_0` and runs `[0 .. q_rows + k_rows + v_rows)` inside a single `parallel_for` barrier (removing 2 quantizations + 2 thread barriers per layer). Verified bit-for-bit (`fused_triple_qkv_and_swiglu_match_sequential_bit_for_bit`).
 - **Fused Single-Barrier SwiGLU (`QuantizedWeightMatrix::linear_forward_swiglu_vec`):** Quantizes `ffn_norm` activations once and computes `gate`, `up`, and in-place `silu(gate) * up` inside a single `parallel_for` barrier while hot in L1d cache. Verified bit-for-bit.
 - **Zero-Alloc & Parallel Long-Context GQA (`grouped_query_attention_f32_parallel`):** Stack-allocated `scores`/`probs` (`<= 1024` tokens) with 4-way unrolled dot products, automatic multi-head parallelization above `131,072` work units, and explicit bounds validation before `unsafe` pointer slicing. Verified bit-for-bit at 128 and 1050 context tokens (`parallel_gqa_matches_sequential_bit_for_bit`).
 - **Zero-Per-Token-Allocation Logits (`TransformerModel::forward_tokens_into_logits`):** Reuses one pre-allocated logits `Vec<f32>` across all decode steps, eliminating 513–608 KiB/token OS page faults on `128K–152K`-vocab models.
 - **Measured 4-Model Speedups vs `v0.2.0-rc.6` (`docs/benchmarks/r10_fused_projections_comparison.{json,md}`, 4T vs `llama.cpp b13269`):**
-  - `stories15M-q8_0.gguf`: `437.6 → 755.7 tok/s` (**`+72.7%`**, **`1.06×` faster than `llama.cpp b13269`**, `B=8: 1200.6 agg tok/s`, EXACT parity).
-  - `qwen2.5-0.5b-instruct-q4_k_m.gguf`: `26.7 → 31.1 tok/s` (**`+16.5%`**, **`0.92×` of `llama.cpp`**, `B=8: 58.1 agg tok/s`).
-  - `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`: `18.4 → 20.2 tok/s` (**`+9.8%`**, **`0.70×` of `llama.cpp`**, `B=8: 36.9 agg tok/s` [`+22%`], EXACT parity across `B=1..8`; steady `20.13 tok/s` across 128-token long context).
-  - `Llama-3.2-3B-Instruct-Q4_0.gguf`: `6.0 → 6.8 tok/s` (**`+13.3%`**, **`0.71×` of `llama.cpp`**, `B=8: 14.2 agg tok/s` [`+42%`], EXACT single-request parity).
+  - `stories15M-q8_0.gguf`: `437.6 → 928.4 tok/s` (**`+112.1%`**, `0.78×` `llama.cpp`, `B=8: 1272.4 agg tok/s`, **EXACT** parity).
+  - `qwen2.5-0.5b-instruct-q4_k_m.gguf`: `26.7 → 35.1 tok/s` (**`+31.5%`**, **`0.86×` `llama.cpp`**, `B=8: 72.0 agg tok/s`, **EXACT** parity).
+  - `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`: `18.4 → 25.4 tok/s` (**`+38.0%`**, **`0.78×` `llama.cpp`**, `11.19` vs `12.34 tok/s` = **`0.91×` @ 1T**, `B=8: 42.0 agg tok/s`, **EXACT** parity).
+  - `Llama-3.2-3B-Instruct-Q4_0.gguf`: `6.0 → 8.7 tok/s` (**`+45.0%`**, **`0.89×` `llama.cpp`**, `3.48` vs `3.87 tok/s` = **`0.90×` @ 1T**, `B=8: 13.0 agg tok/s`, **EXACT** single & `B=1..8` parity).
 
 ### 2. Tests Executed in Session 11
 | Suite | Command | Result |
 | --- | --- | --- |
+| Standalone C++20 ABI `0.9.0` Suite (`/W4 /WX`) | `cmake --build build-cpp && ctest --test-dir build-cpp --output-on-failure` | PASS (1/1, 0 warnings, all 5 zero-`hadd` kernels verified) |
 | Rust Formatting & Strict Clippy | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) |
 | Full Rust Workspace Suite (15 crates, +2 bit-for-bit parity tests) | `cargo test --workspace` | PASS (18/18 `jxvgpu-ai` + all workspace tests & doctests) |
-| Reproducible 4-Model R10 Comparison | `benchmarks/run_r10_comparison.py` vs `llama.cpp b13269` | PASS (`docs/benchmarks/r10_fused_projections_comparison.{json,md}`) |
-| Long-Context Parallel GQA Check (`128` tok) | `jxvgpu.exe infer` on `TinyLlama-1.1B` (`pos >= 64` active) | PASS (`20.13 tok/s`, seamless transition past `pos=64`) |
+| Reproducible 4-Model R10 Comparison | `benchmarks/run_r10_comparison.py` vs `llama.cpp b13269` | PASS (4/4 EXACT tok-ID & greedy parity, `docs/benchmarks/r10_fused_projections_comparison.{json,md}`) |
 | C++20 RAII SDK + Python 3 SDK Live GGUF | `test_cpp_sdk.exe` (3 models) & `test_jxvgpu.py` (2 models) | PASS (5/5) |
 
 ---
