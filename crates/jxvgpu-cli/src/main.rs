@@ -143,6 +143,12 @@ enum BenchmarkCommands {
         #[arg(long, default_value_t = 1_048_576)]
         elements: usize,
     },
+    /// Benchmark FP32 LayerNorm, RMSNorm, Softmax, and GELU (Scalar 1T vs SIMD 1T)
+    Norm {
+        /// Number of f32 elements (default: 262,144)
+        #[arg(long, default_value_t = 262_144)]
+        elements: usize,
+    },
     /// Benchmark dense FP32 matrix multiplication (Scalar 1T vs AVX2 1T vs AVX-512 1T vs Parallel)
     Matmul {
         /// Square matrix dimension M=K=N (default: 256)
@@ -550,6 +556,20 @@ fn run(cli: Cli) -> Result<bool, String> {
                 }
                 Ok(true)
             }
+            Some(BenchmarkCommands::Norm { elements }) => {
+                let report = runtime
+                    .benchmark_normalization(elements)
+                    .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_benchmark_report(&report);
+                }
+                Ok(true)
+            }
             Some(BenchmarkCommands::Matmul { dim }) => {
                 let report = runtime.benchmark_matmul(dim).map_err(|e| e.to_string())?;
                 if cli.json {
@@ -599,6 +619,9 @@ fn run(cli: Cli) -> Result<bool, String> {
                 let mut vec_rep = runtime
                     .benchmark_vector(1_048_576)
                     .map_err(|e| e.to_string())?;
+                let norm_rep = runtime
+                    .benchmark_normalization(262_144)
+                    .map_err(|e| e.to_string())?;
                 let mat_rep = runtime.benchmark_matmul(256).map_err(|e| e.to_string())?;
                 let ten_rep = runtime
                     .benchmark_tensor(2, 128, 256)
@@ -606,6 +629,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 let ai_rep = runtime
                     .benchmark_ai(2, 256, 16, 8)
                     .map_err(|e| e.to_string())?;
+                vec_rep.cases.extend(norm_rep.cases);
                 vec_rep.cases.extend(mat_rep.cases);
                 vec_rep.cases.extend(ten_rep.cases);
                 vec_rep.cases.extend(ai_rep.cases);

@@ -1,5 +1,5 @@
 use jxvgpu_core::{JxError, JxResult};
-use jxvgpu_kernels::softmax_f32;
+use jxvgpu_kernels::SimdDispatcher;
 
 use crate::model_memory::{ModelMemoryManager, TrackedKvBuffer};
 
@@ -290,6 +290,7 @@ impl KvCache {
 /// Computes causal Grouped-Query Attention (GQA) over cached keys and values.
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_query_attention_f32(
+    dispatcher: &SimdDispatcher,
     q: &[f32],
     k_cache: &[f32],
     v_cache: &[f32],
@@ -326,7 +327,7 @@ pub fn grouped_query_attention_f32(
                 *score_slot = dot * scale;
             }
 
-            softmax_f32(&scores[..valid_kv_len], &mut probs[..valid_kv_len])?;
+            dispatcher.dispatch_softmax(&scores[..valid_kv_len], &mut probs[..valid_kv_len])?;
 
             let out_base = (sq * num_q_heads + qh) * head_dim;
             let out_vec = &mut out[out_base..out_base + head_dim];

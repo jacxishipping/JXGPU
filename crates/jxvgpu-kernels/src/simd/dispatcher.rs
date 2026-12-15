@@ -172,6 +172,44 @@ impl SimdDispatcher {
         }
     }
 
+    pub fn dispatch_layer_norm(
+        &self,
+        input: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        match self.selected_isa {
+            SimdTier::Avx512 => {
+                CppKernelBridge::layer_norm_f32_avx512(input, weight, bias, out, eps)
+            }
+            SimdTier::Avx2Fma => {
+                CppKernelBridge::layer_norm_f32_avx2(input, weight, bias, out, eps)
+            }
+            SimdTier::Neon => CppKernelBridge::layer_norm_f32_neon(input, weight, bias, out, eps),
+            _ => CppKernelBridge::layer_norm_f32_scalar(input, weight, bias, out, eps),
+        }
+    }
+
+    pub fn dispatch_softmax(&self, input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        match self.selected_isa {
+            SimdTier::Avx512 => CppKernelBridge::softmax_f32_avx512(input, out),
+            SimdTier::Avx2Fma => CppKernelBridge::softmax_f32_avx2(input, out),
+            SimdTier::Neon => CppKernelBridge::softmax_f32_neon(input, out),
+            _ => CppKernelBridge::softmax_f32_scalar(input, out),
+        }
+    }
+
+    pub fn dispatch_gelu(&self, input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        match self.selected_isa {
+            SimdTier::Avx512 => CppKernelBridge::gelu_f32_avx512(input, out),
+            SimdTier::Avx2Fma => CppKernelBridge::gelu_f32_avx2(input, out),
+            SimdTier::Neon => CppKernelBridge::gelu_f32_neon(input, out),
+            _ => CppKernelBridge::gelu_f32_scalar(input, out),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_matmul_rows(
         &self,

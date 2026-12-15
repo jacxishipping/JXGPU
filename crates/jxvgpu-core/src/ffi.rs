@@ -172,6 +172,19 @@ extern "C" {
     fn jxvgpu_kernel_rms_norm_f32_avx512(input: *const f32, weight: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
     fn jxvgpu_kernel_rms_norm_f32_neon(input: *const f32, weight: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
 
+    // LayerNorm, Softmax & GELU
+    fn jxvgpu_kernel_layer_norm_f32_scalar(input: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+    fn jxvgpu_kernel_layer_norm_f32_avx2(input: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+    fn jxvgpu_kernel_layer_norm_f32_avx512(input: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+    fn jxvgpu_kernel_layer_norm_f32_neon(input: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, len: usize, eps: f32) -> i32;
+    fn jxvgpu_kernel_softmax_f32_scalar(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_softmax_f32_avx2(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_softmax_f32_avx512(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_softmax_f32_neon(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_gelu_f32_scalar(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_gelu_f32_avx2(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_gelu_f32_avx512(input: *const f32, out: *mut f32, len: usize) -> i32;
+    fn jxvgpu_kernel_gelu_f32_neon(input: *const f32, out: *mut f32, len: usize) -> i32;
     // ARM NEON kernels
     fn jxvgpu_kernel_vec_add_f32_neon(a: *const f32, b: *const f32, out: *mut f32, len: usize) -> i32;
     fn jxvgpu_kernel_vec_mul_f32_neon(a: *const f32, b: *const f32, out: *mut f32, len: usize) -> i32;
@@ -782,6 +795,156 @@ impl CppKernelBridge {
         map_status(st, "jxvgpu_kernel_rms_norm_f32_neon")
     }
 
+    // --- LayerNorm, Softmax & GELU wrappers ---
+
+    pub fn layer_norm_f32_scalar(
+        input: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        Self::check_layer_norm_len(input.len(), weight.len(), bias.map(<[f32]>::len), out.len(), "layer_norm_f32_scalar")?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+        let st = unsafe { jxvgpu_kernel_layer_norm_f32_scalar(input.as_ptr(), weight.as_ptr(), bias_ptr, out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_layer_norm_f32_scalar")
+    }
+
+    pub fn layer_norm_f32_avx2(
+        input: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        Self::check_layer_norm_len(input.len(), weight.len(), bias.map(<[f32]>::len), out.len(), "layer_norm_f32_avx2")?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+        let st = unsafe { jxvgpu_kernel_layer_norm_f32_avx2(input.as_ptr(), weight.as_ptr(), bias_ptr, out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_layer_norm_f32_avx2")
+    }
+
+    pub fn layer_norm_f32_avx512(
+        input: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        Self::check_layer_norm_len(input.len(), weight.len(), bias.map(<[f32]>::len), out.len(), "layer_norm_f32_avx512")?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+        let st = unsafe { jxvgpu_kernel_layer_norm_f32_avx512(input.as_ptr(), weight.as_ptr(), bias_ptr, out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_layer_norm_f32_avx512")
+    }
+
+    pub fn layer_norm_f32_neon(
+        input: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        Self::check_layer_norm_len(input.len(), weight.len(), bias.map(<[f32]>::len), out.len(), "layer_norm_f32_neon")?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+        let st = unsafe { jxvgpu_kernel_layer_norm_f32_neon(input.as_ptr(), weight.as_ptr(), bias_ptr, out.as_mut_ptr(), input.len(), eps) };
+        map_status(st, "jxvgpu_kernel_layer_norm_f32_neon")
+    }
+
+    pub fn softmax_f32_scalar(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in softmax_f32_scalar: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_softmax_f32_scalar(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_softmax_f32_scalar")
+    }
+
+    pub fn softmax_f32_avx2(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in softmax_f32_avx2: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_softmax_f32_avx2(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_softmax_f32_avx2")
+    }
+
+    pub fn softmax_f32_avx512(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in softmax_f32_avx512: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_softmax_f32_avx512(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_softmax_f32_avx512")
+    }
+
+    pub fn softmax_f32_neon(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in softmax_f32_neon: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_softmax_f32_neon(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_softmax_f32_neon")
+    }
+
+    pub fn gelu_f32_scalar(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in gelu_f32_scalar: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_gelu_f32_scalar(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_gelu_f32_scalar")
+    }
+
+    pub fn gelu_f32_avx2(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in gelu_f32_avx2: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_gelu_f32_avx2(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_gelu_f32_avx2")
+    }
+
+    pub fn gelu_f32_avx512(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in gelu_f32_avx512: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_gelu_f32_avx512(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_gelu_f32_avx512")
+    }
+
+    pub fn gelu_f32_neon(input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        if input.len() != out.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in gelu_f32_neon: input={}, out={}",
+                input.len(), out.len()
+            )));
+        }
+        let st = unsafe { jxvgpu_kernel_gelu_f32_neon(input.as_ptr(), out.as_mut_ptr(), input.len()) };
+        map_status(st, "jxvgpu_kernel_gelu_f32_neon")
+    }
     // --- Multi-row GEMV wrappers (F32, F16, Q8_0, Q4_0) ---
 
     pub fn matvec_f32_scalar(w: &[f32], x: &[f32], out: &mut [f32]) -> JxResult<()> {
@@ -1068,6 +1231,20 @@ impl CppKernelBridge {
         Ok(())
     }
 
+    fn check_layer_norm_len(
+        len: usize,
+        weight: usize,
+        bias: Option<usize>,
+        out: usize,
+        name: &str,
+    ) -> JxResult<()> {
+        if weight != len || out != len || bias.is_some_and(|b| b != len) {
+            return Err(JxError::InvalidArgument(format!(
+                "slice length mismatch in {name}: input={len}, weight={weight}, bias={bias:?}, out={out}"
+            )));
+        }
+        Ok(())
+    }
     fn check_matmul_rows(
         a: &[f32],
         b: &[f32],
@@ -1219,5 +1396,65 @@ mod tests {
             CppKernelBridge::dot_f32_scalar(&a, &b),
             Err(JxError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn layer_norm_softmax_gelu_simd_match_scalar() {
+        let n = 259; // non-multiple of 8/16 to exercise scalar tails
+        let input: Vec<f32> = (0..n).map(|i| (i as f32 - 130.0) * 0.05).collect();
+        let weight: Vec<f32> = (0..n).map(|i| 1.0 + (i % 7) as f32 * 0.1).collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i % 5) as f32 * 0.02 - 0.04).collect();
+
+        let mut ln_ref = vec![0.0f32; n];
+        CppKernelBridge::layer_norm_f32_scalar(&input, &weight, Some(&bias), &mut ln_ref, 1e-5)
+            .expect("scalar layer_norm");
+        let mut ln_no_bias = vec![0.0f32; n];
+        CppKernelBridge::layer_norm_f32_scalar(&input, &weight, None, &mut ln_no_bias, 1e-5)
+            .expect("scalar layer_norm without bias");
+        for i in 0..n {
+            assert!((ln_ref[i] - ln_no_bias[i] - bias[i]).abs() < 1e-5);
+        }
+
+        let mut sm_ref = vec![0.0f32; n];
+        CppKernelBridge::softmax_f32_scalar(&input, &mut sm_ref).expect("scalar softmax");
+        let sm_sum: f32 = sm_ref.iter().sum();
+        assert!((sm_sum - 1.0).abs() < 1e-5, "softmax sum={sm_sum}");
+
+        let mut gelu_ref = vec![0.0f32; n];
+        CppKernelBridge::gelu_f32_scalar(&input, &mut gelu_ref).expect("scalar gelu");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut ln_avx2 = vec![0.0f32; n];
+                CppKernelBridge::layer_norm_f32_avx2(&input, &weight, Some(&bias), &mut ln_avx2, 1e-5)
+                    .expect("avx2 layer_norm");
+                let mut sm_avx2 = vec![0.0f32; n];
+                CppKernelBridge::softmax_f32_avx2(&input, &mut sm_avx2).expect("avx2 softmax");
+                let mut gelu_avx2 = vec![0.0f32; n];
+                CppKernelBridge::gelu_f32_avx2(&input, &mut gelu_avx2).expect("avx2 gelu");
+                for i in 0..n {
+                    assert!((ln_ref[i] - ln_avx2[i]).abs() < 2e-4, "layer_norm avx2 mismatch at {i}: {} vs {}", ln_ref[i], ln_avx2[i]);
+                    assert!((sm_ref[i] - sm_avx2[i]).abs() < 2e-6, "softmax avx2 mismatch at {i}: {} vs {}", sm_ref[i], sm_avx2[i]);
+                    assert!((gelu_ref[i] - gelu_avx2[i]).abs() < 2e-5, "gelu avx2 mismatch at {i}: {} vs {}", gelu_ref[i], gelu_avx2[i]);
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut ln_512 = vec![0.0f32; n];
+                CppKernelBridge::layer_norm_f32_avx512(&input, &weight, Some(&bias), &mut ln_512, 1e-5)
+                    .expect("avx512 layer_norm");
+                let mut sm_512 = vec![0.0f32; n];
+                CppKernelBridge::softmax_f32_avx512(&input, &mut sm_512).expect("avx512 softmax");
+                let mut gelu_512 = vec![0.0f32; n];
+                CppKernelBridge::gelu_f32_avx512(&input, &mut gelu_512).expect("avx512 gelu");
+                for i in 0..n {
+                    assert!((ln_ref[i] - ln_512[i]).abs() < 2e-4, "layer_norm avx512 mismatch at {i}");
+                    assert!((sm_ref[i] - sm_512[i]).abs() < 2e-6, "softmax avx512 mismatch at {i}");
+                    assert!((gelu_ref[i] - gelu_512[i]).abs() < 2e-5, "gelu avx512 mismatch at {i}");
+                }
+            }
+        }
     }
 }

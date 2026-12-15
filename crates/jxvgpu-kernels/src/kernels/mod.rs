@@ -36,10 +36,10 @@ pub fn list_registered_kernels(active_isa: SimdTier) -> Vec<KernelDescriptor> {
         (4, "matmul", "matrix", &["f32"][..], true, true),
         (5, "matrix_transpose", "matrix", &["f32"][..], false, false),
         (6, "dot_product", "vector", &["f32"][..], true, true),
-        (7, "softmax", "activation", &["f32"][..], false, false),
+        (7, "softmax", "activation", &["f32"][..], true, false),
         (8, "relu", "activation", &["f32"][..], true, false),
-        (9, "gelu", "activation", &["f32"][..], false, false),
-        (10, "layer_norm", "normalization", &["f32"][..], false, false),
+        (9, "gelu", "activation", &["f32"][..], true, false),
+        (10, "layer_norm", "normalization", &["f32"][..], true, false),
         (11, "rms_norm", "normalization", &["f32"][..], true, false),
         (12, "quantize_i8", "quantization", &["f32->i8"][..], false, false),
         (13, "dequantize_i8", "quantization", &["i8->f32"][..], false, false),
@@ -127,5 +127,35 @@ impl KernelEngine {
         n: usize,
     ) -> JxResult<DispatchReceipt> {
         matrix::matmul_f32(&self.dispatcher, Some(&self.executor), a, b, c, m, k, n)
+    }
+
+    pub fn softmax_f32(&self, input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        self.dispatcher.dispatch_softmax(input, out)
+    }
+
+    pub fn gelu_f32(&self, input: &[f32], out: &mut [f32]) -> JxResult<()> {
+        self.dispatcher.dispatch_gelu(input, out)
+    }
+
+    pub fn layer_norm_f32(
+        &self,
+        input: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        self.dispatcher
+            .dispatch_layer_norm(input, weight, bias, out, eps)
+    }
+
+    pub fn rms_norm_f32(
+        &self,
+        input: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        self.dispatcher.dispatch_rms_norm(input, weight, out, eps)
     }
 }

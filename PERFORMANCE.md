@@ -86,3 +86,23 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 1. `lm_head` (`32000 x 288`, `F16`) executes via a scalar Rust `f16_to_f32` loop instead of a C++20 AVX2/AVX-512 F16C vectorized `matvec_f16_f32` kernel.
 2. Quantized `Q4_0`/`Q8_0` linear layers currently make 1 FFI call per output row and decode `f16` scales in scalar bit-ops rather than multi-row C++20 F16C GEMV kernels.
 3. Dense FP32 GEMM uses row-streaming tiling instead of register-blocked, B-packed micro-kernels.
+
+## 7. Measured Phase R3 SIMD Normalization & Activation Results (2026-12-15)
+
+- **Host:** `Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz` (4 physical / 8 logical cores, AVX-512F)
+- **Build:** `--release`, ABI `0.5.0`, Windows Server 2025 x64
+- **Command:** `cargo run --release -p jxvgpu-cli -- benchmark norm --elements 262144`
+- **Method:** `N=262,144` f32 elements, 3 warm-up iterations, 15 measured iterations, 1 thread, Scalar 1T reference vs best detected SIMD (AVX-512F).
+
+| Workload | Backend | Mean Latency (us) | Throughput (Melem/s) | Speedup vs Scalar 1T | Max Abs Error |
+| --- | --- | --- | --- | --- | --- |
+| `layer_norm_f32` | Scalar (1T Reference) | 979.7 | 267.57 | 1.00x | `0.00e0` |
+| `layer_norm_f32` | AVX-512 (1T SIMD) | 320.8 | 817.09 | **3.05x** | `1.91e-6` |
+| `rms_norm_f32` | Scalar (1T Reference) | 583.6 | 449.21 | 1.00x | `0.00e0` |
+| `rms_norm_f32` | AVX-512 (1T SIMD) | 152.5 | 1719.43 | **3.83x** | `8.34e-7` |
+| `softmax_f32` | Scalar (1T Reference) | 2683.9 | 97.67 | 1.00x | `0.00e0` |
+| `softmax_f32` | AVX-512 (1T SIMD) | 289.8 | 904.42 | **9.26x** | `1.73e-11` |
+| `gelu_f32` | Scalar (1T Reference) | 5383.9 | 48.69 | 1.00x | `0.00e0` |
+| `gelu_f32` | AVX-512 (1T SIMD) | 368.4 | 711.48 | **14.61x** | `8.94e-8` |
+
+Parallel (multi-threaded) variants of these four kernels are not yet implemented; the table measures single-threaded SIMD vs Scalar 1T.

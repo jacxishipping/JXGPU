@@ -56,6 +56,12 @@ jxvgpu_status_t jxvgpu_kernel_reduce_sum_f32_scalar(
     const float* input, size_t len, float* out_sum);
 jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_scalar(
     const float* input, const float* weight, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_layer_norm_f32_scalar(
+    const float* input, const float* weight, const float* bias, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_softmax_f32_scalar(
+    const float* input, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_gelu_f32_scalar(
+    const float* input, float* out, size_t len);
 
 /* --- AVX2 + FMA (+ F16C) Kernels (x86_64) --- */
 jxvgpu_status_t jxvgpu_kernel_vec_add_f32_avx2(
@@ -74,6 +80,12 @@ jxvgpu_status_t jxvgpu_kernel_reduce_sum_f32_avx2(
     const float* input, size_t len, float* out_sum);
 jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_avx2(
     const float* input, const float* weight, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_layer_norm_f32_avx2(
+    const float* input, const float* weight, const float* bias, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_softmax_f32_avx2(
+    const float* input, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_gelu_f32_avx2(
+    const float* input, float* out, size_t len);
 
 /* --- AVX-512F (+ F16C) Kernels (x86_64) --- */
 jxvgpu_status_t jxvgpu_kernel_vec_add_f32_avx512(
@@ -92,6 +104,12 @@ jxvgpu_status_t jxvgpu_kernel_reduce_sum_f32_avx512(
     const float* input, size_t len, float* out_sum);
 jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_avx512(
     const float* input, const float* weight, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_layer_norm_f32_avx512(
+    const float* input, const float* weight, const float* bias, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_softmax_f32_avx512(
+    const float* input, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_gelu_f32_avx512(
+    const float* input, float* out, size_t len);
 
 /* --- ARM NEON Kernels (aarch64) --- */
 jxvgpu_status_t jxvgpu_kernel_vec_add_f32_neon(
@@ -110,6 +128,12 @@ jxvgpu_status_t jxvgpu_kernel_reduce_sum_f32_neon(
     const float* input, size_t len, float* out_sum);
 jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_neon(
     const float* input, const float* weight, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_layer_norm_f32_neon(
+    const float* input, const float* weight, const float* bias, float* out, size_t len, float eps);
+jxvgpu_status_t jxvgpu_kernel_softmax_f32_neon(
+    const float* input, float* out, size_t len);
+jxvgpu_status_t jxvgpu_kernel_gelu_f32_neon(
+    const float* input, float* out, size_t len);
 
 /* --- Quantized Block Dot Products (GGML Q8_0 & Q4_0, 32 weights/block) --- */
 jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_scalar(

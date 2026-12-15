@@ -17,6 +17,30 @@ namespace {
 
 #if JXVGPU_HAS_ARM_NEON_TU
 
+inline float32x4_t expq_f32(float32x4_t x) noexcept {
+    x = vminq_f32(x, vdupq_n_f32(88.0f));
+    x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+    const float32x4_t fx = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.4426950408889634f)));
+    float32x4_t r = vfmaq_f32(x, vnegq_f32(fx), vdupq_n_f32(0.693145751953125f));
+    r = vfmaq_f32(r, vnegq_f32(fx), vdupq_n_f32(1.428606765330187e-6f));
+    float32x4_t p = vdupq_n_f32(1.0f / 5040.0f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 720.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    const int32x4_t n = vcvtnq_s32_f32(fx);
+    const int32x4_t e = vshlq_n_s32(vaddq_s32(n, vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+
+inline float32x4_t tanhq_f32(float32x4_t x) noexcept {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t e = expq_f32(vaddq_f32(x, x));
+    return vsubq_f32(one, vdivq_f32(vdupq_n_f32(2.0f), vaddq_f32(one, e)));
+}
 inline float f16_bits_to_f32_neon(uint16_t half) noexcept {
     const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
     const uint32_t exp = static_cast<uint32_t>((half >> 10) & 0x1fu);
@@ -276,6 +300,139 @@ jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_neon(
 #endif
 }
 
+jxvgpu_status_t jxvgpu_kernel_layer_norm_f32_neon(
+    const float* input,
+    const float* weight,
+    const float* bias,
+    float* out,
+    size_t len,
+    float eps
+) {
+#if JXVGPU_HAS_ARM_NEON_TU
+    if (len == 0) return JXVGPU_STATUS_OK;
+    if (input == nullptr || weight == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    try {
+        float32x4_t sum = vdupq_n_f32(0.0f);
+        size_t i = 0;
+        const size_t end4 = len & ~static_cast<size_t>(3);
+        for (; i < end4; i += 4) sum = vaddq_f32(sum, vld1q_f32(input + i));
+        double total = static_cast<double>(vaddvq_f32(sum));
+        for (; i < len; ++i) total += static_cast<double>(input[i]);
+        const float mean = static_cast<float>(total / static_cast<double>(len));
+        const float32x4_t meanv = vdupq_n_f32(mean);
+
+        float32x4_t var = vdupq_n_f32(0.0f);
+        i = 0;
+        for (; i < end4; i += 4) {
+            const float32x4_t d = vsubq_f32(vld1q_f32(input + i), meanv);
+            var = vfmaq_f32(var, d, d);
+        }
+        double var_sum = static_cast<double>(vaddvq_f32(var));
+        for (; i < len; ++i) {
+            const double d = static_cast<double>(input[i]) - static_cast<double>(mean);
+            var_sum += d * d;
+        }
+        const float inv_std =
+            1.0f / std::sqrt(static_cast<float>(var_sum / static_cast<double>(len)) + eps);
+        const float32x4_t invv = vdupq_n_f32(inv_std);
+
+        i = 0;
+        if (bias != nullptr) {
+            for (; i < end4; i += 4) {
+                const float32x4_t norm =
+                    vmulq_f32(vmulq_f32(vsubq_f32(vld1q_f32(input + i), meanv), invv), vld1q_f32(weight + i));
+                vst1q_f32(out + i, vaddq_f32(norm, vld1q_f32(bias + i)));
+            }
+            for (; i < len; ++i) out[i] = (input[i] - mean) * inv_std * weight[i] + bias[i];
+        } else {
+            for (; i < end4; i += 4) {
+                vst1q_f32(out + i,
+                    vmulq_f32(vmulq_f32(vsubq_f32(vld1q_f32(input + i), meanv), invv), vld1q_f32(weight + i)));
+            }
+            for (; i < len; ++i) out[i] = (input[i] - mean) * inv_std * weight[i];
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)input; (void)weight; (void)bias; (void)out; (void)len; (void)eps;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_softmax_f32_neon(const float* input, float* out, size_t len) {
+#if JXVGPU_HAS_ARM_NEON_TU
+    if (len == 0) return JXVGPU_STATUS_OK;
+    if (input == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    try {
+        float32x4_t maxv4 = vdupq_n_f32(-INFINITY);
+        size_t i = 0;
+        const size_t end4 = len & ~static_cast<size_t>(3);
+        for (; i < end4; i += 4) maxv4 = vmaxq_f32(maxv4, vld1q_f32(input + i));
+        float max_val = vmaxvq_f32(maxv4);
+        for (; i < len; ++i) max_val = std::max(max_val, input[i]);
+        const float32x4_t maxv = vdupq_n_f32(max_val);
+        float32x4_t sumv = vdupq_n_f32(0.0f);
+        i = 0;
+        for (; i < end4; i += 4) {
+            const float32x4_t e = expq_f32(vsubq_f32(vld1q_f32(input + i), maxv));
+            vst1q_f32(out + i, e);
+            sumv = vaddq_f32(sumv, e);
+        }
+        double total = static_cast<double>(vaddvq_f32(sumv));
+        for (; i < len; ++i) {
+            const float e = std::exp(input[i] - max_val);
+            out[i] = e;
+            total += static_cast<double>(e);
+        }
+        const float inv_sum = static_cast<float>(1.0 / total);
+        const float32x4_t invv = vdupq_n_f32(inv_sum);
+        i = 0;
+        for (; i < end4; i += 4) vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), invv));
+        for (; i < len; ++i) out[i] *= inv_sum;
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)input; (void)out; (void)len;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_gelu_f32_neon(const float* input, float* out, size_t len) {
+#if JXVGPU_HAS_ARM_NEON_TU
+    if (len == 0) return JXVGPU_STATUS_OK;
+    if (input == nullptr || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    try {
+        const float32x4_t kSqrt2OverPi = vdupq_n_f32(0.7978845608028654f);
+        const float32x4_t kCoeff = vdupq_n_f32(0.044715f);
+        const float32x4_t half = vdupq_n_f32(0.5f);
+        const float32x4_t one = vdupq_n_f32(1.0f);
+        size_t i = 0;
+        const size_t end4 = len & ~static_cast<size_t>(3);
+        for (; i < end4; i += 4) {
+            const float32x4_t x = vld1q_f32(input + i);
+            const float32x4_t x3 = vmulq_f32(vmulq_f32(x, x), x);
+            const float32x4_t inner = vmulq_f32(kSqrt2OverPi, vfmaq_f32(x, kCoeff, x3));
+            const float32x4_t y = vmulq_f32(vmulq_f32(half, x), vaddq_f32(one, tanhq_f32(inner)));
+            vst1q_f32(out + i, y);
+        }
+        for (; i < len; ++i) {
+            const float x = input[i];
+            const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+            out[i] = 0.5f * x * (1.0f + std::tanh(inner));
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)input; (void)out; (void)len;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
 jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_neon(const void* q8_blocks, const float* x, size_t num_blocks, float* out_sum) {
 #if JXVGPU_HAS_ARM_NEON_TU
     if (out_sum == nullptr) return JXVGPU_STATUS_INVALID_ARG;

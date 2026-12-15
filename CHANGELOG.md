@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- C++20 SIMD LayerNorm, Softmax, and GELU kernels for Scalar, AVX2+FMA, AVX-512F, and ARM NEON, with Rust FFI/dispatcher wrappers and tensor/attention integration.
+- `jxvgpu benchmark norm --elements N` comparing Scalar 1T vs best SIMD 1T for LayerNorm, RMSNorm, Softmax, and GELU; measured AVX-512 speedups of 3.05x, 3.83x, 9.26x, and 14.61x respectively at `N=262,144`.
+- NEON backend plus SIMD/multi-row matvec, reduction, and RMSNorm kernels (ABI `0.5.0`).
+
+### Changed
+- Tensor normalization/activation operations and GQA attention softmax now dispatch through the SIMD kernel bridge; the kernel catalog reports SIMD support for Softmax, GELU, and LayerNorm.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added — Phase 0 (Research & Architecture)

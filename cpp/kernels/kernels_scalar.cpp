@@ -232,6 +232,104 @@ jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_scalar(
     }
 }
 
+jxvgpu_status_t jxvgpu_kernel_layer_norm_f32_scalar(
+    const float* input,
+    const float* weight,
+    const float* bias,
+    float* out,
+    size_t len,
+    float eps
+) {
+    if (len == 0) {
+        return JXVGPU_STATUS_OK;
+    }
+    if (input == nullptr || weight == nullptr || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        double sum = 0.0;
+        for (size_t i = 0; i < len; ++i) {
+            sum += static_cast<double>(input[i]);
+        }
+        const float mean = static_cast<float>(sum / static_cast<double>(len));
+        double var_sum = 0.0;
+        for (size_t i = 0; i < len; ++i) {
+            const double d = static_cast<double>(input[i]) - static_cast<double>(mean);
+            var_sum += d * d;
+        }
+        const float inv_std =
+            1.0f / std::sqrt(static_cast<float>(var_sum / static_cast<double>(len)) + eps);
+        if (bias != nullptr) {
+            for (size_t i = 0; i < len; ++i) {
+                out[i] = (input[i] - mean) * inv_std * weight[i] + bias[i];
+            }
+        } else {
+            for (size_t i = 0; i < len; ++i) {
+                out[i] = (input[i] - mean) * inv_std * weight[i];
+            }
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+}
+
+jxvgpu_status_t jxvgpu_kernel_softmax_f32_scalar(
+    const float* input,
+    float* out,
+    size_t len
+) {
+    if (len == 0) {
+        return JXVGPU_STATUS_OK;
+    }
+    if (input == nullptr || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        float max_val = input[0];
+        for (size_t i = 1; i < len; ++i) {
+            max_val = std::max(max_val, input[i]);
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < len; ++i) {
+            const float e = std::exp(input[i] - max_val);
+            out[i] = e;
+            sum += static_cast<double>(e);
+        }
+        const float inv_sum = static_cast<float>(1.0 / sum);
+        for (size_t i = 0; i < len; ++i) {
+            out[i] *= inv_sum;
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+}
+
+jxvgpu_status_t jxvgpu_kernel_gelu_f32_scalar(
+    const float* input,
+    float* out,
+    size_t len
+) {
+    if (len == 0) {
+        return JXVGPU_STATUS_OK;
+    }
+    if (input == nullptr || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        constexpr float kCoeff = 0.044715f;
+        for (size_t i = 0; i < len; ++i) {
+            const float x = input[i];
+            const float inner = kSqrt2OverPi * (x + kCoeff * x * x * x);
+            out[i] = 0.5f * x * (1.0f + std::tanh(inner));
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+}
 jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_scalar(
     const void* q8_blocks,
     const float* x,

@@ -10,7 +10,7 @@ All benchmarks MUST be run in `--release` mode on an otherwise quiet host and ca
 ## 2. Running the Built-in Benchmark Suite
 
 ```bash
-# Run full suite (Vector + MatMul + Tensor + AI LLM)
+# Run full suite (Vector + Norm/Activation + MatMul + Tensor + AI LLM)
 cargo run --release -p jxvgpu-cli -- benchmark
 
 # Machine-readable JSON output for historical regression tracking
@@ -18,6 +18,7 @@ cargo run --release -p jxvgpu-cli -- benchmark --json > benchmark_results.json
 
 # Targeted workloads with custom dimensions
 cargo run --release -p jxvgpu-cli -- benchmark vector --elements 4194304
+cargo run --release -p jxvgpu-cli -- benchmark norm --elements 262144
 cargo run --release -p jxvgpu-cli -- benchmark matmul --dim 512
 cargo run --release -p jxvgpu-cli -- benchmark tensor --batch 2 --seq 128 --hidden 256
 cargo run --release -p jxvgpu-cli -- benchmark ai --layers 2 --hidden 256 --prompt-len 16 --gen-tokens 8

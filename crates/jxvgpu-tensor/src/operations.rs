@@ -1,8 +1,5 @@
 use jxvgpu_core::{JxError, JxResult};
-use jxvgpu_kernels::{
-    gelu_f32, layer_norm_f32, reduce_max_f32, reduce_mean_f32, reduce_min_f32, reduce_sum_f32,
-    relu_f32, rms_norm_f32, softmax_f32,
-};
+use jxvgpu_kernels::{reduce_max_f32, reduce_mean_f32, reduce_min_f32, reduce_sum_f32, relu_f32};
 
 use crate::dtype::DType;
 use crate::shape::Shape;
@@ -175,7 +172,7 @@ impl Tensor {
     pub fn gelu(&self) -> JxResult<Tensor> {
         let src = self.to_f32_vec()?;
         let mut out = vec![0.0f32; src.len()];
-        gelu_f32(&src, &mut out)?;
+        self.backend.kernels().gelu_f32(&src, &mut out)?;
         Tensor::from_f32(&self.backend, self.shape().clone(), &out)
     }
 
@@ -189,7 +186,9 @@ impl Tensor {
         for r in 0..rows {
             let start = r * last_dim;
             let end = start + last_dim;
-            softmax_f32(&src[start..end], &mut out[start..end])?;
+            self.backend
+                .kernels()
+                .softmax_f32(&src[start..end], &mut out[start..end])?;
         }
         Tensor::from_f32(&self.backend, self.shape().clone(), &out)
     }
@@ -210,7 +209,7 @@ impl Tensor {
         for r in 0..rows {
             let start = r * last_dim;
             let end = start + last_dim;
-            layer_norm_f32(
+            self.backend.kernels().layer_norm_f32(
                 &src[start..end],
                 weight,
                 bias,
@@ -238,7 +237,12 @@ impl Tensor {
         for r in 0..rows {
             let start = r * last_dim;
             let end = start + last_dim;
-            rms_norm_f32(&src[start..end], weight, &mut out[start..end], eps)?;
+            self.backend.kernels().rms_norm_f32(
+                &src[start..end],
+                weight,
+                &mut out[start..end],
+                eps,
+            )?;
         }
         Tensor::from_f32(&self.backend, self.shape().clone(), &out)
     }

@@ -351,6 +351,64 @@ impl JxVgpuRuntime {
         Ok(self.wrap_benchmark_report(cases))
     }
 
+    /// Runs live reproducible normalization/activation benchmarks comparing Scalar 1T vs best SIMD 1T
+    /// for LayerNorm, RMSNorm, Softmax, and GELU.
+    pub fn benchmark_normalization(&self, elements: usize) -> JxResult<BenchmarkReport> {
+        let n = elements.max(1024);
+        let warmup = 3usize;
+        let iters = 15usize;
+        let input: Vec<f32> = (0..n).map(|i| ((i % 251) as f32 - 125.0) * 0.01).collect();
+        let weight: Vec<f32> = (0..n).map(|i| 1.0 + (i % 7) as f32 * 0.01).collect();
+        let bias: Vec<f32> = (0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.01).collect();
+
+        let disp_scalar = SimdDispatcher::new(&self.host, Some(SimdTier::Scalar), 1);
+        let disp_simd = SimdDispatcher::new(&self.host, None, 1);
+        let best_isa = self.host.simd.best_tier();
+
+        let mut cases = Vec::new();
+        cases.extend(benchmark_dispatched_op(
+            "layer_norm_f32",
+            n,
+            warmup,
+            iters,
+            &disp_scalar,
+            &disp_simd,
+            best_isa,
+            |d, out| d.dispatch_layer_norm(&input, &weight, Some(&bias), out, 1e-5),
+        )?);
+        cases.extend(benchmark_dispatched_op(
+            "rms_norm_f32",
+            n,
+            warmup,
+            iters,
+            &disp_scalar,
+            &disp_simd,
+            best_isa,
+            |d, out| d.dispatch_rms_norm(&input, &weight, out, 1e-5),
+        )?);
+        cases.extend(benchmark_dispatched_op(
+            "softmax_f32",
+            n,
+            warmup,
+            iters,
+            &disp_scalar,
+            &disp_simd,
+            best_isa,
+            |d, out| d.dispatch_softmax(&input, out),
+        )?);
+        cases.extend(benchmark_dispatched_op(
+            "gelu_f32",
+            n,
+            warmup,
+            iters,
+            &disp_scalar,
+            &disp_simd,
+            best_isa,
+            |d, out| d.dispatch_gelu(&input, out),
+        )?);
+
+        Ok(self.wrap_benchmark_report(cases))
+    }
     /// Runs live reproducible matrix multiplication benchmarks comparing Scalar 1T, AVX2 1T,
     /// best SIMD 1T, and Parallel Multithreaded SIMD on `dim x dim` dense FP32 matrices.
     pub fn benchmark_matmul(&self, dim: usize) -> JxResult<BenchmarkReport> {
@@ -1086,6 +1144,75 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .zip(b.iter())
         .map(|(&x, &y)| (x - y).abs())
         .fold(0.0f32, f32::max)
+}
+
+/// Benchmarks one dispatched elementwise kernel against its Scalar 1T reference and
+/// returns one benchmark case per backend.
+#[allow(clippy::too_many_arguments)]
+fn benchmark_dispatched_op<F>(
+    workload: &str,
+    n: usize,
+    warmup: usize,
+    iters: usize,
+    disp_scalar: &SimdDispatcher,
+    disp_simd: &SimdDispatcher,
+    best_isa: SimdTier,
+    mut run: F,
+) -> JxResult<Vec<BenchmarkCaseResult>>
+where
+    F: FnMut(&SimdDispatcher, &mut [f32]) -> JxResult<()>,
+{
+    let mut ref_out = vec![0.0f32; n];
+    let mut simd_out = vec![0.0f32; n];
+
+    for _ in 0..warmup {
+        run(disp_scalar, &mut ref_out)?;
+    }
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        run(disp_scalar, &mut ref_out)?;
+    }
+    let scalar_us = (t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)).max(0.01);
+
+    for _ in 0..warmup {
+        run(disp_simd, &mut simd_out)?;
+    }
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        run(disp_simd, &mut simd_out)?;
+    }
+    let simd_us = (t1.elapsed().as_secs_f64() * 1e6 / (iters as f64)).max(0.01);
+
+    Ok(vec![
+        BenchmarkCaseResult {
+            workload: workload.to_string(),
+            backend_label: "Scalar (1T Reference)".to_string(),
+            isa: SimdTier::Scalar,
+            threads: 1,
+            dimensions: format!("N={n}"),
+            warmup_iterations: warmup,
+            measured_iterations: iters,
+            mean_latency_us: scalar_us,
+            throughput_value: n as f64 / scalar_us,
+            throughput_unit: "Melem/s".to_string(),
+            speedup_vs_scalar_1t: 1.0,
+            max_abs_error_vs_ref: 0.0,
+        },
+        BenchmarkCaseResult {
+            workload: workload.to_string(),
+            backend_label: format!("{best_isa} (1T SIMD)"),
+            isa: best_isa,
+            threads: 1,
+            dimensions: format!("N={n}"),
+            warmup_iterations: warmup,
+            measured_iterations: iters,
+            mean_latency_us: simd_us,
+            throughput_value: n as f64 / simd_us,
+            throughput_unit: "Melem/s".to_string(),
+            speedup_vs_scalar_1t: scalar_us / simd_us,
+            max_abs_error_vs_ref: max_abs_diff(&ref_out, &simd_out),
+        },
+    ])
 }
 
 #[cfg(test)]

@@ -17,6 +17,30 @@ namespace {
 
 #if JXVGPU_HAS_X86_AVX512_TU
 
+inline __m512 exp512_ps(__m512 x) noexcept {
+    x = _mm512_min_ps(x, _mm512_set1_ps(88.0f));
+    x = _mm512_max_ps(x, _mm512_set1_ps(-87.0f));
+    const __m512i ni = _mm512_cvtps_epi32(_mm512_mul_ps(x, _mm512_set1_ps(1.4426950408889634f)));
+    const __m512 n = _mm512_cvtepi32_ps(ni);
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 p = _mm512_set1_ps(1.0f / 5040.0f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 720.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    const __m512i e = _mm512_slli_epi32(_mm512_add_epi32(ni, _mm512_set1_epi32(127)), 23);
+    return _mm512_mul_ps(p, _mm512_castsi512_ps(e));
+}
+
+inline __m512 tanh512_ps(__m512 x) noexcept {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 e = exp512_ps(_mm512_add_ps(x, x));
+    return _mm512_sub_ps(one, _mm512_div_ps(_mm512_set1_ps(2.0f), _mm512_add_ps(one, e)));
+}
 inline float f16_to_f32_f16c_512(uint16_t half) noexcept {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(half))));
 }
@@ -433,6 +457,191 @@ jxvgpu_status_t jxvgpu_kernel_rms_norm_f32_avx512(
 #endif
 }
 
+jxvgpu_status_t jxvgpu_kernel_layer_norm_f32_avx512(
+    const float* input,
+    const float* weight,
+    const float* bias,
+    float* out,
+    size_t len,
+    float eps
+) {
+#if JXVGPU_HAS_X86_AVX512_TU
+    if (len == 0) {
+        return JXVGPU_STATUS_OK;
+    }
+    if (input == nullptr || weight == nullptr || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        __m512 sum0 = _mm512_setzero_ps();
+        __m512 sum1 = _mm512_setzero_ps();
+        size_t i = 0;
+        const size_t end32 = len & ~static_cast<size_t>(31);
+        for (; i < end32; i += 32) {
+            sum0 = _mm512_add_ps(sum0, _mm512_loadu_ps(input + i));
+            sum1 = _mm512_add_ps(sum1, _mm512_loadu_ps(input + i + 16));
+        }
+        double total = static_cast<double>(_mm512_reduce_add_ps(_mm512_add_ps(sum0, sum1)));
+        for (; i < len; ++i) {
+            total += static_cast<double>(input[i]);
+        }
+        const float mean = static_cast<float>(total / static_cast<double>(len));
+        const __m512 meanv = _mm512_set1_ps(mean);
+
+        __m512 var0 = _mm512_setzero_ps();
+        __m512 var1 = _mm512_setzero_ps();
+        i = 0;
+        for (; i < end32; i += 32) {
+            const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(input + i), meanv);
+            const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(input + i + 16), meanv);
+            var0 = _mm512_fmadd_ps(d0, d0, var0);
+            var1 = _mm512_fmadd_ps(d1, d1, var1);
+        }
+        double var_sum = static_cast<double>(_mm512_reduce_add_ps(_mm512_add_ps(var0, var1)));
+        for (; i < len; ++i) {
+            const double d = static_cast<double>(input[i]) - static_cast<double>(mean);
+            var_sum += d * d;
+        }
+        const float inv_std =
+            1.0f / std::sqrt(static_cast<float>(var_sum / static_cast<double>(len)) + eps);
+        const __m512 invv = _mm512_set1_ps(inv_std);
+
+        i = 0;
+        const size_t end16 = len & ~static_cast<size_t>(15);
+        if (bias != nullptr) {
+            for (; i < end16; i += 16) {
+                const __m512 vx = _mm512_loadu_ps(input + i);
+                const __m512 vw = _mm512_loadu_ps(weight + i);
+                const __m512 vb = _mm512_loadu_ps(bias + i);
+                const __m512 norm = _mm512_mul_ps(_mm512_mul_ps(_mm512_sub_ps(vx, meanv), invv), vw);
+                _mm512_storeu_ps(out + i, _mm512_add_ps(norm, vb));
+            }
+            for (; i < len; ++i) {
+                out[i] = (input[i] - mean) * inv_std * weight[i] + bias[i];
+            }
+        } else {
+            for (; i < end16; i += 16) {
+                const __m512 vx = _mm512_loadu_ps(input + i);
+                const __m512 vw = _mm512_loadu_ps(weight + i);
+                _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_sub_ps(vx, meanv), invv), vw));
+            }
+            for (; i < len; ++i) {
+                out[i] = (input[i] - mean) * inv_std * weight[i];
+            }
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)input; (void)weight; (void)bias; (void)out; (void)len; (void)eps;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_softmax_f32_avx512(
+    const float* input,
+    float* out,
+    size_t len
+) {
+#if JXVGPU_HAS_X86_AVX512_TU
+    if (len == 0) {
+        return JXVGPU_STATUS_OK;
+    }
+    if (input == nullptr || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        __m512 max0 = _mm512_set1_ps(-INFINITY);
+        __m512 max1 = _mm512_set1_ps(-INFINITY);
+        size_t i = 0;
+        const size_t end32 = len & ~static_cast<size_t>(31);
+        for (; i < end32; i += 32) {
+            max0 = _mm512_max_ps(max0, _mm512_loadu_ps(input + i));
+            max1 = _mm512_max_ps(max1, _mm512_loadu_ps(input + i + 16));
+        }
+        float max_val = _mm512_reduce_max_ps(_mm512_max_ps(max0, max1));
+        for (; i < len; ++i) {
+            max_val = std::max(max_val, input[i]);
+        }
+        const __m512 maxv = _mm512_set1_ps(max_val);
+        __m512 sum0 = _mm512_setzero_ps();
+        __m512 sum1 = _mm512_setzero_ps();
+        i = 0;
+        for (; i < end32; i += 32) {
+            const __m512 e0 = exp512_ps(_mm512_sub_ps(_mm512_loadu_ps(input + i), maxv));
+            const __m512 e1 = exp512_ps(_mm512_sub_ps(_mm512_loadu_ps(input + i + 16), maxv));
+            _mm512_storeu_ps(out + i, e0);
+            _mm512_storeu_ps(out + i + 16, e1);
+            sum0 = _mm512_add_ps(sum0, e0);
+            sum1 = _mm512_add_ps(sum1, e1);
+        }
+        double total = static_cast<double>(_mm512_reduce_add_ps(_mm512_add_ps(sum0, sum1)));
+        for (; i < len; ++i) {
+            const float e = std::exp(input[i] - max_val);
+            out[i] = e;
+            total += static_cast<double>(e);
+        }
+        const __m512 invv = _mm512_set1_ps(static_cast<float>(1.0 / total));
+        i = 0;
+        for (; i < end32; i += 32) {
+            _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_loadu_ps(out + i), invv));
+            _mm512_storeu_ps(out + i + 16, _mm512_mul_ps(_mm512_loadu_ps(out + i + 16), invv));
+        }
+        const float inv_sum = static_cast<float>(1.0 / total);
+        for (; i < len; ++i) {
+            out[i] *= inv_sum;
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)input; (void)out; (void)len;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_gelu_f32_avx512(
+    const float* input,
+    float* out,
+    size_t len
+) {
+#if JXVGPU_HAS_X86_AVX512_TU
+    if (len == 0) {
+        return JXVGPU_STATUS_OK;
+    }
+    if (input == nullptr || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const __m512 kSqrt2OverPi = _mm512_set1_ps(0.7978845608028654f);
+        const __m512 kCoeff = _mm512_set1_ps(0.044715f);
+        const __m512 half = _mm512_set1_ps(0.5f);
+        const __m512 one = _mm512_set1_ps(1.0f);
+        size_t i = 0;
+        const size_t end16 = len & ~static_cast<size_t>(15);
+        for (; i < end16; i += 16) {
+            const __m512 x = _mm512_loadu_ps(input + i);
+            const __m512 x3 = _mm512_mul_ps(_mm512_mul_ps(x, x), x);
+            const __m512 inner = _mm512_mul_ps(kSqrt2OverPi, _mm512_fmadd_ps(kCoeff, x3, x));
+            const __m512 y = _mm512_mul_ps(_mm512_mul_ps(half, x), _mm512_add_ps(one, tanh512_ps(inner)));
+            _mm512_storeu_ps(out + i, y);
+        }
+        for (; i < len; ++i) {
+            const float x = input[i];
+            const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+            out[i] = 0.5f * x * (1.0f + std::tanh(inner));
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)input; (void)out; (void)len;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
 jxvgpu_status_t jxvgpu_kernel_dot_q8_0_f32_avx512(
     const void* q8_blocks,
     const float* x,
