@@ -217,3 +217,20 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
 | `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `Q4_K`/`Q5_0`/`Q6_K` | 18.9 | **26.7** (`12.3` @ 1T) | **1.41×** | 36.8 (`10.7` @ 1T) | **0.72×** (`1.15×` @ 1T) | **EXACT** | EXACT on `"The capital of France is"` / `"2 + 2 ="`; 1-tok tie on `"Once upon a time"` | **58.4** (`2.39×`) |
 | `tinyllama-1.1b-chat-v1.0.Q4_0.gguf` | `Q4_0`/`Q6_K` | 12.5 | **18.4** (`8.3` @ 1T) | **1.47×** | 29.1 (`10.1` @ 1T) | **0.63×** | **EXACT** | **EXACT** | **30.2** (`1.83×`, EXACT `B=1..8`) |
 | `Llama-3.2-3B-Instruct-Q4_0.gguf` | `Q4_0`/`Q4_1`/`Q6_K` | 3.7 | **6.0** (`2.7` @ 1T) | **1.62×** | 9.7 | **0.62×** | **EXACT** | **EXACT** | **10.0** (`1.78×`, EXACT `B=1..8`) |
+
+## 12. Fused Single-Barrier Projections, Zero-Alloc Logits & Parallel Long-Context GQA (2026-12-15)
+
+- **Optimizations Applied (`perf/r7-5-fused-projections-and-simd-attention`):**
+  1. **Fused Single-Barrier QKV (`QuantizedWeightMatrix::linear_forward_triple_vec`):** Quantizes `attn_norm` activations ONCE into `ActQ8_0` and dispatches `[0 .. q_rows + k_rows + v_rows)` across ONE `parallel_for` barrier (eliminating 2 redundant activation quantizations + 2 thread barriers per layer). Verified bit-for-bit identical to sequential projections (`fused_triple_qkv_and_swiglu_match_sequential_bit_for_bit`).
+  2. **Fused Single-Barrier SwiGLU FFN (`QuantizedWeightMatrix::linear_forward_swiglu_vec`):** Quantizes `ffn_norm` activations ONCE and computes `gate`, `up`, and in-place `silu(gate) * up` inside ONE `parallel_for` barrier while row tiles remain hot in L1d cache (eliminating 1 quantization + 1 barrier + 1 full DRAM round-trip per layer). Verified bit-for-bit identical.
+  3. **Zero-Allocation Single-Token GQA & Parallel Long-Context GQA (`grouped_query_attention_f32_parallel`):** Eliminates per-layer `scores`/`probs` heap allocations via stack `[0.0f32; 1024]` scratch buffers, 4-way unrolls dot products, and parallelizes across query heads when `valid_kv_len * num_q_heads * head_dim >= 131,072` (e.g., `pos >= 64` on 32-head models). Verified bit-for-bit identical (`parallel_gqa_matches_sequential_bit_for_bit`) and confirmed steady `20.13 tok/s` across 128-token `TinyLlama-1.1B` decode.
+  4. **Zero-Per-Token-Allocation Logits Buffer (`TransformerModel::forward_tokens_into_logits`):** Reuses a single pre-allocated `Vec<f32>` logits buffer across all decode steps in `InferenceEngine::generate_internal`, eliminating 608 KiB/token `VirtualAlloc` + page faults on `Qwen2.5-0.5B` (`vocab=151,936`) and 513 KiB/token on `Llama-3.2-3B` (`vocab=128,256`).
+
+### 12.1 Full 4-Model Reproducible Comparison vs `llama.cpp b13269` (`docs/benchmarks/r10_fused_projections_comparison.{json,md}`, 4T, `ctx=256`, 24 tok, 1 warmup + 3 measured)
+
+| Model | Quant | JX `v0.2.0-rc.6` (tok/s) | **JX Fused Decode (tok/s)** | Speedup vs `rc.6` | `llama.cpp b13269` (tok/s) | **Ratio vs `llama.cpp`** | Tok-ID Parity | Greedy Parity | Batched `B=8` Aggregate (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
+| `stories15M-q8_0.gguf` | `Q8_0` | 437.6 | **755.7** | **1.73× (+72.7%)** | 715.7 | **1.06× (faster)** | **EXACT** | **EXACT** | **1200.6** (`1.60×`) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `Q4_K`/`Q5_0`/`Q6_K` | 26.7 | **31.1** | **1.16× (+16.5%)** | 33.6 | **0.92×** | **EXACT** | EXACT on `"The capital of France is"` / `"2 + 2 ="`; 1-tok tie on `"Once upon a time"` | **58.1** (`2.66×`) |
+| `tinyllama-1.1b-chat-v1.0.Q4_0.gguf` | `Q4_0`/`Q6_K` | 18.4 | **20.2** | **1.10× (+9.8%)** | 28.9 | **0.70×** | **EXACT** | **EXACT** | **36.9** (`1.97×`, EXACT `B=1..8`) |
+| `Llama-3.2-3B-Instruct-Q4_0.gguf` | `Q4_0`/`Q4_1`/`Q6_K` | 6.0 | **6.8** | **1.13× (+13.3%)** | 9.6 | **0.71×** | **EXACT** | **EXACT** | **14.2** (`2.21×`) |

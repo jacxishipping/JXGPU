@@ -453,7 +453,7 @@ impl TransformerModel {
         self.forward_tokens_with_scratch(tokens, start_pos, kv_cache, &mut scratch)
     }
 
-    /// Executes a forward pass reusing `scratch` buffers across decode steps (zero per-token heap churn).
+    /// Executes a forward pass reusing `scratch` buffers and returning an owned logits vector.
     pub fn forward_tokens_with_scratch(
         &self,
         tokens: &[u32],
@@ -461,10 +461,33 @@ impl TransformerModel {
         kv_cache: &mut KvCache,
         scratch: &mut InferenceScratch,
     ) -> JxResult<Vec<f32>> {
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        self.forward_tokens_into_logits(tokens, start_pos, kv_cache, scratch, &mut logits)?;
+        Ok(logits)
+    }
+
+    /// Executes a forward pass writing the final vocabulary logits directly into `logits_out`
+    /// (`logits_out.len() == vocab_size`), eliminating per-token `Vec<f32>` heap allocations
+    /// and OS page faults on large-vocabulary models (`128K–152K` vocab).
+    pub fn forward_tokens_into_logits(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv_cache: &mut KvCache,
+        scratch: &mut InferenceScratch,
+        logits_out: &mut [f32],
+    ) -> JxResult<()> {
         if tokens.is_empty() {
             return Err(JxError::InvalidArgument(
                 "forward_tokens requires at least 1 token".into(),
             ));
+        }
+        if logits_out.len() != self.config.vocab_size {
+            return Err(JxError::InvalidArgument(format!(
+                "logits_out length ({}) != vocab_size ({})",
+                logits_out.len(),
+                self.config.vocab_size
+            )));
         }
         let seq_len = tokens.len();
         if start_pos + seq_len > self.config.max_seq_len {
@@ -507,28 +530,42 @@ impl TransformerModel {
                 )?;
             }
 
-            // Q, K, V projections
-            layer.wq.linear_forward(
-                &scratch.normed,
-                seq_len,
-                &mut scratch.q,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
-            layer.wk.linear_forward(
-                &scratch.normed,
-                seq_len,
-                &mut scratch.k,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
-            layer.wv.linear_forward(
-                &scratch.normed,
-                seq_len,
-                &mut scratch.v,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
+            // Q, K, V projections (fused into 1 quantization + 1 barrier on single-token decode)
+            if seq_len == 1 {
+                QuantizedWeightMatrix::linear_forward_triple_vec(
+                    &layer.wq,
+                    &layer.wk,
+                    &layer.wv,
+                    &scratch.normed,
+                    &mut scratch.q,
+                    &mut scratch.k,
+                    &mut scratch.v,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            } else {
+                layer.wq.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.q,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.wk.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.k,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.wv.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.v,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            }
             if let Some(bq) = &layer.bq {
                 for s in 0..seq_len {
                     let row = &mut scratch.q[s * h..(s + 1) * h];
@@ -574,7 +611,7 @@ impl TransformerModel {
             kv_cache.write_layer(layer_idx, start_pos, seq_len, &scratch.k, &scratch.v)?;
             let total_seq = start_pos + seq_len;
             kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
-                grouped_query_attention_f32(
+                crate::attention::grouped_query_attention_f32_parallel(
                     &scratch.q,
                     k_hist,
                     v_hist,
@@ -584,6 +621,7 @@ impl TransformerModel {
                     self.config.num_q_heads,
                     self.config.num_kv_heads,
                     head_dim,
+                    Some(&self.executor),
                 )
             })?;
 
@@ -609,26 +647,38 @@ impl TransformerModel {
                 )?;
             }
 
-            // SwiGLU FFN: silu(gate(x)) * up(x) -> down
-            layer.w_gate.linear_forward(
-                &scratch.normed,
-                seq_len,
-                &mut scratch.gate_buf,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
-            layer.w_up.linear_forward(
-                &scratch.normed,
-                seq_len,
-                &mut scratch.up_buf,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
+            // SwiGLU FFN: silu(gate(x)) * up(x) -> down (fused into 1 barrier on single-token decode)
+            if seq_len == 1 {
+                QuantizedWeightMatrix::linear_forward_swiglu_vec(
+                    &layer.w_gate,
+                    &layer.w_up,
+                    &scratch.normed,
+                    &mut scratch.gate_buf,
+                    &mut scratch.up_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            } else {
+                layer.w_gate.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.gate_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.w_up.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.up_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
 
-            for i in 0..(seq_len * inter) {
-                let g = scratch.gate_buf[i];
-                let silu = g / (1.0 + (-g).exp());
-                scratch.gate_buf[i] = silu * scratch.up_buf[i];
+                for i in 0..(seq_len * inter) {
+                    let g = scratch.gate_buf[i];
+                    let silu = g / (1.0 + (-g).exp());
+                    scratch.gate_buf[i] = silu * scratch.up_buf[i];
+                }
             }
 
             layer.w_down.linear_forward(
@@ -652,15 +702,14 @@ impl TransformerModel {
             eps,
         )?;
 
-        let mut logits = vec![0.0f32; self.config.vocab_size];
         self.lm_head.linear_forward(
             &scratch.final_normed[..h],
             1,
-            &mut logits,
+            logits_out,
             &self.dispatcher,
             Some(&self.executor),
         )?;
-        Ok(logits)
+        Ok(())
     }
 
     /// Genuine batched transformer decode step executing `B` independent sequences simultaneously
@@ -731,28 +780,42 @@ impl TransformerModel {
                 )?;
             }
 
-            // Genuine batched Q/K/V linear projections across all B sequences simultaneously
-            layer.wq.linear_forward(
-                &scratch.normed,
-                bsz,
-                &mut scratch.q,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
-            layer.wk.linear_forward(
-                &scratch.normed,
-                bsz,
-                &mut scratch.k,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
-            layer.wv.linear_forward(
-                &scratch.normed,
-                bsz,
-                &mut scratch.v,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
+            // Genuine batched Q/K/V linear projections (fused single-barrier fast path at B=1)
+            if bsz == 1 {
+                QuantizedWeightMatrix::linear_forward_triple_vec(
+                    &layer.wq,
+                    &layer.wk,
+                    &layer.wv,
+                    &scratch.normed,
+                    &mut scratch.q,
+                    &mut scratch.k,
+                    &mut scratch.v,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            } else {
+                layer.wq.linear_forward(
+                    &scratch.normed,
+                    bsz,
+                    &mut scratch.q,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.wk.linear_forward(
+                    &scratch.normed,
+                    bsz,
+                    &mut scratch.k,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.wv.linear_forward(
+                    &scratch.normed,
+                    bsz,
+                    &mut scratch.v,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            }
             if let Some(bq) = &layer.bq {
                 for b in 0..bsz {
                     let row = &mut scratch.q[b * h..(b + 1) * h];
@@ -839,25 +902,37 @@ impl TransformerModel {
                 )?;
             }
 
-            // Genuine batched SwiGLU FFN across B sequences
-            layer.w_gate.linear_forward(
-                &scratch.normed,
-                bsz,
-                &mut scratch.gate_buf,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
-            layer.w_up.linear_forward(
-                &scratch.normed,
-                bsz,
-                &mut scratch.up_buf,
-                &self.dispatcher,
-                Some(&self.executor),
-            )?;
-            for i in 0..(bsz * inter) {
-                let g = scratch.gate_buf[i];
-                let silu = g / (1.0 + (-g).exp());
-                scratch.gate_buf[i] = silu * scratch.up_buf[i];
+            // Genuine batched SwiGLU FFN across B sequences (fused single-barrier fast path at B=1)
+            if bsz == 1 {
+                QuantizedWeightMatrix::linear_forward_swiglu_vec(
+                    &layer.w_gate,
+                    &layer.w_up,
+                    &scratch.normed,
+                    &mut scratch.gate_buf,
+                    &mut scratch.up_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            } else {
+                layer.w_gate.linear_forward(
+                    &scratch.normed,
+                    bsz,
+                    &mut scratch.gate_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.w_up.linear_forward(
+                    &scratch.normed,
+                    bsz,
+                    &mut scratch.up_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                for i in 0..(bsz * inter) {
+                    let g = scratch.gate_buf[i];
+                    let silu = g / (1.0 + (-g).exp());
+                    scratch.gate_buf[i] = silu * scratch.up_buf[i];
+                }
             }
             layer.w_down.linear_forward(
                 &scratch.gate_buf,

@@ -397,6 +397,163 @@ impl KvCache {
     }
 }
 
+/// Computes causal Grouped-Query Attention (GQA) over cached keys and values, automatically
+/// parallelizing across query heads when `q_seq_len == 1` and long-context work exceeds the
+/// thread-barrier crossover threshold (`valid_kv_len * num_q_heads * head_dim >= 131_072`).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_query_attention_f32_parallel(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    out: &mut [f32],
+    q_seq_len: usize,
+    start_pos: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    executor: Option<&jxvgpu_scheduler::ParallelExecutor>,
+) -> JxResult<()> {
+    let valid_kv_len = start_pos + 1;
+    let work = valid_kv_len
+        .saturating_mul(num_q_heads)
+        .saturating_mul(head_dim);
+    let use_parallel = q_seq_len == 1
+        && num_q_heads >= 4
+        && work >= 131_072
+        && executor.is_some_and(|e| e.num_workers() > 1);
+
+    if !use_parallel {
+        return grouped_query_attention_f32(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            q_seq_len,
+            start_pos,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+        );
+    }
+
+    if num_kv_heads == 0 || head_dim == 0 || !num_q_heads.is_multiple_of(num_kv_heads) {
+        return Err(JxError::InvalidArgument(format!(
+            "invalid GQA head geometry: num_q_heads={num_q_heads}, num_kv_heads={num_kv_heads}, head_dim={head_dim}"
+        )));
+    }
+    let required_q = q_seq_len
+        .checked_mul(num_q_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| JxError::InvalidArgument("GQA q size overflow".into()))?;
+    let required_kv = (start_pos + q_seq_len)
+        .checked_mul(num_kv_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| JxError::InvalidArgument("GQA kv size overflow".into()))?;
+    if q.len() < required_q
+        || out.len() < required_q
+        || k_cache.len() < required_kv
+        || v_cache.len() < required_kv
+    {
+        return Err(JxError::InvalidArgument(
+            "GQA buffer length smaller than required geometry".into(),
+        ));
+    }
+
+    let exec = executor.expect("checked above");
+    let gqa_group = num_q_heads / num_kv_heads;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let chunk = num_q_heads.div_ceil(exec.num_workers()).max(1);
+
+    #[derive(Clone, Copy)]
+    struct ConstPtr(*const f32);
+    impl ConstPtr {
+        #[inline(always)]
+        fn get(self) -> *const f32 {
+            self.0
+        }
+    }
+    unsafe impl Send for ConstPtr {}
+    unsafe impl Sync for ConstPtr {}
+    #[derive(Clone, Copy)]
+    struct MutPtr(*mut f32);
+    impl MutPtr {
+        #[inline(always)]
+        fn get(self) -> *mut f32 {
+            self.0
+        }
+    }
+    unsafe impl Send for MutPtr {}
+    unsafe impl Sync for MutPtr {}
+
+    let pq = ConstPtr(q.as_ptr());
+    let pk = ConstPtr(k_cache.as_ptr());
+    let pv = ConstPtr(v_cache.as_ptr());
+    let po = MutPtr(out.as_mut_ptr());
+    let q_len = q.len();
+    let k_len = k_cache.len();
+    let v_len = v_cache.len();
+
+    exec.parallel_for(num_q_heads, chunk, move |h_start, h_end| {
+        // SAFETY: Read-only Q/K/V and disjoint per-head output slices outlive `parallel_for`.
+        let q_ref = unsafe { std::slice::from_raw_parts(pq.get(), q_len) };
+        let k_ref = unsafe { std::slice::from_raw_parts(pk.get(), k_len) };
+        let v_ref = unsafe { std::slice::from_raw_parts(pv.get(), v_len) };
+        const STACK_SEQ: usize = 1024;
+        let mut scores_stack = [0.0f32; STACK_SEQ];
+        let mut probs_stack = [0.0f32; STACK_SEQ];
+        let mut scores_heap = Vec::new();
+        let mut probs_heap = Vec::new();
+        let (scores, probs): (&mut [f32], &mut [f32]) = if valid_kv_len <= STACK_SEQ {
+            (
+                &mut scores_stack[..valid_kv_len],
+                &mut probs_stack[..valid_kv_len],
+            )
+        } else {
+            scores_heap.resize(valid_kv_len, 0.0f32);
+            probs_heap.resize(valid_kv_len, 0.0f32);
+            (&mut scores_heap[..], &mut probs_heap[..])
+        };
+
+        for qh in h_start..h_end {
+            let kvh = qh / gqa_group;
+            let q_vec = &q_ref[qh * head_dim..(qh + 1) * head_dim];
+            for (tkv, score_slot) in scores.iter_mut().enumerate().take(valid_kv_len) {
+                let k_base = (tkv * num_kv_heads + kvh) * head_dim;
+                let k_vec = &k_ref[k_base..k_base + head_dim];
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut d2 = 0.0f32;
+                let mut d3 = 0.0f32;
+                let chunks = head_dim / 4;
+                for c in 0..chunks {
+                    let i = c * 4;
+                    d0 += q_vec[i] * k_vec[i];
+                    d1 += q_vec[i + 1] * k_vec[i + 1];
+                    d2 += q_vec[i + 2] * k_vec[i + 2];
+                    d3 += q_vec[i + 3] * k_vec[i + 3];
+                }
+                let mut dot = (d0 + d1) + (d2 + d3);
+                for i in (chunks * 4)..head_dim {
+                    dot += q_vec[i] * k_vec[i];
+                }
+                *score_slot = dot * scale;
+            }
+            softmax_f32(&scores[..valid_kv_len], &mut probs[..valid_kv_len])?;
+            let out_vec =
+                unsafe { std::slice::from_raw_parts_mut(po.get().add(qh * head_dim), head_dim) };
+            out_vec.fill(0.0);
+            for (tkv, &p) in probs.iter().enumerate().take(valid_kv_len) {
+                let v_base = (tkv * num_kv_heads + kvh) * head_dim;
+                let v_vec = &v_ref[v_base..v_base + head_dim];
+                for (dst, &v) in out_vec.iter_mut().zip(v_vec.iter()) {
+                    *dst += p * v;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Computes causal Grouped-Query Attention (GQA) over cached keys and values.
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_query_attention_f32(
@@ -414,8 +571,21 @@ pub fn grouped_query_attention_f32(
     let gqa_group = num_q_heads / num_kv_heads;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
 
-    let mut scores = vec![0.0f32; total_seq_len];
-    let mut probs = vec![0.0f32; total_seq_len];
+    const STACK_SEQ: usize = 1024;
+    let mut scores_stack = [0.0f32; STACK_SEQ];
+    let mut probs_stack = [0.0f32; STACK_SEQ];
+    let mut scores_heap = Vec::new();
+    let mut probs_heap = Vec::new();
+    let (scores, probs): (&mut [f32], &mut [f32]) = if total_seq_len <= STACK_SEQ {
+        (
+            &mut scores_stack[..total_seq_len],
+            &mut probs_stack[..total_seq_len],
+        )
+    } else {
+        scores_heap.resize(total_seq_len, 0.0f32);
+        probs_heap.resize(total_seq_len, 0.0f32);
+        (&mut scores_heap[..], &mut probs_heap[..])
+    };
 
     for sq in 0..q_seq_len {
         let global_q_pos = start_pos + sq;
@@ -429,9 +599,21 @@ pub fn grouped_query_attention_f32(
             for (tkv, score_slot) in scores.iter_mut().enumerate().take(valid_kv_len) {
                 let k_base = (tkv * num_kv_heads + kvh) * head_dim;
                 let k_vec = &k_cache[k_base..k_base + head_dim];
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q_vec[d] * k_vec[d];
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut d2 = 0.0f32;
+                let mut d3 = 0.0f32;
+                let chunks = head_dim / 4;
+                for c in 0..chunks {
+                    let i = c * 4;
+                    d0 += q_vec[i] * k_vec[i];
+                    d1 += q_vec[i + 1] * k_vec[i + 1];
+                    d2 += q_vec[i + 2] * k_vec[i + 2];
+                    d3 += q_vec[i + 3] * k_vec[i + 3];
+                }
+                let mut dot = (d0 + d1) + (d2 + d3);
+                for i in (chunks * 4)..head_dim {
+                    dot += q_vec[i] * k_vec[i];
                 }
                 *score_slot = dot * scale;
             }
@@ -445,8 +627,8 @@ pub fn grouped_query_attention_f32(
             for (tkv, &p) in probs.iter().enumerate().take(valid_kv_len) {
                 let v_base = (tkv * num_kv_heads + kvh) * head_dim;
                 let v_vec = &v_cache[v_base..v_base + head_dim];
-                for d in 0..head_dim {
-                    out_vec[d] += p * v_vec[d];
+                for (dst, &v) in out_vec.iter_mut().zip(v_vec.iter()) {
+                    *dst += p * v;
                 }
             }
         }
@@ -563,5 +745,93 @@ mod tests {
             RopeTable::precompute_with_freq_factors(8, 4, 10_000.0, Some(&[f32::NAN, 1.0]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parallel_gqa_matches_sequential_bit_for_bit() {
+        let executor = jxvgpu_scheduler::ParallelExecutor::new(
+            jxvgpu_scheduler::SchedulerConfig::for_workers(
+                4,
+                jxvgpu_scheduler::SchedulingPolicy::Balanced,
+            ),
+        );
+        let num_q_heads = 32;
+        let num_kv_heads = 4;
+        let head_dim = 64;
+
+        // Test both stack-scratch path (valid_kv_len = 128 <= 1024) and heap-scratch path (1050 > 1024).
+        for &valid_kv_len in &[128usize, 1050usize] {
+            let start_pos = valid_kv_len - 1;
+            let q: Vec<f32> = (0..num_q_heads * head_dim)
+                .map(|i| (((i * 31 + 7) % 101) as f32 - 50.0) * 0.02)
+                .collect();
+            let k_cache: Vec<f32> = (0..valid_kv_len * num_kv_heads * head_dim)
+                .map(|i| (((i * 17 + 13) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let v_cache: Vec<f32> = (0..valid_kv_len * num_kv_heads * head_dim)
+                .map(|i| (((i * 23 + 3) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+
+            let mut out_seq = vec![0.0f32; num_q_heads * head_dim];
+            let mut out_par = vec![0.0f32; num_q_heads * head_dim];
+
+            grouped_query_attention_f32(
+                &q,
+                &k_cache,
+                &v_cache,
+                &mut out_seq,
+                1,
+                start_pos,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+            )
+            .expect("seq GQA");
+            grouped_query_attention_f32_parallel(
+                &q,
+                &k_cache,
+                &v_cache,
+                &mut out_par,
+                1,
+                start_pos,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&executor),
+            )
+            .expect("par GQA");
+
+            assert_eq!(
+                out_seq.len(),
+                out_par.len(),
+                "output lengths differ for valid_kv_len={valid_kv_len}"
+            );
+            for (i, (&s, &p)) in out_seq.iter().zip(out_par.iter()).enumerate() {
+                assert_eq!(
+                    s.to_bits(),
+                    p.to_bits(),
+                    "parallel GQA diverged at idx {i} for valid_kv_len={valid_kv_len}: seq={s}, par={p}"
+                );
+            }
+        }
+
+        // Verify bounds check prevents unsafe out-of-bounds access on short output slice
+        let q = vec![0.0f32; num_q_heads * head_dim];
+        let k = vec![0.0f32; 128 * num_kv_heads * head_dim];
+        let v = vec![0.0f32; 128 * num_kv_heads * head_dim];
+        let mut short_out = vec![0.0f32; 16];
+        assert!(grouped_query_attention_f32_parallel(
+            &q,
+            &k,
+            &v,
+            &mut short_out,
+            1,
+            127,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            Some(&executor),
+        )
+        .is_err());
     }
 }

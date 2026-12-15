@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Optimized — Fused Single-Barrier QKV/SwiGLU, Zero-Alloc Logits & Parallel Long-Context GQA
+- **Fused Single-Barrier Projections (`crates/jxvgpu-ai/src/quantized_matmul.rs`, `transformer.rs`):**
+  - Added `QuantizedWeightMatrix::linear_forward_triple_vec` (1 activation quantization + 1 `parallel_for` barrier for `Q + K + V`) and `QuantizedWeightMatrix::linear_forward_swiglu_vec` (1 activation quantization + 1 `parallel_for` barrier computing `gate`, `up`, and L1d-hot in-place `silu(gate) * up`), verified bit-for-bit against sequential projections (`fused_triple_qkv_and_swiglu_match_sequential_bit_for_bit`).
+- **Zero-Allocation Logits & Parallel Long-Context GQA (`crates/jxvgpu-ai/src/{transformer,inference,attention}.rs`):**
+  - Added `TransformerModel::forward_tokens_into_logits` and reused a single pre-allocated logits buffer across all decode steps, eliminating `513–608 KiB/token` OS page faults on `128K–152K`-vocab models.
+  - Added stack-allocated scratch + 4-way unrolled dot products and multi-head parallelization for long contexts (`grouped_query_attention_f32_parallel`), verified bit-for-bit (`parallel_gqa_matches_sequential_bit_for_bit`).
+- **Measured Single-Request Decode Speedups vs `v0.2.0-rc.6` (4T, `docs/benchmarks/r10_fused_projections_comparison.md`):**
+  - `stories15M-q8_0.gguf`: `437.6 → 755.7 tok/s` (**`+72.7%`**, **`1.06×` faster than `llama.cpp b13269`**, `B=8: 1200.6 agg tok/s`, EXACT parity).
+  - `qwen2.5-0.5b-instruct-q4_k_m.gguf`: `26.7 → 31.1 tok/s` (**`+16.5%`**, **`0.92×` of `llama.cpp b13269`**, `B=8: 58.1 agg tok/s`).
+  - `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`: `18.4 → 20.2 tok/s` (**`+9.8%`**, **`0.70×` of `llama.cpp b13269`**, `B=8: 36.9 agg tok/s`, EXACT parity).
+  - `Llama-3.2-3B-Instruct-Q4_0.gguf`: `6.0 → 6.8 tok/s` (**`+13.3%`**, **`0.71×` of `llama.cpp b13269`**, `B=8: 14.2 agg tok/s`, EXACT parity).
+
 ## [0.2.0-rc.6] - 2026-12-15
 
 ### Added & Optimized — C++20 Kernel ABI `0.9.0` (`ActQ8_0` AVX2 Integer SIMD GEMV) & Zero-Alloc `ForkJoinSlot`
