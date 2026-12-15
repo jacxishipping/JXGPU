@@ -1,7 +1,7 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-15  
-**Current Phase:** **Phases R6–R10 Hardware-Validated** (`v0.2.0-rc.5` released; ABI `0.9.0` `ActQ8_0` AVX2 integer SIMD GEMV + zero-alloc `ForkJoinSlot` ready on feature branch `perf/r7-5-zero-alloc-barrier-and-int8-simd-gemv`)
+**Current Phase:** **Phases R6–R10 Hardware-Validated** (`v0.2.0-rc.6`: C++20 Kernel ABI `0.9.0` `ActQ8_0` AVX2 integer SIMD GEMV + zero-alloc `ForkJoinSlot`)
 
 ---
 

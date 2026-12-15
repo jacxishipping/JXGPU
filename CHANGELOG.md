@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-15
+
 ### Added & Optimized — C++20 Kernel ABI `0.9.0` (`ActQ8_0` AVX2 Integer SIMD GEMV) & Zero-Alloc `ForkJoinSlot`
 - **C++20 Kernel ABI `0.9.0`:**
   - Added 40-byte `jxvgpu_act_q8_0_block_t` (`d`, `sum_q_lo`, `sum_q_hi`, `qs[32]`) and `jxvgpu_quantize_act_q8_0_f32_{scalar,avx2}` for stack-allocated, single-pass activation quantization.
