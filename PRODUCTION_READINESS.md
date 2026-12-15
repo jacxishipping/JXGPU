@@ -46,6 +46,8 @@ These gates passed and are reproducible from the repository:
 
 ## 3. Open Gates Before GA
 
+Each open gate below is defined in full - scope, dependencies, and acceptance criteria - in REMAINING_WORK.md, which reconciles every audit residual against current HEAD.
+
 | Gate | Why it is open | Exit criterion |
 | --- | --- | --- |
 | ARM NEON runtime validation | No aarch64 hardware in this environment | NEON parity tests pass on real aarch64 hardware (native or emulated with documented caveats). |
