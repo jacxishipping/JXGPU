@@ -198,3 +198,22 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
   - **Cold Load (`mmap`):** `470.2 – 498.8 ms` (vs `llama.cpp`'s `3099.7 ms`).
   - **Decode Throughput:** `2.6 – 3.7 tok/s` (vs `llama.cpp`'s `6.16 tok/s` quiet / `2.9 tok/s` under VM contention; see `docs/benchmarks/r10_3b_comparison.md`).
   - **Batched Decode (`B=1, 2, 4`, 16 tok/req):** `2.2 → 3.2 agg tok/s` (**`1.44×`** at `B=4`, **100% EXACT** parity at every batch size).
+
+## 11. C++20 Kernel ABI `0.9.0` (256-Bit AVX2 Integer `maddubs_epi16` `ActQ8_0` GEMV + Zero-Alloc `ForkJoinSlot`, 2026-12-15)
+
+- **Root Cause Profiled on `Intel(R) Xeon(R) Platinum 8259CL`:**
+  1. Single-request (`seq_len == 1`) decode was bottlenecked by FP32 dequantization + port-5 shuffles + Skylake-X AVX-512 downclocking (`4.19 GB/s` L3 / `~4.3 GB/s` DRAM) and multi-stream 4-row DRAM striding (`14.17 GB/s` at 4T).
+  2. `ParallelExecutor::parallel_for` incurred per-call heap allocations (`Arc<F>`, `Vec<TaskHandle>`, `String`, `Box<dyn FnOnce>`) and OS `Condvar` wakeups across ~155 projections/token.
+- **Optimizations Applied & Verified:**
+  1. **C++20 Kernel ABI `0.9.0` (`jxvgpu_act_q8_0_block_t`, 40 bytes: `float d; int16_t sum_q_lo; int16_t sum_q_hi; int8_t qs[32]`):** Quantizes activations once per `linear_forward` (stack buffer up to 16,384 dims, zero heap alloc) and executes strictly-linear 1-row 4-block-unrolled 256-bit AVX2 `maddubs_epi16` + `madd_epi16` + batched `vcvtph2ps` + `int32`-folded bias GEMV for **`Q4_0`, `Q8_0`, `Q5_0`** (`9.56 GB/s` L3 / `16.09 GB/s` 4T DRAM streaming) plus 2-row integer SIMD `ActQ8_0` GEMV for **`Q4_K`** and **`Q6_K`**.
+  2. **Zero-Alloc Static-Partition `ForkJoinSlot` (`jxvgpu-scheduler`):** Eliminates per-chunk `TaskHandle`/`Arc`/`Box`/`String` allocations and separates `fj_sleepers` for participating workers (`0..N-2`) so worker `N-1` stays parked without triggering `WakeAllConditionVariable` syscalls during hot inference.
+  3. **Disciplined Rejection of Slower Experiment:** Benchmarked 4-sequence AVX2 `matmul_*_q8_0` for `seq_len > 1` and reverted it after measuring `1.5×` regression vs existing zero-spill 8-sequence AVX-512 `matmul_*_f32` (`58.4` vs `40.0 tok/s` on `Qwen2.5-0.5B B=8`, `30.2` vs `21.2 tok/s` on `TinyLlama B=8`).
+
+### 11.1 Full 4-Model Reproducible Comparison vs `llama.cpp b13269` (`docs/benchmarks/r10_abi090_full_comparison.{json,md}`, 4T, `ctx=256`, 24 tok, 1 warmup + 3 measured)
+
+| Model | Quant | JX ABI `0.8.0` Decode (tok/s) | **JX ABI `0.9.0` Decode (tok/s)** | Speedup vs `0.8.0` | `llama.cpp b13269` (tok/s) | Ratio vs `llama.cpp` | Tok-ID Parity | Greedy Parity | Batched `B=8` Aggregate (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
+| `stories15M-q8_0.gguf` | `Q8_0` | 376.4 | **437.6** | **1.16×** | 832.9 | 0.53× | **EXACT** | **EXACT** | **884.8** (`2.28×`) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `Q4_K`/`Q5_0`/`Q6_K` | 18.9 | **26.7** (`12.3` @ 1T) | **1.41×** | 36.8 (`10.7` @ 1T) | **0.72×** (`1.15×` @ 1T) | **EXACT** | EXACT on `"The capital of France is"` / `"2 + 2 ="`; 1-tok tie on `"Once upon a time"` | **58.4** (`2.39×`) |
+| `tinyllama-1.1b-chat-v1.0.Q4_0.gguf` | `Q4_0`/`Q6_K` | 12.5 | **18.4** (`8.3` @ 1T) | **1.47×** | 29.1 (`10.1` @ 1T) | **0.63×** | **EXACT** | **EXACT** | **30.2** (`1.83×`, EXACT `B=1..8`) |
+| `Llama-3.2-3B-Instruct-Q4_0.gguf` | `Q4_0`/`Q4_1`/`Q6_K` | 3.7 | **6.0** (`2.7` @ 1T) | **1.62×** | 9.7 | **0.62×** | **EXACT** | **EXACT** | **10.0** (`1.78×`, EXACT `B=1..8`) |

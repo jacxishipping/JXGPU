@@ -87,12 +87,13 @@ def main() -> None:
                     minfo = model.info()
                     assert minfo["has_tokenizer"] is True
                     cfg = jxvgpu.GenerationConfig(max_new_tokens=8, temperature=0.0)
-                    single = model.generate("Once upon a time", config=cfg)
+                    prompt = "One day, a little girl"
+                    single = model.generate(prompt, config=cfg)
                     assert len(single["raw"]["generated_tokens"]) > 0
 
                     # Streaming generator + early-break cooperative cancellation
                     streamed = []
-                    for tok in model.iter_stream("Once upon a time", config=cfg):
+                    for tok in model.iter_stream(prompt, config=cfg):
                         streamed.append(tok)
                         if len(streamed) >= 3:
                             break
@@ -100,7 +101,7 @@ def main() -> None:
 
                     # Genuine continuous batched inference
                     batch = model.generate_batch(
-                        ["Once upon a time", "A little dog"], max_batch_size=2, config=cfg
+                        [prompt, "A little dog"], max_batch_size=2, config=cfg
                     )
                     assert batch["metrics"]["completed_requests"] == 2
                     assert batch["items"][0]["generated_text"] == single["generated_text"]

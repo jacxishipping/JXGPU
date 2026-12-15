@@ -10,6 +10,7 @@ use crate::task::{QueuedTask, TaskPriority};
 pub struct PriorityWorkQueue {
     max_depth: usize,
     current_depth: AtomicUsize,
+    sleepers: AtomicUsize,
     queues: Mutex<[VecDeque<QueuedTask>; 3]>,
     not_empty: Condvar,
 }
@@ -19,6 +20,7 @@ impl PriorityWorkQueue {
         Self {
             max_depth: max_depth.max(1),
             current_depth: AtomicUsize::new(0),
+            sleepers: AtomicUsize::new(0),
             queues: Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new()]),
             not_empty: Condvar::new(),
         }
@@ -51,6 +53,10 @@ impl PriorityWorkQueue {
     }
 
     pub(crate) fn try_pop(&self) -> Option<QueuedTask> {
+        // Lock-free fast path: avoids global Mutex contention while idle workers spin.
+        if self.current_depth.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut guards = self.queues.lock().ok()?;
         for idx in [2, 1, 0] {
             if let Some(task) = guards[idx].pop_front() {
@@ -62,15 +68,36 @@ impl PriorityWorkQueue {
         None
     }
 
-    pub(crate) fn wait_for_work(&self, timeout: std::time::Duration) {
+    /// Parks the calling worker only while `should_sleep()` remains true under the queue lock,
+    /// eliminating missed-wakeup stalls on lock-free `steal_ring` / `fast_job` submissions.
+    pub(crate) fn wait_for_work_if(
+        &self,
+        should_sleep: impl Fn() -> bool,
+        timeout: std::time::Duration,
+    ) {
+        self.sleepers.fetch_add(1, Ordering::SeqCst);
         if let Ok(guards) = self.queues.lock() {
-            if guards[0].is_empty() && guards[1].is_empty() && guards[2].is_empty() {
+            if guards[0].is_empty()
+                && guards[1].is_empty()
+                && guards[2].is_empty()
+                && should_sleep()
+            {
                 let _ = self.not_empty.wait_timeout(guards, timeout);
             }
+        }
+        self.sleepers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Wakes sleeping workers without acquiring the queue Mutex when all workers are already awake.
+    pub fn wake_sleepers(&self) {
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
+            let _guard = self.queues.lock();
+            self.not_empty.notify_all();
         }
     }
 
     pub fn notify_all(&self) {
+        let _guard = self.queues.lock();
         self.not_empty.notify_all();
     }
 

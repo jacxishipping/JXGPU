@@ -582,8 +582,9 @@ class Device:
         return Model(self._lib, m)
 
     def close(self) -> None:
-        if self._handle:
-            self._lib.jxvgpu_device_destroy(self._handle)
+        handle = getattr(self, "_handle", None)
+        if handle:
+            self._lib.jxvgpu_device_destroy(handle)
             self._handle = None
 
     def __enter__(self) -> "Device":

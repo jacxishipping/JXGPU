@@ -44,9 +44,9 @@ impl SchedulerConfig {
     /// Number of spin iterations before parking an idle worker thread.
     pub fn spin_iters(&self) -> u32 {
         match self.policy {
-            SchedulingPolicy::Latency => 256,
-            SchedulingPolicy::Balanced => 64,
-            SchedulingPolicy::Throughput => 32,
+            SchedulingPolicy::Latency => 1024,
+            SchedulingPolicy::Balanced => 512,
+            SchedulingPolicy::Throughput => 512,
             SchedulingPolicy::EnergyConscious => 0,
         }
     }
