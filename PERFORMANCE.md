@@ -124,3 +124,35 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 | `mem_alloc_pooled` | 64 KiB slab pool reuse | **3.5** | **287,439 ops/s** | **8.10x faster** than OS alloc |
 | `mem_copy_bw` | 16 MiB `DeviceBuffer::copy` | 4563.9 | 7.35 GB/s | Single-threaded host copy |
 | `scheduler_dispatch` | 1 micro-task submit+wait (8T) | 19.5 | 51,203 tasks/s | `SchedulingPolicy::Latency` |
+
+## 8. Phase R7 Real Pretrained Batched Decode & Tokenizer Parity (2026-12-15)
+
+- **Host & Toolchain:** Same host (`Intel(R) Xeon(R) Platinum 8259CL @ 2.50GHz`, 4P/8L cores, AVX2+FMA+F16C+AVX-512F, Windows Server 2025 x64, `rustc 1.100.1`, MSVC `19.52.37029.0`, `--release`).
+- **Command:** `jxvgpu benchmark batch --model <PATH> --batches 1,2,4,8,16 --max-tokens 32 --ctx 256 --threads 4`
+- **Architecture:** Genuine batched decode (`TransformerModel::forward_batch_step`) + L1d-cache-tiled (`~24 KiB` weight row blocks) quantized linear projections + reusable `KvCachePool` inside `ContinuousBatchScheduler`.
+- **Parity Guarantee:** Every batch size (`B=1, 2, 4, 8, 16`) is verified token-for-token against single-sequence `B=1` greedy execution.
+
+### 8.1 `stories15M-q4_0.gguf` (Load: 18.0 ms, Resident Weights: 17.50 MiB, AVX-512, 4T, 32 tok/req)
+
+| Batch Size | Total Wall Time (ms) | Latency / Req (ms) | Aggregate Decode Throughput (tok/s) | Speedup vs B=1 | Token Parity vs B=1 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 91.4 | 91.38 | 339.2 | 1.00x | **EXACT (100%)** |
+| 2 | 174.5 | 87.27 | 355.2 | 1.05x | **EXACT (100%)** |
+| 4 | 284.5 | 71.13 | 435.8 | 1.28x | **EXACT (100%)** |
+| 8 | 490.6 | 61.32 | 505.5 | 1.49x | **EXACT (100%)** |
+| 16 | 872.7 | 54.55 | **568.3** | **1.68x** | **EXACT (100%)** |
+
+### 8.2 `stories15M-q8_0.gguf` (Load: 17.3 ms, Resident Weights: 24.74 MiB, AVX-512, 4T, 32 tok/req)
+
+| Batch Size | Total Wall Time (ms) | Latency / Req (ms) | Aggregate Decode Throughput (tok/s) | Speedup vs B=1 | Token Parity vs B=1 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 82.4 | 82.36 | 376.4 | 1.00x | **EXACT (100%)** |
+| 2 | 175.4 | 87.69 | 353.5 | 0.94x | **EXACT (100%)** |
+| 4 | 276.4 | 69.10 | 448.6 | 1.19x | **EXACT (100%)** |
+| 8 | 465.6 | 58.20 | 532.6 | 1.42x | **EXACT (100%)** |
+| 16 | 862.3 | 53.89 | **575.2** | **1.53x** | **EXACT (100%)** |
+
+### 8.3 Reference Tokenizer Token-ID Parity (`llama.cpp b13269 llama-tokenize.exe` vs `jxvgpu`)
+
+Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse prompts covering prose, punctuation, multi-digit numbers, contractions, em-dash, newline (`\n`), tab (`\t`), double spaces, and accented UTF-8 Unicode (`"Café naïve résumé"`):
+- **Result:** **6 / 6 (100% exact token-ID match)** against `llama-tokenize.exe --ids`.

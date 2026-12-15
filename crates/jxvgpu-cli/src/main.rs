@@ -178,6 +178,24 @@ enum BenchmarkCommands {
     },
     /// Benchmark memory allocation latency, slab pool reuse, copy bandwidth, and scheduler overhead
     System,
+    /// Benchmark genuine batched continuous decoding on a real pretrained GGUF model (batch sizes 1..16)
+    Batch {
+        /// Path to a real pretrained `.gguf` model file
+        #[arg(long)]
+        model: std::path::PathBuf,
+        /// Comma-separated batch sizes (default: 1,2,4,8,16)
+        #[arg(long, default_value = "1,2,4,8,16")]
+        batches: String,
+        /// Tokens generated per request (default: 32)
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        /// Maximum context window (default: 256)
+        #[arg(long, default_value_t = 256)]
+        ctx: usize,
+        /// Worker threads (0 = auto)
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -608,6 +626,73 @@ fn run(cli: Cli) -> Result<bool, String> {
                     );
                 } else {
                     print_benchmark_report(&report);
+                }
+                Ok(true)
+            }
+            Some(BenchmarkCommands::Batch {
+                model,
+                batches,
+                max_tokens,
+                ctx,
+                threads,
+            }) => {
+                let parsed_batches: Vec<usize> = batches
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<usize>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("invalid --batches list '{batches}': {e}"))?;
+                let report = runtime
+                    .benchmark_gguf_batch(
+                        &model,
+                        &parsed_batches,
+                        max_tokens,
+                        Some(ctx),
+                        if threads == 0 { None } else { Some(threads) },
+                    )
+                    .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "JX-VGPU Real GGUF Batched Inference Benchmark | {} ({}, {}T, ctx={}, {} tok/req)",
+                        report.primary_weight_format,
+                        report.selected_isa,
+                        report.threads_used,
+                        report.context_length,
+                        report.max_new_tokens
+                    );
+                    println!(
+                        "Model: {} | Load: {:.1} ms | Resident Weights: {:.2} MiB",
+                        report.model_path,
+                        report.load_time_ms,
+                        report.resident_weight_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    println!("--------------------------------------------------------------------------------");
+                    println!(
+                        "{:<8} {:<12} {:<14} {:<14} {:<10} {:<8}",
+                        "BATCH", "TOTAL (ms)", "MS / REQ", "AGG TOK/S", "SPEEDUP", "PARITY"
+                    );
+                    for p in &report.points {
+                        let speedup_str = format!("{:.2}x", p.speedup_vs_b1);
+                        println!(
+                            "{:<8} {:<12.1} {:<14.2} {:<14.1} {:<10} {}",
+                            p.batch_size,
+                            p.metrics.elapsed_ms,
+                            p.per_request_latency_ms,
+                            p.metrics.aggregate_decode_tok_per_sec,
+                            speedup_str,
+                            if p.exact_parity_vs_b1 {
+                                "EXACT"
+                            } else {
+                                "DIFF"
+                            }
+                        );
+                    }
                 }
                 Ok(true)
             }
@@ -1140,6 +1225,30 @@ mod tests {
             bench.command,
             Commands::Benchmark {
                 target: Some(BenchmarkCommands::System)
+            }
+        ));
+
+        let batch = Cli::try_parse_from([
+            "jxvgpu",
+            "--json",
+            "benchmark",
+            "batch",
+            "--model",
+            "model.gguf",
+            "--batches",
+            "1,2,4,8",
+            "--max-tokens",
+            "16",
+            "--ctx",
+            "128",
+            "--threads",
+            "4",
+        ])
+        .expect("parse benchmark batch");
+        assert!(matches!(
+            batch.command,
+            Commands::Benchmark {
+                target: Some(BenchmarkCommands::Batch { .. })
             }
         ));
     }

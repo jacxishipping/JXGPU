@@ -5,10 +5,11 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-pub use jxvgpu_ai::{GenerationConfig, TextGenerationResult, ValidatedModelSpec};
 use jxvgpu_ai::{
-    InferenceEngine, ModelMemoryManager, TransformerConfig, TransformerModel, WeightFormat,
+    BatchExecutionMetrics, ContinuousBatchScheduler, InferenceEngine, InferenceRequest,
+    ModelMemoryManager, TransformerConfig, TransformerModel, WeightFormat,
 };
+pub use jxvgpu_ai::{GenerationConfig, TextGenerationResult, ValidatedModelSpec};
 use jxvgpu_core::{
     detect_cpu_capabilities, AbiInfo, CppKernelBridge, CpuCapabilities, JxError, JxResult,
     RuntimeConfig, SimdTier,
@@ -81,6 +82,30 @@ pub struct BenchmarkReport {
     pub logical_cores: usize,
     pub detected_simd: Vec<String>,
     pub cases: Vec<BenchmarkCaseResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GgufBatchPoint {
+    pub batch_size: usize,
+    pub exact_parity_vs_b1: bool,
+    pub per_request_latency_ms: f64,
+    pub speedup_vs_b1: f64,
+    pub metrics: BatchExecutionMetrics,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GgufBatchBenchmarkReport {
+    pub runtime_version: String,
+    pub cpu_model: String,
+    pub model_path: String,
+    pub primary_weight_format: String,
+    pub selected_isa: SimdTier,
+    pub threads_used: usize,
+    pub max_new_tokens: usize,
+    pub context_length: usize,
+    pub load_time_ms: f64,
+    pub resident_weight_bytes: u64,
+    pub points: Vec<GgufBatchPoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,6 +936,138 @@ impl JxVgpuRuntime {
             threads_used: threads,
             load_time_ms,
             output,
+        })
+    }
+
+    /// Benchmarks genuine batched continuous decoding on a real pretrained `.gguf` model across
+    /// the requested `batch_sizes` (e.g. `[1, 2, 4, 8, 16]`), verifying exact greedy token parity
+    /// against single-sequence decoding (R7.3, R7.4).
+    pub fn benchmark_gguf_batch(
+        &self,
+        model_path: &Path,
+        batch_sizes: &[usize],
+        max_new_tokens: usize,
+        max_ctx: Option<usize>,
+        threads_override: Option<usize>,
+    ) -> JxResult<GgufBatchBenchmarkReport> {
+        if batch_sizes.is_empty() || batch_sizes.contains(&0) {
+            return Err(JxError::InvalidArgument(
+                "batch_sizes must be non-empty and contain values >= 1".into(),
+            ));
+        }
+        let threads = threads_override
+            .unwrap_or(self.host.logical_cores)
+            .clamp(1, self.host.logical_cores.max(1));
+        let budget = self.config.effective_global_memory_budget_bytes(&self.host);
+        let mem = VirtualMemoryEngine::new("JX-VGPU-BATCH", MemoryPolicy::with_budget(budget));
+        let mem_mgr = Arc::new(ModelMemoryManager::new(mem));
+        let disp = SimdDispatcher::new(&self.host, None, threads);
+        let selected_isa = disp.selected_isa();
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            threads,
+            SchedulingPolicy::Throughput,
+        )));
+
+        let t_load = Instant::now();
+        let model = Arc::new(TransformerModel::from_gguf_file(
+            model_path,
+            max_ctx,
+            Arc::clone(&mem_mgr),
+            disp,
+            exec,
+        )?);
+        let load_time_ms = t_load.elapsed().as_secs_f64() * 1e3;
+        let primary_weight_format = model.weight_format().to_string();
+        let context_length = model.config().max_seq_len;
+        let resident_weight_bytes = mem_mgr.breakdown().weight_bytes;
+
+        let tokenizer = model.tokenizer().ok_or_else(|| {
+            JxError::Unsupported("GGUF model has no embedded tokenizer for batch benchmark".into())
+        })?;
+        let prompt_templates = [
+            "Once upon a time",
+            "One day, a little dog",
+            "In a small village",
+            "Lily wanted to play",
+        ];
+        let encoded_prompts: Vec<Vec<u32>> = prompt_templates
+            .iter()
+            .map(|p| tokenizer.encode(p, None))
+            .collect();
+        let eos_id = tokenizer.eos_token_id();
+
+        // Compute exact single-sequence greedy references for each distinct prompt template.
+        let engine = InferenceEngine::new(Arc::clone(&model));
+        let mut ref_outputs: Vec<Vec<u32>> = Vec::with_capacity(encoded_prompts.len());
+        for p in &encoded_prompts {
+            let res = engine.generate(
+                p,
+                &GenerationConfig {
+                    max_new_tokens,
+                    temperature: 0.0,
+                    eos_token_id: eos_id,
+                    stop_on_eos: true,
+                    ..GenerationConfig::default()
+                },
+            )?;
+            ref_outputs.push(res.generated_tokens);
+        }
+
+        let mut points = Vec::with_capacity(batch_sizes.len());
+        let mut b1_tps: Option<f64> = None;
+
+        for &bsz in batch_sizes {
+            let mut sched = ContinuousBatchScheduler::try_new(Arc::clone(&model), bsz)?;
+            for req_idx in 0..bsz {
+                let tpl_idx = req_idx % encoded_prompts.len();
+                sched.try_enqueue(InferenceRequest {
+                    request_id: (req_idx + 1) as u64,
+                    prompt_tokens: encoded_prompts[tpl_idx].clone(),
+                    max_new_tokens,
+                    eos_token_id: eos_id,
+                    generation_config: Some(GenerationConfig {
+                        max_new_tokens,
+                        temperature: 0.0,
+                        eos_token_id: eos_id,
+                        stop_on_eos: true,
+                        ..GenerationConfig::default()
+                    }),
+                })?;
+            }
+            let (outputs, metrics) = sched.run_until_empty_with_metrics()?;
+            let mut exact_parity = outputs.len() == bsz;
+            if exact_parity {
+                for (req_idx, (_, toks)) in outputs.iter().enumerate() {
+                    let tpl_idx = req_idx % ref_outputs.len();
+                    if toks != &ref_outputs[tpl_idx] {
+                        exact_parity = false;
+                        break;
+                    }
+                }
+            }
+            let base_tps = *b1_tps.get_or_insert(metrics.aggregate_decode_tok_per_sec.max(1e-6));
+            let speedup = metrics.aggregate_decode_tok_per_sec / base_tps;
+            points.push(GgufBatchPoint {
+                batch_size: bsz,
+                exact_parity_vs_b1: exact_parity,
+                per_request_latency_ms: metrics.elapsed_ms / (bsz as f64),
+                speedup_vs_b1: speedup,
+                metrics,
+            });
+        }
+
+        Ok(GgufBatchBenchmarkReport {
+            runtime_version: RUNTIME_VERSION.to_string(),
+            cpu_model: self.host.model_name.clone(),
+            model_path: model_path.display().to_string(),
+            primary_weight_format,
+            selected_isa,
+            threads_used: threads,
+            max_new_tokens,
+            context_length,
+            load_time_ms,
+            resident_weight_bytes,
+            points,
         })
     }
 
