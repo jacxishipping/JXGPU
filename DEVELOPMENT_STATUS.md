@@ -12,6 +12,8 @@
 - **JXV-M08 (SDK surface):** Extended `ComputeKernel` and the C ABI with FP32 dot product, Softmax, GELU, LayerNorm (optional bias), and RMSNorm; mirrored them in the C header, C++20 RAII SDK, and Python ctypes SDK. Python `Buffer`/`CommandQueue` are context managers.
 - **JXV-L05 (Python packaging):** Added `bindings/python/pyproject.toml` (setuptools, `numpy` extra), zero-copy `write_f32` for contiguous NumPy `float32` arrays, and `read_into_f32` for list/NumPy destinations.
 - **Queue ordering:** Found that `CommandQueue` tasks execute concurrently and out of order; documented the requirement to `synchronize` between dependent kernels and updated the C++/Python SDK tests accordingly.
+- **Toolchain and validation closure:** Created an ignored `.venv` with NumPy, setuptools, build, pytest, CMake, and Ninja, and used the installed MSVC 14.52 Build Tools. Standalone C++20 ABI tests (`ctest` 1/1), the C++20 RAII SDK test, and a built/installed Python wheel now pass locally.
+- **Python packaging metadata:** Replaced the deprecated license table with an SPDX expression, added a package README, and raised the setuptools floor to 77 so the sdist and wheel build without warnings.
 
 ### 2. Validation
 | Suite | Command | Result |
@@ -20,7 +22,9 @@
 | API tests | `cargo test -p jxvgpu-api` | PASS |
 | Strict clippy | `cargo clippy -p jxvgpu-api -p jxvgpu-runtime -p jxvgpu-cli --all-targets -- -D warnings` | PASS |
 | Python SDK | `python bindings/python/test_jxvgpu.py` | PASS (vec_add, matmul, vec_mul, relu, dot, softmax, gelu, layer_norm, rms_norm) |
-| C++ SDK | `cl`/`cmake` unavailable in this shell | NOT RUN — header/test updated but not compiled locally |
+| C++20 ABI (CMake/CTest) | `ctest --test-dir build-cpp-verify --output-on-failure` | PASS (1/1, MSVC 19.52, ABI 0.5.0) |
+| C++ SDK | `cl ... bindings/cpp/test_cpp_sdk.cpp` + `build-cpp-verify/test_cpp_sdk.exe` | PASS |
+| Python wheel | `python -m build bindings/python --outdir build-python` + install/smoke | PASS (warning-free sdist + wheel) |
 
 Reference-host measurements (Xeon 8259CL, 4P/8L): memory 64 MiB write/read/copy 6.65/9.86/8.74 GB/s; 1 MiB allocation fresh 14.4 µs vs pooled 41.3 µs; 4096-task submit/wait 25.2 µs (1T) vs 28.7 µs (8T).
 

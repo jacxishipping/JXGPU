@@ -17,7 +17,7 @@ This document records what has actually been verified, what has not, and what mu
 | C++20 kernels / ABI handshake | Ready on x86_64 | Scalar, AVX2+FMA, AVX-512 TUs compile through Cargo and pass numerical parity tests; ABI version handshake is enforced at startup. |
 | SIMD dispatch safety | Ready on x86_64 | Runtime CPUID dispatch; AVX2 kernels only selected when FMA is present, otherwise Scalar. |
 | ARM NEON | **Not validated** | Kernels are compile-guarded and present, but no aarch64 hardware was available to execute them. |
-| Standalone CMake C++ test | **Not run in latest shell** | `ctest` passed in an earlier session; the current environment has no CMake/MSVC `cl`. |
+| Standalone CMake C++ test | Ready on x86_64 | `ctest --test-dir build-cpp-verify`: 1/1 passed with MSVC 19.52, CMake 4.5.1, and Ninja 1.13.2 (2026-12-15). |
 | AI inference | Ready (functionally) | GGUF v2/v3 loader, tokenizer, sampler, GQA, KV cache, and transformer tests pass; 48/48 greedy parity vs `llama.cpp b13269` was recorded on real `stories15M` Q4_0/Q8_0 models. |
 | AI parity re-run | **Pending** | Must be repeated after the latest SIMD/attention dispatcher changes; no GGUF model or `llama.cpp` binary is available locally. |
 | Performance | Ready with caveats | `PERFORMANCE.md` records reproducible before/after numbers; `jxvgpu benchmark memory|alloc|scheduler` now reports live bandwidth, allocation, and scheduler overhead. ARM and AVX2-without-FMA paths remain unmeasured. |
@@ -41,17 +41,18 @@ These gates passed and are reproducible from the repository:
 - `jxvgpu doctor` on the packaged Windows release bundle (recorded in `DEVELOPMENT_STATUS.md`)
 - `jxvgpu benchmark memory|alloc|scheduler` sub-benchmarks reporting live memory bandwidth, allocation latency, and scheduler overhead
 - Python SDK end-to-end test over the C ABI (vector/matmul/activation/normalization primitives)
+- Standalone C++20 ABI test via CMake/CTest (1/1) and the C++20 RAII SDK test on Windows MSVC 19.52
+- Python SDK sdist/wheel build warning-free, wheel install, and imported-package smoke test
 
 ## 3. Open Gates Before GA
 
 | Gate | Why it is open | Exit criterion |
 | --- | --- | --- |
 | ARM NEON runtime validation | No aarch64 hardware in this environment | NEON parity tests pass on real aarch64 hardware (native or emulated with documented caveats). |
-| Standalone C++20 ABI test | CMake/MSVC unavailable in the current shell | `ctest --test-dir build-cpp` and the C++ SDK test pass on a clean checkout. |
 | GGUF `llama.cpp` parity re-run | No model or reference binary available locally | 48/48 (or better) exact greedy tokens on Q4_0 and Q8_0 after the latest dispatcher changes. |
 | Physical 2-host LAN soak | Requires two machines | Sustained distributed workload over real network with worker kill/failover, documented in `DEVELOPMENT_STATUS.md`. |
 | Signed release provenance | Requires GPG/Sigstore keys | Release artifacts signed/attested in CI with verifiable provenance. |
-| SDK breadth (`JXV-M08`, `JXV-L05`) | C/C++/Python expose vector, matmul, activation, normalization, and dot primitives, but tensor-object operations and AI inference are not yet exposed; the Python wheel has not been built in this shell (no setuptools) | Bindings cover the documented SDK surface and a wheel installs cleanly. |
+| SDK breadth (`JXV-M08`, `JXV-L05`) | The Python wheel now builds and installs cleanly, but C/C++/Python still expose only vector, matmul, activation, normalization, and dot primitives; tensor-object operations and AI inference are not exposed | Bindings cover the documented SDK surface and a wheel installs cleanly. |
 | NUMA-aware allocation (`JXV-M05`) | Allocation is topology-aware for sizing but not NUMA-bound | Optional NUMA-local allocation path with tests on a multi-node host. |
 
 ## 4. Risk Register

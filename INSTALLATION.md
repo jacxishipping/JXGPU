@@ -11,6 +11,17 @@
 
 ---
 
+### Optional local validation toolchain
+
+The full SDK and C++ test suite uses an isolated Python environment:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install numpy setuptools build pytest cmake ninja
+```
+
+On Linux/macOS, use `.venv/bin/python` instead. The C++ compiler is still provided by Visual Studio Build Tools on Windows or GCC/Clang on Linux; CMake and Ninja are only needed for the standalone C++ tests.
+
 ## 2. Building from Source
 
 ```bash
