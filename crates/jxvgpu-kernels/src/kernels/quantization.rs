@@ -30,16 +30,8 @@ pub fn quantize_symmetric_i8(input: &[f32]) -> JxResult<QuantizedTensorI8> {
         }
     }
 
-    let scale = if max_abs > 0.0 {
-        max_abs / 127.0
-    } else {
-        1.0
-    };
-    let inv_scale = if max_abs > 0.0 {
-        127.0 / max_abs
-    } else {
-        0.0
-    };
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
 
     let mut data = Vec::with_capacity(input.len());
     for &x in input {

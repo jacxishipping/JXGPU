@@ -44,18 +44,30 @@ pub struct NodeTlsCredentials {
 
 impl NodeTlsCredentials {
     /// Persists the CA cert, node cert, and PKCS#8 private key as PEM files for multi-host deployment.
-    pub fn save_pem_files(&self, ca_path: &Path, cert_path: &Path, key_path: &Path) -> JxResult<()> {
+    pub fn save_pem_files(
+        &self,
+        ca_path: &Path,
+        cert_path: &Path,
+        key_path: &Path,
+    ) -> JxResult<()> {
         for p in [ca_path, cert_path, key_path] {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let ca_pem = pem::encode(&pem::Pem::new("CERTIFICATE", self.ca_cert_der.as_ref().to_vec()));
-        let cert_pem = pem::encode(&pem::Pem::new("CERTIFICATE", self.cert_der.as_ref().to_vec()));
+        let ca_pem = pem::encode(&pem::Pem::new(
+            "CERTIFICATE",
+            self.ca_cert_der.as_ref().to_vec(),
+        ));
+        let cert_pem = pem::encode(&pem::Pem::new(
+            "CERTIFICATE",
+            self.cert_der.as_ref().to_vec(),
+        ));
         let key_pem = pem::encode(&pem::Pem::new("PRIVATE KEY", self.key_der.clone()));
         std::fs::write(ca_path, ca_pem)?;
         std::fs::write(cert_path, cert_pem)?;
         std::fs::write(key_path, key_pem)?;
+        set_private_file_permissions(key_path)?;
         Ok(())
     }
 
@@ -63,8 +75,9 @@ impl NodeTlsCredentials {
     pub fn load_pem_files(ca_path: &Path, cert_path: &Path, key_path: &Path) -> JxResult<Self> {
         let parse_der = |path: &Path| -> JxResult<Vec<u8>> {
             let text = std::fs::read_to_string(path)?;
-            let parsed = pem::parse(text)
-                .map_err(|e| JxError::Config(format!("failed to parse PEM {}: {e}", path.display())))?;
+            let parsed = pem::parse(text).map_err(|e| {
+                JxError::Config(format!("failed to parse PEM {}: {e}", path.display()))
+            })?;
             Ok(parsed.into_contents())
         };
         Ok(Self {
@@ -214,6 +227,32 @@ impl WorkerIdentityKey {
         to_hex(self.signing_key.verifying_key().as_bytes())
     }
 
+    /// Persists the worker's 32-byte Ed25519 secret seed as hex with `0600` permissions on Unix (JXV-H09).
+    pub fn save_key_file(&self, path: &Path) -> JxResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, to_hex(&self.signing_key.to_bytes()))?;
+        set_private_file_permissions(path)?;
+        Ok(())
+    }
+
+    /// Loads a persisted worker Ed25519 identity key from `path`.
+    pub fn load_key_file(worker_id: impl Into<String>, path: &Path) -> JxResult<Self> {
+        let hex = std::fs::read_to_string(path)?;
+        let raw = from_hex(hex.trim())?;
+        let seed: [u8; 32] = raw.try_into().map_err(|_| {
+            JxError::Config(format!(
+                "invalid Ed25519 key seed length in {}",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            worker_id: worker_id.into(),
+            signing_key: SigningKey::from_bytes(&seed),
+        })
+    }
+
     /// Produces a fresh timestamped Ed25519 signature proving ownership of `worker_id`.
     pub fn sign_registration(&self) -> SignedWorkerIdentity {
         let ts = SystemTime::now()
@@ -332,6 +371,19 @@ pub fn read_message<R: Read>(stream: &mut R) -> JxResult<WireMessage> {
     decode_payload(&payload)
 }
 
+fn set_private_file_permissions(path: &Path) -> JxResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -372,6 +424,21 @@ mod tests {
 
         // Reject unlisted public key
         assert!(verify_worker_identity(&signed, Some(&["00".repeat(32)])).is_err());
+
+        // Persisted Ed25519 key roundtrip (JXV-H09)
+        let tmp_key =
+            std::env::temp_dir().join(format!("jxvgpu_test_ed25519_{}.key", std::process::id()));
+        key.save_key_file(&tmp_key).expect("save key");
+        let reloaded =
+            WorkerIdentityKey::load_key_file("worker-alpha", &tmp_key).expect("load key");
+        assert_eq!(reloaded.public_key_hex(), key.public_key_hex());
+        let _ = std::fs::remove_file(&tmp_key);
+
+        // Reject malformed incoming frames (0-byte and oversized length prefix)
+        let mut zero_len: &[u8] = &[0, 0, 0, 0];
+        assert!(read_message(&mut zero_len).is_err());
+        let mut huge_len: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(read_message(&mut huge_len).is_err());
     }
 
     #[test]

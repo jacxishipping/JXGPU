@@ -132,6 +132,32 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.jxvgpu_queue_vec_add_f32.restype = ctypes.c_int32
 
+    lib.jxvgpu_queue_vec_mul_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.jxvgpu_queue_vec_mul_f32.restype = ctypes.c_int32
+
+    lib.jxvgpu_queue_relu_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.jxvgpu_queue_relu_f32.restype = ctypes.c_int32
+
+    lib.jxvgpu_queue_dot_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.jxvgpu_queue_dot_f32.restype = ctypes.c_int32
+
     lib.jxvgpu_queue_matmul_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -175,6 +201,12 @@ class Buffer:
             self._lib.jxvgpu_buffer_free(self._handle)
             self._handle = None
 
+    def __enter__(self) -> "Buffer":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def __del__(self) -> None:
         self.close()
 
@@ -190,6 +222,24 @@ class CommandQueue:
         )
         _check_status(self._lib, "jxvgpu_queue_vec_add_f32", status)
 
+    def vec_mul_f32(self, a: Buffer, b: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_vec_mul_f32(
+            self._handle, a._handle, b._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_vec_mul_f32", status)
+
+    def relu_f32(self, inp: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_relu_f32(
+            self._handle, inp._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_relu_f32", status)
+
+    def dot_f32(self, a: Buffer, b: Buffer, out: Buffer, elements: int) -> None:
+        status = self._lib.jxvgpu_queue_dot_f32(
+            self._handle, a._handle, b._handle, out._handle, elements
+        )
+        _check_status(self._lib, "jxvgpu_queue_dot_f32", status)
+
     def matmul_f32(self, a: Buffer, b: Buffer, c: Buffer, m: int, k: int, n: int) -> None:
         status = self._lib.jxvgpu_queue_matmul_f32(
             self._handle, a._handle, b._handle, c._handle, m, k, n
@@ -204,6 +254,12 @@ class CommandQueue:
         if self._handle:
             self._lib.jxvgpu_queue_destroy(self._handle)
             self._handle = None
+
+    def __enter__(self) -> "CommandQueue":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def __del__(self) -> None:
         self.close()

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+if [[ -z "${VERSION}" ]]; then
+  echo "ERROR: Could not extract workspace version from Cargo.toml" >&2
+  exit 1
+fi
 ARCH="$(uname -m)"
 OUT_ROOT="$(pwd)/build-release"
 BUNDLE_DIR="${OUT_ROOT}/jxvgpu-${VERSION}-linux-${ARCH}"
 
-echo "Building release CLI and C ABI shared library..."
+echo "Building release CLI and C ABI shared library (v${VERSION})..."
 cargo build --release -p jxvgpu-cli -p jxvgpu-api
 
 rm -rf "${BUNDLE_DIR}"
@@ -16,8 +20,8 @@ cp target/release/jxvgpu "${BUNDLE_DIR}/bin/"
 cp target/release/libjxvgpu_api.so "${BUNDLE_DIR}/lib/"
 cp bindings/c/jxvgpu.h "${BUNDLE_DIR}/include/c/"
 cp bindings/cpp/jxvgpu.hpp "${BUNDLE_DIR}/include/cpp/"
-cp bindings/python/jxvgpu.py "${BUNDLE_DIR}/python/"
-cp README.md LICENSE SECURITY.md API_REFERENCE.md INSTALLATION.md COMPATIBILITY.md CHANGELOG.md "${BUNDLE_DIR}/docs/"
+cp bindings/python/jxvgpu.py bindings/python/pyproject.toml "${BUNDLE_DIR}/python/"
+cp README.md LICENSE SECURITY.md API_REFERENCE.md INSTALLATION.md COMPATIBILITY.md PRODUCTION_READINESS.md PERFORMANCE.md CHANGELOG.md "${BUNDLE_DIR}/docs/"
 cp Cargo.lock "${BUNDLE_DIR}/SBOM-Cargo.lock"
 
 TAR_PATH="${OUT_ROOT}/jxvgpu-${VERSION}-linux-${ARCH}.tar.gz"

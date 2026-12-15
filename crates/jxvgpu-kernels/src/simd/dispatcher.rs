@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use jxvgpu_core::{CpuCapabilities, JxResult, SimdTier};
+use jxvgpu_core::{CppKernelBridge, CpuCapabilities, JxResult, SimdTier};
 
 use crate::simd::{avx2, avx512, neon, scalar, x86};
 
@@ -31,6 +31,7 @@ pub struct DispatchReceipt {
 #[derive(Debug, Clone)]
 pub struct SimdDispatcher {
     selected_isa: SimdTier,
+    has_f16c: bool,
     max_threads: usize,
 }
 
@@ -49,6 +50,7 @@ impl SimdDispatcher {
 
         Self {
             selected_isa,
+            has_f16c: host.simd.f16c,
             max_threads: max_threads.max(1),
         }
     }
@@ -90,11 +92,7 @@ impl SimdDispatcher {
             .saturating_mul(k as u64)
             .saturating_mul(n as u64);
         let use_mt = self.max_threads > 1 && m >= 4 && flops >= MATMUL_MT_THRESHOLD_FLOPS;
-        let threads = if use_mt {
-            self.max_threads.min(m)
-        } else {
-            1
-        };
+        let threads = if use_mt { self.max_threads.min(m) } else { 1 };
         let mode = match (self.selected_isa, use_mt) {
             (SimdTier::Scalar, false) => DispatchMode::SingleThreadedScalar,
             (SimdTier::Scalar, true) => DispatchMode::ParallelScalar,
@@ -113,7 +111,7 @@ impl SimdDispatcher {
     pub fn dispatch_vec_add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
         match self.selected_isa {
             SimdTier::Avx512 => avx512::vec_add_f32(a, b, out),
-            SimdTier::Avx2Fma | SimdTier::Avx2 => avx2::vec_add_f32(a, b, out),
+            SimdTier::Avx2Fma => avx2::vec_add_f32(a, b, out),
             SimdTier::Neon => neon::vec_add_f32(a, b, out),
             _ => scalar::vec_add_f32(a, b, out),
         }
@@ -122,7 +120,7 @@ impl SimdDispatcher {
     pub fn dispatch_vec_mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<()> {
         match self.selected_isa {
             SimdTier::Avx512 => avx512::vec_mul_f32(a, b, out),
-            SimdTier::Avx2Fma | SimdTier::Avx2 => avx2::vec_mul_f32(a, b, out),
+            SimdTier::Avx2Fma => avx2::vec_mul_f32(a, b, out),
             SimdTier::Neon => neon::vec_mul_f32(a, b, out),
             _ => scalar::vec_mul_f32(a, b, out),
         }
@@ -131,7 +129,7 @@ impl SimdDispatcher {
     pub fn dispatch_dot(&self, a: &[f32], b: &[f32]) -> JxResult<f32> {
         match self.selected_isa {
             SimdTier::Avx512 => avx512::dot_f32(a, b),
-            SimdTier::Avx2Fma | SimdTier::Avx2 => avx2::dot_f32(a, b),
+            SimdTier::Avx2Fma => avx2::dot_f32(a, b),
             SimdTier::Neon => neon::dot_f32(a, b),
             _ => scalar::dot_f32(a, b),
         }
@@ -140,9 +138,33 @@ impl SimdDispatcher {
     pub fn dispatch_relu(&self, input: &[f32], out: &mut [f32]) -> JxResult<()> {
         match self.selected_isa {
             SimdTier::Avx512 => avx512::relu_f32(input, out),
-            SimdTier::Avx2Fma | SimdTier::Avx2 => avx2::relu_f32(input, out),
+            SimdTier::Avx2Fma => avx2::relu_f32(input, out),
             SimdTier::Neon => neon::relu_f32(input, out),
             _ => scalar::relu_f32(input, out),
+        }
+    }
+
+    pub fn dispatch_reduce_sum(&self, input: &[f32]) -> JxResult<f32> {
+        match self.selected_isa {
+            SimdTier::Avx512 => CppKernelBridge::reduce_sum_f32_avx512(input),
+            SimdTier::Avx2Fma => CppKernelBridge::reduce_sum_f32_avx2(input),
+            SimdTier::Neon => CppKernelBridge::reduce_sum_f32_neon(input),
+            _ => CppKernelBridge::reduce_sum_f32_scalar(input),
+        }
+    }
+
+    pub fn dispatch_rms_norm(
+        &self,
+        input: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        eps: f32,
+    ) -> JxResult<()> {
+        match self.selected_isa {
+            SimdTier::Avx512 => CppKernelBridge::rms_norm_f32_avx512(input, weight, out, eps),
+            SimdTier::Avx2Fma => CppKernelBridge::rms_norm_f32_avx2(input, weight, out, eps),
+            SimdTier::Neon => CppKernelBridge::rms_norm_f32_neon(input, weight, out, eps),
+            _ => CppKernelBridge::rms_norm_f32_scalar(input, weight, out, eps),
         }
     }
 
@@ -160,33 +182,84 @@ impl SimdDispatcher {
     ) -> JxResult<()> {
         match self.selected_isa {
             SimdTier::Avx512 => avx512::matmul_rows_f32(a, b, c_rows, m, k, n, row_start, row_end),
-            SimdTier::Avx2Fma | SimdTier::Avx2 => {
-                avx2::matmul_rows_f32(a, b, c_rows, m, k, n, row_start, row_end)
-            }
+            SimdTier::Avx2Fma => avx2::matmul_rows_f32(a, b, c_rows, m, k, n, row_start, row_end),
             SimdTier::Neon => neon::matmul_rows_f32(a, b, c_rows, m, k, n, row_start, row_end),
             _ => scalar::matmul_rows_f32(a, b, c_rows, m, k, n, row_start, row_end),
         }
     }
 
-    /// Dispatches GGML `Q8_0` block dot product to C++20 AVX-512, AVX2+FMA, or Scalar kernel.
+    /// Dispatches GGML `Q8_0` single-row dot product.
     pub fn dispatch_dot_q8_0_f32(&self, q8_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
-        match self.selected_isa {
-            SimdTier::Avx512 => jxvgpu_core::CppKernelBridge::dot_q8_0_f32_avx512(q8_bytes, x),
-            SimdTier::Avx2Fma | SimdTier::Avx2 => {
-                jxvgpu_core::CppKernelBridge::dot_q8_0_f32_avx2(q8_bytes, x)
-            }
-            _ => jxvgpu_core::CppKernelBridge::dot_q8_0_f32_scalar(q8_bytes, x),
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::dot_q8_0_f32_avx512(q8_bytes, x),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::dot_q8_0_f32_avx2(q8_bytes, x),
+            (SimdTier::Neon, _) => CppKernelBridge::dot_q8_0_f32_neon(q8_bytes, x),
+            _ => CppKernelBridge::dot_q8_0_f32_scalar(q8_bytes, x),
         }
     }
 
-    /// Dispatches GGML `Q4_0` block dot product to C++20 AVX-512, AVX2+FMA, or Scalar kernel.
+    /// Dispatches GGML `Q4_0` single-row dot product.
     pub fn dispatch_dot_q4_0_f32(&self, q4_bytes: &[u8], x: &[f32]) -> JxResult<f32> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::dot_q4_0_f32_avx512(q4_bytes, x),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::dot_q4_0_f32_avx2(q4_bytes, x),
+            (SimdTier::Neon, _) => CppKernelBridge::dot_q4_0_f32_neon(q4_bytes, x),
+            _ => CppKernelBridge::dot_q4_0_f32_scalar(q4_bytes, x),
+        }
+    }
+
+    /// Dispatches multi-row FP32 matrix-vector multiply `out[rows] = W[rows, cols] * x[cols]`.
+    pub fn dispatch_matvec_f32(&self, w: &[f32], x: &[f32], out: &mut [f32]) -> JxResult<()> {
         match self.selected_isa {
-            SimdTier::Avx512 => jxvgpu_core::CppKernelBridge::dot_q4_0_f32_avx512(q4_bytes, x),
-            SimdTier::Avx2Fma | SimdTier::Avx2 => {
-                jxvgpu_core::CppKernelBridge::dot_q4_0_f32_avx2(q4_bytes, x)
-            }
-            _ => jxvgpu_core::CppKernelBridge::dot_q4_0_f32_scalar(q4_bytes, x),
+            SimdTier::Avx512 => CppKernelBridge::matvec_f32_avx512(w, x, out),
+            SimdTier::Avx2Fma => CppKernelBridge::matvec_f32_avx2(w, x, out),
+            SimdTier::Neon => CppKernelBridge::matvec_f32_neon(w, x, out),
+            _ => CppKernelBridge::matvec_f32_scalar(w, x, out),
+        }
+    }
+
+    /// Dispatches multi-row FP16 matrix-vector multiply using hardware F16C on AVX2/AVX-512.
+    pub fn dispatch_matvec_f16_f32(
+        &self,
+        w_f16_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matvec_f16_f32_avx512(w_f16_bytes, x, out),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matvec_f16_f32_avx2(w_f16_bytes, x, out),
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_f16_f32_neon(w_f16_bytes, x, out),
+            _ => CppKernelBridge::matvec_f16_f32_scalar(w_f16_bytes, x, out),
+        }
+    }
+
+    /// Dispatches multi-row GGML `Q8_0` matrix-vector multiply.
+    pub fn dispatch_matvec_q8_0_f32(
+        &self,
+        w_q8_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matvec_q8_0_f32_avx512(w_q8_bytes, x, out),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matvec_q8_0_f32_avx2(w_q8_bytes, x, out),
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_q8_0_f32_neon(w_q8_bytes, x, out),
+            _ => CppKernelBridge::matvec_q8_0_f32_scalar(w_q8_bytes, x, out),
+        }
+    }
+
+    /// Dispatches multi-row GGML `Q4_0` matrix-vector multiply.
+    pub fn dispatch_matvec_q4_0_f32(
+        &self,
+        w_q4_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matvec_q4_0_f32_avx512(w_q4_bytes, x, out),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matvec_q4_0_f32_avx2(w_q4_bytes, x, out),
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_q4_0_f32_neon(w_q4_bytes, x, out),
+            _ => CppKernelBridge::matvec_q4_0_f32_scalar(w_q4_bytes, x, out),
         }
     }
 }

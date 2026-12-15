@@ -44,12 +44,7 @@ pub fn layer_norm_f32(
 }
 
 /// Kernel 11: Root Mean Square Normalization `x / sqrt(mean(x^2) + eps) * weight`.
-pub fn rms_norm_f32(
-    input: &[f32],
-    weight: &[f32],
-    out: &mut [f32],
-    eps: f32,
-) -> JxResult<()> {
+pub fn rms_norm_f32(input: &[f32], weight: &[f32], out: &mut [f32], eps: f32) -> JxResult<()> {
     let n = input.len();
     if n == 0 {
         return Ok(());

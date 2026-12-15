@@ -210,13 +210,7 @@ impl Tensor {
         for r in 0..rows {
             let start = r * last_dim;
             let end = start + last_dim;
-            layer_norm_f32(
-                &src[start..end],
-                weight,
-                bias,
-                &mut out[start..end],
-                eps,
-            )?;
+            layer_norm_f32(&src[start..end], weight, bias, &mut out[start..end], eps)?;
         }
         Tensor::from_f32(&self.backend, self.shape().clone(), &out)
     }
@@ -256,7 +250,8 @@ mod tests {
 
     fn make_test_backend() -> TensorBackend {
         let host = detect_cpu_capabilities().expect("host detection");
-        let mem = VirtualMemoryEngine::new("JX-VGPU-CPU-0", MemoryPolicy::with_budget(64 * 1024 * 1024));
+        let mem =
+            VirtualMemoryEngine::new("JX-VGPU-CPU-0", MemoryPolicy::with_budget(64 * 1024 * 1024));
         let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
             4,
             SchedulingPolicy::Balanced,

@@ -129,7 +129,9 @@ mod tests {
         let engine = VirtualMemoryEngine::new("JX-VGPU-CPU-0", policy);
 
         let b1 = engine.allocate(32 * 1024).expect("32 KiB fits");
-        let b2 = engine.allocate(28 * 1024).expect("28 KiB (rounds to 32 KiB bucket) fits");
+        let b2 = engine
+            .allocate(28 * 1024)
+            .expect("28 KiB (rounds to 32 KiB bucket) fits");
         assert_eq!(engine.snapshot().pressure, MemoryPressure::Critical);
 
         // Exceeding quota fails cleanly without panicking.
@@ -139,7 +141,9 @@ mod tests {
         // Dropping b1 & b2 restores available budget and allows new allocation.
         drop(b1);
         drop(b2);
-        let recovered = engine.allocate(32 * 1024).expect("recovery allocation succeeds");
+        let recovered = engine
+            .allocate(32 * 1024)
+            .expect("recovery allocation succeeds");
         assert_eq!(recovered.size_bytes(), 32 * 1024);
 
         // JXV-H02 invariant: active_capacity + pool_cached must never exceed budget_bytes.
@@ -164,7 +168,10 @@ mod tests {
         let g2 = buf.map().expect("second concurrent read map");
         assert!(buf.is_mapped());
         assert_eq!(buf.active_map_count(), 2);
-        assert!(buf.free().is_err(), "cannot free while 2 readers are mapped");
+        assert!(
+            buf.free().is_err(),
+            "cannot free while 2 readers are mapped"
+        );
 
         drop(g1);
         assert!(

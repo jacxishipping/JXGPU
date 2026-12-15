@@ -45,7 +45,9 @@ impl AlignedBlock {
             })?;
 
         let layout = Layout::from_size_align(capacity, alignment).map_err(|e| {
-            JxError::InvalidArgument(format!("invalid memory layout ({capacity}, {alignment}): {e}"))
+            JxError::InvalidArgument(format!(
+                "invalid memory layout ({capacity}, {alignment}): {e}"
+            ))
         })?;
 
         // SAFETY: `layout.size() > 0` is guaranteed since `requested_bytes > 0`.

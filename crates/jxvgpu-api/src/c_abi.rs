@@ -29,9 +29,8 @@ fn clear_last_error() {
 
 fn set_last_error(msg: impl Into<String>) {
     let sanitized = msg.into().replace('\0', " ");
-    let cstr = CString::new(sanitized).unwrap_or_else(|_| {
-        CString::new("jxvgpu internal error").expect("static CString")
-    });
+    let cstr = CString::new(sanitized)
+        .unwrap_or_else(|_| CString::new("jxvgpu internal error").expect("static CString"));
     LAST_ERROR.with(|slot| {
         *slot.borrow_mut() = Some(cstr);
     });
@@ -363,6 +362,85 @@ pub unsafe extern "C" fn jxvgpu_queue_vec_add_f32(
     })
 }
 
+/// Enqueues FP32 elementwise vector multiplication `out = a * b` on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_vec_mul_f32(
+    queue: *const JxVgpuQueueHandle,
+    a: *const JxVgpuBufferHandle,
+    b: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || a.is_null() || b.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_vec_mul_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::VectorMulF32 {
+            a: (*a).0.clone(),
+            b: (*b).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
+
+/// Enqueues FP32 ReLU activation `out[i] = max(0, input[i])` on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_relu_f32(
+    queue: *const JxVgpuQueueHandle,
+    input: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || input.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_relu_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::ReluF32 {
+            input: (*input).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
+
+/// Enqueues FP32 dot product `out[0] = sum(a[i] * b[i])` on `queue`.
+///
+/// # Safety
+/// All handle pointers must be valid and non-null; `out` must hold at least 4 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_queue_dot_f32(
+    queue: *const JxVgpuQueueHandle,
+    a: *const JxVgpuBufferHandle,
+    b: *const JxVgpuBufferHandle,
+    out: *const JxVgpuBufferHandle,
+    elements: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if queue.is_null() || a.is_null() || b.is_null() || out.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_queue_dot_f32: null handle argument".into(),
+            ));
+        }
+        (*queue).0.execute(ComputeKernel::DotProductF32 {
+            a: (*a).0.clone(),
+            b: (*b).0.clone(),
+            out: (*out).0.clone(),
+            elements,
+        })
+    })
+}
+
 /// Enqueues dense FP32 matrix multiplication `c[m, n] = a[m, k] * b[k, n]` on `queue`.
 ///
 /// # Safety
@@ -418,6 +496,9 @@ mod tests {
 
     #[test]
     fn c_abi_reports_last_error_and_clears_on_success() {
+        let _guard = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // SAFETY: Passing null triggers INVALID_ARG without dereferencing.
         let rc = unsafe { jxvgpu_device_create_cpu(0, 0, std::ptr::null_mut()) };
         assert_eq!(rc, JXVGPU_ERR_INVALID_ARG);

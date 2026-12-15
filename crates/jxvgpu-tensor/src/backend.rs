@@ -23,11 +23,7 @@ pub struct TensorBackend {
 }
 
 impl TensorBackend {
-    pub fn new(
-        host: CpuCapabilities,
-        memory: VirtualMemoryEngine,
-        kernels: KernelEngine,
-    ) -> Self {
+    pub fn new(host: CpuCapabilities, memory: VirtualMemoryEngine, kernels: KernelEngine) -> Self {
         Self {
             host,
             memory,

@@ -109,8 +109,7 @@ impl VirtualMemoryEngine {
             let has_exact_hit = MemoryPool::bucket_size_for(size_bytes, &self.inner.policy)
                 .is_some_and(|_| pool.cached_bytes() >= planned_capacity);
             if !has_exact_hit
-                || current_active
-                    .saturating_add(pool.cached_bytes())
+                || current_active.saturating_add(pool.cached_bytes())
                     > self.inner.policy.budget_bytes
             {
                 pool.trim_all();
@@ -128,7 +127,9 @@ impl VirtualMemoryEngine {
         {
             pool.trim_all();
         }
-        self.inner.tracker.set_pool_cached_bytes(pool.cached_bytes());
+        self.inner
+            .tracker
+            .set_pool_cached_bytes(pool.cached_bytes());
         self.inner
             .tracker
             .record_alloc(size_bytes as u64, actual_cap, hit);
@@ -472,6 +473,33 @@ pub struct BufferMapGuard<'a> {
     guard: RwLockReadGuard<'a, Option<AlignedBlock>>,
 }
 
+impl BufferMapGuard<'_> {
+    /// Returns a zero-copy typed `&[f32]` view over the first `elements` floats in the mapped buffer.
+    pub fn as_f32_slice(&self, elements: usize) -> JxResult<&[f32]> {
+        let byte_len = elements
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                JxError::InvalidArgument("as_f32_slice element count overflow".into())
+            })?;
+        let bytes: &[u8] = self;
+        if byte_len > bytes.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "as_f32_slice requested {byte_len} B, buffer holds {} B",
+                bytes.len()
+            )));
+        }
+        let ptr = bytes.as_ptr();
+        if !(ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            return Err(JxError::Device(
+                "mapped buffer pointer is not 4-byte aligned for f32 access".into(),
+            ));
+        }
+        // SAFETY: `bytes` is live for the lifetime of `&self`, `ptr` is verified 4-byte aligned,
+        // `byte_len <= bytes.len()`, and `f32` has no invalid bit patterns.
+        Ok(unsafe { std::slice::from_raw_parts(ptr as *const f32, elements) })
+    }
+}
+
 impl Deref for BufferMapGuard<'_> {
     type Target = [u8];
 
@@ -492,6 +520,33 @@ impl Drop for BufferMapGuard<'_> {
 pub struct BufferMapMutGuard<'a> {
     buffer: &'a DeviceBuffer,
     guard: RwLockWriteGuard<'a, Option<AlignedBlock>>,
+}
+
+impl BufferMapMutGuard<'_> {
+    /// Returns a zero-copy mutable `&mut [f32]` view over the first `elements` floats in the mapped buffer.
+    pub fn as_f32_slice_mut(&mut self, elements: usize) -> JxResult<&mut [f32]> {
+        let byte_len = elements
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                JxError::InvalidArgument("as_f32_slice_mut element count overflow".into())
+            })?;
+        let bytes: &mut [u8] = self;
+        if byte_len > bytes.len() {
+            return Err(JxError::InvalidArgument(format!(
+                "as_f32_slice_mut requested {byte_len} B, buffer holds {} B",
+                bytes.len()
+            )));
+        }
+        let ptr = bytes.as_mut_ptr();
+        if !(ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            return Err(JxError::Device(
+                "mapped mutable buffer pointer is not 4-byte aligned for f32 access".into(),
+            ));
+        }
+        // SAFETY: `&mut self` guarantees exclusive access via the `RwLockWriteGuard`, `ptr` is
+        // verified 4-byte aligned, `byte_len <= bytes.len()`, and `f32` has no invalid bit patterns.
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, elements) })
+    }
 }
 
 impl Deref for BufferMapMutGuard<'_> {

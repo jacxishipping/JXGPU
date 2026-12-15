@@ -24,6 +24,22 @@ pub enum AllowlistedTask {
     },
     /// FP32 dot product over a partitioned chunk.
     DotProductF32 { a: Vec<f32>, b: Vec<f32> },
+    /// FP32 sum reduction over a partitioned chunk.
+    ReduceSumF32 { data: Vec<f32> },
+    /// Batched row-wise RMSNorm over `[rows, cols]`.
+    RmsNormRowsF32 {
+        rows: usize,
+        cols: usize,
+        input: Vec<f32>,
+        weight: Vec<f32>,
+        eps: f32,
+    },
+    /// Batched row-wise Softmax over `[rows, cols]`.
+    SoftmaxRowsF32 {
+        rows: usize,
+        cols: usize,
+        input: Vec<f32>,
+    },
 }
 
 impl AllowlistedTask {
@@ -33,6 +49,9 @@ impl AllowlistedTask {
             AllowlistedTask::VectorMulF32 { .. } => "vector_mul_f32",
             AllowlistedTask::MatMulRowBlockF32 { .. } => "matmul_row_block_f32",
             AllowlistedTask::DotProductF32 { .. } => "dot_product_f32",
+            AllowlistedTask::ReduceSumF32 { .. } => "reduce_sum_f32",
+            AllowlistedTask::RmsNormRowsF32 { .. } => "rms_norm_rows_f32",
+            AllowlistedTask::SoftmaxRowsF32 { .. } => "softmax_rows_f32",
         }
     }
 
@@ -49,6 +68,38 @@ impl AllowlistedTask {
                 if a.len() != b.len() {
                     return Err(JxError::InvalidArgument(
                         "remote dot product slice length mismatch".into(),
+                    ));
+                }
+            }
+            AllowlistedTask::ReduceSumF32 { .. } => {}
+            AllowlistedTask::RmsNormRowsF32 {
+                rows,
+                cols,
+                input,
+                weight,
+                eps,
+            } => {
+                let expected = rows
+                    .checked_mul(*cols)
+                    .ok_or_else(|| JxError::InvalidArgument("rows * cols overflow".into()))?;
+                if input.len() != expected || weight.len() != *cols {
+                    return Err(JxError::InvalidArgument(
+                        "remote rms_norm dimensions do not match payload".into(),
+                    ));
+                }
+                if !eps.is_finite() || *eps <= 0.0 {
+                    return Err(JxError::InvalidArgument(
+                        "remote rms_norm eps must be finite and > 0".into(),
+                    ));
+                }
+            }
+            AllowlistedTask::SoftmaxRowsF32 { rows, cols, input } => {
+                let expected = rows
+                    .checked_mul(*cols)
+                    .ok_or_else(|| JxError::InvalidArgument("rows * cols overflow".into()))?;
+                if input.len() != expected {
+                    return Err(JxError::InvalidArgument(
+                        "remote softmax dimensions do not match payload".into(),
                     ));
                 }
             }
@@ -139,7 +190,7 @@ pub enum WireMessage {
         task_id: u64,
         task: AllowlistedTask,
     },
-    /// Coordinator -> Worker: cancel an in-flight job/task.
+    /// Coordinator -> Worker: cancel an in-flight or queued job/task.
     CancelTask { job_id: u64, task_id: u64 },
     /// Worker -> Coordinator: completed task result.
     TaskResult {
@@ -156,6 +207,12 @@ pub enum WireMessage {
         task_id: u64,
         worker_id: String,
         error: String,
+    },
+    /// Worker -> Coordinator: cooperative cancellation confirmation.
+    TaskCancelled {
+        job_id: u64,
+        task_id: u64,
+        worker_id: String,
     },
     /// Administrative status request (from CLI `jxvgpu server status` / `worker status`).
     ClusterStatusRequest,
@@ -238,6 +295,20 @@ mod tests {
             b: vec![1.0, 2.0],
         };
         assert!(bad.validate().is_err());
+
+        let bad_norm = AllowlistedTask::RmsNormRowsF32 {
+            rows: 2,
+            cols: 4,
+            input: vec![1.0; 8],
+            weight: vec![1.0; 4],
+            eps: -1.0,
+        };
+        assert!(bad_norm.validate().is_err());
+
+        // Malformed / fuzzed payload rejection
+        assert!(decode_payload(b"").is_err());
+        assert!(decode_payload(b"{not valid json").is_err());
+        assert!(decode_payload(b"{\"UnknownVariant\":123}").is_err());
 
         let msg = WireMessage::ExecuteTask {
             job_id: 7,

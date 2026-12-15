@@ -107,7 +107,9 @@ impl RuntimeConfig {
         let fraction_cap = ((base_ram as f64) * self.max_host_ram_fraction) as u64;
         let hard_cap = self.safe_host_ram_ceiling_bytes(host);
         let desired = self.max_global_memory_bytes.unwrap_or(fraction_cap);
-        desired.min(hard_cap).max(MIN_DEVICE_MEMORY_BYTES.min(base_ram))
+        desired
+            .min(hard_cap)
+            .max(MIN_DEVICE_MEMORY_BYTES.min(base_ram))
     }
 
     /// Computes the effective global worker thread budget across all virtual devices.
@@ -151,7 +153,9 @@ impl RuntimeConfig {
         match key {
             "max_host_ram_fraction" => {
                 candidate.max_host_ram_fraction = value.parse::<f64>().map_err(|_| {
-                    JxError::Config(format!("invalid float for max_host_ram_fraction: '{value}'"))
+                    JxError::Config(format!(
+                        "invalid float for max_host_ram_fraction: '{value}'"
+                    ))
                 })?;
             }
             "max_total_threads" => {
@@ -166,17 +170,16 @@ impl RuntimeConfig {
                 };
             }
             "max_global_memory_bytes" => {
-                candidate.max_global_memory_bytes = if value.eq_ignore_ascii_case("auto")
-                    || value.eq_ignore_ascii_case("none")
-                {
-                    None
-                } else {
-                    Some(value.parse::<u64>().map_err(|_| {
-                        JxError::Config(format!(
-                            "invalid integer for max_global_memory_bytes: '{value}'"
-                        ))
-                    })?)
-                };
+                candidate.max_global_memory_bytes =
+                    if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(value.parse::<u64>().map_err(|_| {
+                            JxError::Config(format!(
+                                "invalid integer for max_global_memory_bytes: '{value}'"
+                            ))
+                        })?)
+                    };
             }
             "allow_thread_oversubscription" => {
                 candidate.allow_thread_oversubscription = value.parse::<bool>().map_err(|_| {
@@ -187,7 +190,9 @@ impl RuntimeConfig {
             }
             "max_virtual_devices" => {
                 candidate.max_virtual_devices = value.parse::<usize>().map_err(|_| {
-                    JxError::Config(format!("invalid integer for max_virtual_devices: '{value}'"))
+                    JxError::Config(format!(
+                        "invalid integer for max_virtual_devices: '{value}'"
+                    ))
                 })?;
             }
             "auto_create_default_device" => {
@@ -237,7 +242,10 @@ mod tests {
             allow_thread_oversubscription: false,
             ..RuntimeConfig::default()
         };
-        assert!(matches!(bad_threads.validate(&host), Err(JxError::Config(_))));
+        assert!(matches!(
+            bad_threads.validate(&host),
+            Err(JxError::Config(_))
+        ));
 
         let ok_default = RuntimeConfig::default();
         assert!(ok_default.validate(&host).is_ok());

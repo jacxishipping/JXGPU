@@ -11,9 +11,7 @@ use jxvgpu_runtime::JxVgpuRuntime;
 /// zero data races, and exact numerical integrity.
 #[test]
 fn stress_concurrent_memory_pooling_and_parallel_simd_execution() {
-    let rt = Arc::new(
-        JxVgpuRuntime::initialize(RuntimeConfig::default()).expect("runtime init"),
-    );
+    let rt = Arc::new(JxVgpuRuntime::initialize(RuntimeConfig::default()).expect("runtime init"));
     let dev_ctx = rt
         .device_runtime("JX-VGPU-CPU-0")
         .expect("default device context")

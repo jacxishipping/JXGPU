@@ -334,6 +334,7 @@ dependencies = [
  "jxvgpu-device",
  "jxvgpu-kernels",
  "jxvgpu-memory",
+ "jxvgpu-monitor",
  "jxvgpu-runtime",
  "jxvgpu-scheduler",
  "jxvgpu-tensor",

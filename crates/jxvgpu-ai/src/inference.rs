@@ -95,7 +95,12 @@ impl Sampler {
     }
 
     /// Samples the next token ID from `logits` given `cfg` and recent token `history`.
-    pub fn sample(&mut self, logits: &[f32], history: &[u32], cfg: &GenerationConfig) -> JxResult<u32> {
+    pub fn sample(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        cfg: &GenerationConfig,
+    ) -> JxResult<u32> {
         if logits.is_empty() {
             return Err(JxError::InvalidArgument(
                 "cannot sample from empty logits slice".into(),
@@ -142,13 +147,20 @@ impl Sampler {
         let mut candidates: Vec<(usize, f32)> = adjusted
             .iter()
             .enumerate()
-            .map(|(i, &v)| (i, if v.is_finite() { v * inv_temp } else { f32::NEG_INFINITY }))
+            .map(|(i, &v)| {
+                (
+                    i,
+                    if v.is_finite() {
+                        v * inv_temp
+                    } else {
+                        f32::NEG_INFINITY
+                    },
+                )
+            })
             .collect();
 
         // Sort descending by scaled logit (deterministic tie-break by lower token ID)
-        candidates.sort_by(|a, b| {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        });
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         // 4. Top-k truncation
         if cfg.top_k > 0 && cfg.top_k < candidates.len() {
@@ -272,9 +284,12 @@ impl InferenceEngine {
 
         // 1. Prompt prefill phase
         let t_prefill = Instant::now();
-        let mut logits =
-            self.model
-                .forward_tokens_with_scratch(prompt_tokens, 0, &mut kv_cache, &mut scratch)?;
+        let mut logits = self.model.forward_tokens_with_scratch(
+            prompt_tokens,
+            0,
+            &mut kv_cache,
+            &mut scratch,
+        )?;
         let prefill_us = t_prefill.elapsed().as_secs_f64() * 1e6;
 
         let mut generated = Vec::with_capacity(gen_cfg.max_new_tokens);
@@ -603,7 +618,14 @@ mod tests {
         let kv = 16usize;
 
         let tokens: Vec<GgufMetadataValue> = [
-            "<unk>", "<s>", "</s>", "\u{2581}hello", "\u{2581}world", "!", "a", "b",
+            "<unk>",
+            "<s>",
+            "</s>",
+            "\u{2581}hello",
+            "\u{2581}world",
+            "!",
+            "a",
+            "b",
         ]
         .into_iter()
         .map(|s| GgufMetadataValue::String(s.to_string()))
@@ -615,7 +637,10 @@ mod tests {
                 "general.architecture",
                 GgufMetadataValue::String("llama".to_string()),
             ),
-            ("llama.embedding_length", GgufMetadataValue::UInt32(h as u32)),
+            (
+                "llama.embedding_length",
+                GgufMetadataValue::UInt32(h as u32),
+            ),
             (
                 "llama.feed_forward_length",
                 GgufMetadataValue::UInt32(inter as u32),
@@ -654,16 +679,66 @@ mod tests {
         };
 
         let tensors = [
-            ("token_embd.weight", vec![h as u64, vocab as u64], GgmlType::F32, f32_bytes(h * vocab, 0.01)),
-            ("blk.0.attn_norm.weight", vec![h as u64], GgmlType::F32, ones(h)),
-            ("blk.0.attn_q.weight", vec![h as u64, h as u64], GgmlType::F32, f32_bytes(h * h, 0.0)),
-            ("blk.0.attn_k.weight", vec![h as u64, kv as u64], GgmlType::F32, f32_bytes(h * kv, 0.0)),
-            ("blk.0.attn_v.weight", vec![h as u64, kv as u64], GgmlType::F32, f32_bytes(h * kv, 0.0)),
-            ("blk.0.attn_output.weight", vec![h as u64, h as u64], GgmlType::F32, f32_bytes(h * h, 0.0)),
-            ("blk.0.ffn_norm.weight", vec![h as u64], GgmlType::F32, ones(h)),
-            ("blk.0.ffn_gate.weight", vec![h as u64, inter as u64], GgmlType::F32, f32_bytes(h * inter, 0.0)),
-            ("blk.0.ffn_up.weight", vec![h as u64, inter as u64], GgmlType::F32, f32_bytes(h * inter, 0.0)),
-            ("blk.0.ffn_down.weight", vec![inter as u64, h as u64], GgmlType::F32, f32_bytes(inter * h, 0.0)),
+            (
+                "token_embd.weight",
+                vec![h as u64, vocab as u64],
+                GgmlType::F32,
+                f32_bytes(h * vocab, 0.01),
+            ),
+            (
+                "blk.0.attn_norm.weight",
+                vec![h as u64],
+                GgmlType::F32,
+                ones(h),
+            ),
+            (
+                "blk.0.attn_q.weight",
+                vec![h as u64, h as u64],
+                GgmlType::F32,
+                f32_bytes(h * h, 0.0),
+            ),
+            (
+                "blk.0.attn_k.weight",
+                vec![h as u64, kv as u64],
+                GgmlType::F32,
+                f32_bytes(h * kv, 0.0),
+            ),
+            (
+                "blk.0.attn_v.weight",
+                vec![h as u64, kv as u64],
+                GgmlType::F32,
+                f32_bytes(h * kv, 0.0),
+            ),
+            (
+                "blk.0.attn_output.weight",
+                vec![h as u64, h as u64],
+                GgmlType::F32,
+                f32_bytes(h * h, 0.0),
+            ),
+            (
+                "blk.0.ffn_norm.weight",
+                vec![h as u64],
+                GgmlType::F32,
+                ones(h),
+            ),
+            (
+                "blk.0.ffn_gate.weight",
+                vec![h as u64, inter as u64],
+                GgmlType::F32,
+                f32_bytes(h * inter, 0.0),
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                vec![h as u64, inter as u64],
+                GgmlType::F32,
+                f32_bytes(h * inter, 0.0),
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                vec![inter as u64, h as u64],
+                GgmlType::F32,
+                f32_bytes(inter * h, 0.0),
+            ),
             ("output_norm.weight", vec![h as u64], GgmlType::F32, ones(h)),
             // Intentionally omit `output.weight` to also exercise tied embeddings!
         ];
@@ -671,7 +746,8 @@ mod tests {
         let raw = build_synthetic_gguf_v3(&meta, &tensors);
         let parsed = GgufFile::from_bytes(raw).expect("parse GGUF v3");
 
-        let mem = VirtualMemoryEngine::new("JX-VGPU-CPU-0", MemoryPolicy::with_budget(64 * 1024 * 1024));
+        let mem =
+            VirtualMemoryEngine::new("JX-VGPU-CPU-0", MemoryPolicy::with_budget(64 * 1024 * 1024));
         let mem_mgr = Arc::new(ModelMemoryManager::new(mem));
 
         {
@@ -710,7 +786,9 @@ mod tests {
 
             // Prompt exceeding max_seq_len must fail upfront (JXV-C05)
             let too_long = vec![1u32; 40];
-            assert!(engine.generate(&too_long, &GenerationConfig::default()).is_err());
+            assert!(engine
+                .generate(&too_long, &GenerationConfig::default())
+                .is_err());
 
             // KV cache was dropped at end of generate() -> kv_cache_bytes MUST be 0 (JXV-C06)
             assert_eq!(mem_mgr.breakdown().kv_cache_bytes, 0);

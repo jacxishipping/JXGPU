@@ -10,7 +10,7 @@ use jxvgpu_ai::{
     InferenceEngine, ModelMemoryManager, TransformerConfig, TransformerModel, WeightFormat,
 };
 use jxvgpu_core::{
-    detect_cpu_capabilities, AbiInfo, CpuCapabilities, CppKernelBridge, JxError, JxResult,
+    detect_cpu_capabilities, AbiInfo, CppKernelBridge, CpuCapabilities, JxError, JxResult,
     RuntimeConfig, SimdTier,
 };
 use jxvgpu_device::{
@@ -160,11 +160,7 @@ impl JxVgpuRuntime {
             sched_policy,
         )));
         let kernels = KernelEngine::new(&self.host, profile.simd_ceiling, Arc::clone(&executor));
-        let tensor_backend = TensorBackend::new(
-            self.host.clone(),
-            memory.clone(),
-            kernels.clone(),
-        );
+        let tensor_backend = TensorBackend::new(self.host.clone(), memory.clone(), kernels.clone());
 
         self.device_contexts.insert(
             id.clone(),
@@ -359,8 +355,12 @@ impl JxVgpuRuntime {
         let iters = 4usize;
         let flops = 2.0 * (d as f64) * (d as f64) * (d as f64);
 
-        let a: Vec<f32> = (0..d * d).map(|i| ((i % 37) as f32 - 18.0) * 0.05).collect();
-        let b: Vec<f32> = (0..d * d).map(|i| ((i % 41) as f32 - 20.0) * 0.05).collect();
+        let a: Vec<f32> = (0..d * d)
+            .map(|i| ((i % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let b: Vec<f32> = (0..d * d)
+            .map(|i| ((i % 41) as f32 - 20.0) * 0.05)
+            .collect();
         let mut ref_c = vec![0.0f32; d * d];
         let mut test_c = vec![0.0f32; d * d];
 
@@ -635,7 +635,10 @@ impl JxVgpuRuntime {
         let total_tokens = (p_len + g_len) as f64;
         let dims_str = format!("L={layers},H={h_aligned},P={p_len},G={g_len}");
 
-        let run_config = |fmt: WeightFormat, isa: Option<SimdTier>, threads: usize| -> JxResult<(f64, Vec<f32>)> {
+        let run_config = |fmt: WeightFormat,
+                          isa: Option<SimdTier>,
+                          threads: usize|
+         -> JxResult<(f64, Vec<f32>)> {
             let mem = VirtualMemoryEngine::new(
                 "JX-VGPU-AI-BENCH",
                 MemoryPolicy::with_budget(256 * 1024 * 1024),
@@ -719,6 +722,149 @@ impl JxVgpuRuntime {
         Ok(self.wrap_benchmark_report(cases))
     }
 
+    /// Runs system-level benchmarks for memory allocation latency, slab pool reuse latency,
+    /// device buffer copy bandwidth, and scheduler micro-task dispatch overhead (JXV-L04).
+    pub fn benchmark_system(&self) -> JxResult<BenchmarkReport> {
+        let mut cases = Vec::new();
+        let best_isa = self.host.simd.best_tier();
+        let threads = self.host.logical_cores.max(1);
+
+        // 1. Fresh OS aligned buffer allocation + free latency (64 KiB, DirectOnly)
+        let direct_mem = VirtualMemoryEngine::new(
+            "JX-VGPU-SYS-DIRECT",
+            MemoryPolicy {
+                strategy: jxvgpu_memory::AllocationStrategy::DirectOnly,
+                ..MemoryPolicy::with_budget(128 * 1024 * 1024)
+            },
+        );
+        let alloc_iters = 500usize;
+        for _ in 0..20 {
+            let b = direct_mem.allocate(64 * 1024)?;
+            drop(b);
+        }
+        let t0 = Instant::now();
+        for _ in 0..alloc_iters {
+            let b = direct_mem.allocate(64 * 1024)?;
+            drop(b);
+        }
+        let direct_us = (t0.elapsed().as_secs_f64() * 1e6 / (alloc_iters as f64)).max(0.001);
+        cases.push(BenchmarkCaseResult {
+            workload: "mem_alloc_direct".to_string(),
+            backend_label: "OS Aligned Alloc/Free (64 KiB)".to_string(),
+            isa: SimdTier::Scalar,
+            threads: 1,
+            dimensions: "64 KiB".to_string(),
+            warmup_iterations: 20,
+            measured_iterations: alloc_iters,
+            mean_latency_us: direct_us,
+            throughput_value: 1e6 / direct_us,
+            throughput_unit: "ops/s".to_string(),
+            speedup_vs_scalar_1t: 1.0,
+            max_abs_error_vs_ref: 0.0,
+        });
+
+        // 2. Slab pool reuse latency (64 KiB, Pooled)
+        let pooled_mem = VirtualMemoryEngine::new(
+            "JX-VGPU-SYS-POOL",
+            MemoryPolicy::with_budget(128 * 1024 * 1024),
+        );
+        for _ in 0..20 {
+            let b = pooled_mem.allocate(64 * 1024)?;
+            drop(b);
+        }
+        let t1 = Instant::now();
+        for _ in 0..alloc_iters {
+            let b = pooled_mem.allocate(64 * 1024)?;
+            drop(b);
+        }
+        let pool_us = (t1.elapsed().as_secs_f64() * 1e6 / (alloc_iters as f64)).max(0.001);
+        cases.push(BenchmarkCaseResult {
+            workload: "mem_alloc_pooled".to_string(),
+            backend_label: "Slab Pool Reuse (64 KiB)".to_string(),
+            isa: SimdTier::Scalar,
+            threads: 1,
+            dimensions: "64 KiB".to_string(),
+            warmup_iterations: 20,
+            measured_iterations: alloc_iters,
+            mean_latency_us: pool_us,
+            throughput_value: 1e6 / pool_us,
+            throughput_unit: "ops/s".to_string(),
+            speedup_vs_scalar_1t: direct_us / pool_us,
+            max_abs_error_vs_ref: 0.0,
+        });
+
+        // 3. DeviceBuffer copy bandwidth (16 MiB)
+        let copy_bytes = 16 * 1024 * 1024usize;
+        let src = pooled_mem.allocate(copy_bytes)?;
+        let dst = pooled_mem.allocate(copy_bytes)?;
+        pooled_mem.fill(&src, 0x5A)?;
+        let copy_iters = 20usize;
+        for _ in 0..3 {
+            pooled_mem.copy(&src, &dst)?;
+        }
+        let t2 = Instant::now();
+        for _ in 0..copy_iters {
+            pooled_mem.copy(&src, &dst)?;
+        }
+        let copy_us = (t2.elapsed().as_secs_f64() * 1e6 / (copy_iters as f64)).max(0.01);
+        // Read + write = 2 * copy_bytes traffic
+        let copy_gbs = ((2.0 * copy_bytes as f64) / (copy_us * 1e-6)) / 1e9;
+        cases.push(BenchmarkCaseResult {
+            workload: "mem_copy_bw".to_string(),
+            backend_label: "DeviceBuffer Copy (16 MiB)".to_string(),
+            isa: best_isa,
+            threads: 1,
+            dimensions: "16 MiB".to_string(),
+            warmup_iterations: 3,
+            measured_iterations: copy_iters,
+            mean_latency_us: copy_us,
+            throughput_value: copy_gbs,
+            throughput_unit: "GB/s".to_string(),
+            speedup_vs_scalar_1t: 1.0,
+            max_abs_error_vs_ref: 0.0,
+        });
+
+        // 4. Scheduler micro-task dispatch + sync overhead
+        let exec = ParallelExecutor::new(SchedulerConfig::for_workers(
+            threads,
+            SchedulingPolicy::Latency,
+        ));
+        let sched_iters = 200usize;
+        for _ in 0..20 {
+            let h = exec.submit("warm", jxvgpu_scheduler::TaskPriority::Normal, None, |_| {
+                Ok(())
+            })?;
+            let _ = h.wait()?;
+        }
+        let t3 = Instant::now();
+        for _ in 0..sched_iters {
+            let h = exec.submit(
+                "bench",
+                jxvgpu_scheduler::TaskPriority::Normal,
+                None,
+                |_| Ok(()),
+            )?;
+            let _ = h.wait()?;
+        }
+        let sched_us = (t3.elapsed().as_secs_f64() * 1e6 / (sched_iters as f64)).max(0.001);
+        cases.push(BenchmarkCaseResult {
+            workload: "scheduler_dispatch".to_string(),
+            backend_label: format!("Work-Stealing Submit+Wait ({threads}T)"),
+            isa: best_isa,
+            threads,
+            dimensions: "1 task/sync".to_string(),
+            warmup_iterations: 20,
+            measured_iterations: sched_iters,
+            mean_latency_us: sched_us,
+            throughput_value: 1e6 / sched_us,
+            throughput_unit: "tasks/s".to_string(),
+            speedup_vs_scalar_1t: 1.0,
+            max_abs_error_vs_ref: 0.0,
+        });
+
+        Ok(self.wrap_benchmark_report(cases))
+    }
+
     /// Loads a real pretrained `.gguf` model via read-only OS `mmap` and executes end-to-end
     /// text tokenization, prefill, KV-cached autoregressive decoding, and detokenization.
     pub fn infer_gguf(
@@ -744,11 +890,7 @@ impl JxVgpuRuntime {
 
         let t_load = Instant::now();
         let model = Arc::new(TransformerModel::from_gguf_file(
-            model_path,
-            max_ctx,
-            mem_mgr,
-            disp,
-            exec,
+            model_path, max_ctx, mem_mgr, disp, exec,
         )?);
         let load_time_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
@@ -918,7 +1060,8 @@ impl JxVgpuRuntime {
             DiagnosticCheck {
                 name: "virtual_memory_engine".to_string(),
                 status: CheckStatus::Pass,
-                detail: "Virtual memory engine initialized (no default device configured)".to_string(),
+                detail: "Virtual memory engine initialized (no default device configured)"
+                    .to_string(),
             }
         };
         checks.push(mem_check);
@@ -969,11 +1112,8 @@ impl JxVgpuRuntime {
                     Shape::new(vec![2, 2])?,
                     &[1.0, 2.0, 3.0, 4.0],
                 )?;
-                let b = Tensor::from_f32(
-                    &ctx.tensor_backend,
-                    Shape::new(vec![1, 2])?,
-                    &[10.0, 20.0],
-                )?;
+                let b =
+                    Tensor::from_f32(&ctx.tensor_backend, Shape::new(vec![1, 2])?, &[10.0, 20.0])?;
                 a.add(&b)?.to_f32_vec()
             })();
             match res {

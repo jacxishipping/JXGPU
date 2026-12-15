@@ -86,6 +86,39 @@ int main() {
         }
     }
 
+    // Reduce sum & RMSNorm verification (scalar vs avx2)
+    float sum_ref = 0.0f, sum_avx2 = 0.0f;
+    if (jxvgpu_kernel_reduce_sum_f32_scalar(a.data(), N, &sum_ref) != JXVGPU_STATUS_OK ||
+        jxvgpu_kernel_reduce_sum_f32_avx2(a.data(), N, &sum_avx2) != JXVGPU_STATUS_OK ||
+        std::fabs(sum_ref - sum_avx2) > 1e-2f) {
+        return fail("reduce_sum avx2 mismatch vs scalar");
+    }
+
+    std::vector<float> norm_w(N, 1.25f), norm_ref(N, 0.0f), norm_avx2(N, 0.0f);
+    if (jxvgpu_kernel_rms_norm_f32_scalar(a.data(), norm_w.data(), norm_ref.data(), N, 1e-5f) != JXVGPU_STATUS_OK ||
+        jxvgpu_kernel_rms_norm_f32_avx2(a.data(), norm_w.data(), norm_avx2.data(), N, 1e-5f) != JXVGPU_STATUS_OK) {
+        return fail("rms_norm failed");
+    }
+    for (size_t i = 0; i < N; ++i) {
+        if (std::fabs(norm_ref[i] - norm_avx2[i]) > 1e-5f) {
+            return fail("rms_norm avx2 mismatch vs scalar");
+        }
+    }
+
+    // F16 multi-row GEMV verification (scalar vs avx2 F16C)
+    constexpr size_t R = 11, C = 37;
+    std::vector<uint16_t> w16(R * C, 0x3C00u); // f16(1.0)
+    std::vector<float> xv(C, 0.5f), mv_ref(R, 0.0f), mv_avx2(R, 0.0f);
+    if (jxvgpu_kernel_matvec_f16_f32_scalar(w16.data(), xv.data(), mv_ref.data(), R, C) != JXVGPU_STATUS_OK ||
+        jxvgpu_kernel_matvec_f16_f32_avx2(w16.data(), xv.data(), mv_avx2.data(), R, C) != JXVGPU_STATUS_OK) {
+        return fail("matvec_f16 failed");
+    }
+    for (size_t r = 0; r < R; ++r) {
+        if (std::fabs(mv_ref[r] - mv_avx2[r]) > 1e-4f || std::fabs(mv_ref[r] - (0.5f * C)) > 1e-4f) {
+            return fail("matvec_f16 numerical mismatch");
+        }
+    }
+
     std::printf(
         "PASS: jxvgpu_abi_tests (ABI %u.%u.%u, compiler=%s, std=%s, profile=%s)\n",
         info.abi_major,

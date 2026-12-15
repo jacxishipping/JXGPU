@@ -17,9 +17,9 @@ int main() {
         return 1;
     }
 
-    auto device = jxvgpu::Device::create_cpu(4, 64ULL * 1024ULL * 1024ULL);
+    auto device = jxvgpu::Device::create_cpu(2, 64ULL * 1024ULL * 1024ULL);
     const auto info = device.info();
-    if (info.is_physical_gpu != 0 || info.cuda_compatible != 0 || info.max_threads != 4) {
+    if (info.is_physical_gpu != 0 || info.cuda_compatible != 0 || info.max_threads != 2) {
         std::fprintf(stderr, "FAIL: unexpected device info\n");
         return 1;
     }
@@ -31,8 +31,8 @@ int main() {
 
     std::vector<float> va(N), vb(N);
     for (size_t i = 0; i < N; ++i) {
-        va[i] = static_cast<float>(i);
-        vb[i] = static_cast<float>(i * 2);
+        va[i] = static_cast<float>(i) - 10.0f;
+        vb[i] = 2.0f;
     }
     a.write_f32(va);
     b.write_f32(vb);
@@ -41,12 +41,43 @@ int main() {
     queue.vec_add_f32(a, b, out, N);
     queue.synchronize();
 
-    const auto res = out.read_f32(N);
+    auto res = out.read_f32(N);
     for (size_t i = 0; i < N; ++i) {
-        if (std::fabs(res[i] - static_cast<float>(i * 3)) > 1e-5f) {
+        if (std::fabs(res[i] - (va[i] + vb[i])) > 1e-5f) {
             std::fprintf(stderr, "FAIL: vec_add mismatch at %zu\n", i);
             return 1;
         }
+    }
+
+    queue.vec_mul_f32(a, b, out, N);
+    queue.synchronize();
+    res = out.read_f32(N);
+    for (size_t i = 0; i < N; ++i) {
+        if (std::fabs(res[i] - (va[i] * vb[i])) > 1e-5f) {
+            std::fprintf(stderr, "FAIL: vec_mul mismatch at %zu\n", i);
+            return 1;
+        }
+    }
+
+    queue.relu_f32(a, out, N);
+    queue.synchronize();
+    res = out.read_f32(N);
+    for (size_t i = 0; i < N; ++i) {
+        const float expected = va[i] > 0.0f ? va[i] : 0.0f;
+        if (std::fabs(res[i] - expected) > 1e-5f) {
+            std::fprintf(stderr, "FAIL: relu mismatch at %zu\n", i);
+            return 1;
+        }
+    }
+
+    auto dot_out = device.allocate(sizeof(float));
+    queue.dot_f32(a, b, dot_out, 4);
+    queue.synchronize();
+    const float dot_val = dot_out.read_f32(1)[0];
+    const float expected_dot = (-10.0f - 9.0f - 8.0f - 7.0f) * 2.0f;
+    if (std::fabs(dot_val - expected_dot) > 1e-4f) {
+        std::fprintf(stderr, "FAIL: dot mismatch got=%f expected=%f\n", dot_val, expected_dot);
+        return 1;
     }
 
     std::printf("PASS: cpp_sdk_tests (C++20 RAII SDK over jxvgpu_api C ABI v%u.%u.%u)\n", ver.major, ver.minor, ver.patch);

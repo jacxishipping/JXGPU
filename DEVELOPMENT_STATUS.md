@@ -1,34 +1,49 @@
 # JX-VGPU Development Status
 
-**Last Updated:** 2026-12-14  
-**Current Phase:** Production Completion — **Phases R1 & R2 Completed** (Audit + Safety/UB + Real Pretrained GGUF LLM Inference with 100% `llama.cpp` Greedy Parity) -> Next: **Phase R3 (CPU & SIMD Optimization)**
+**Last Updated:** 2026-12-15  
+**Current Phase:** Production Completion — **Phases R1, R2, R3, R4 & R5 Completed Locally** (`PRODUCTION_READINESS.md` RC ready; all 36 audit findings resolved & verified)
 
 ---
 
-## Session 8 Report — Audit, Phase R1 & Phase R2 Real Pretrained GGUF Inference (2026-12-14)
+## Session 9 Report — Phase R4 Distributed Hardening & Phase R5 SDK/CI/Release Polish (2026-12-15)
+
+### 1. Completed Milestones
+- **Phase R4 — Distributed Compute Evolution & Security Hardening (`JXV-H08`, `JXV-H09`, `JXV-L02`):**
+  - Expanded wire protocol & sandboxed worker with 7 allowlisted kernels (`VectorAddF32`, `VectorMulF32`, `DotProductF32`, `ReduceSumF32`, `RmsNormRowsF32`, `SoftmaxRowsF32`, `MatMulRowBlockF32`) plus cooperative `CancelTask` / `TaskCancelled` and malformed-frame/JSON security tests.
+  - Hardened `ClusterCoordinator` with non-blocking bounded mTLS handshakes (`MAX_CONCURRENT_HANDSHAKES = 32`, 3s timeout, tested against Slowloris raw-TCP probes), background `jxvgpu-coordinator-reaper` thread with atomic `state -> worker` expiry & audit logging, live `Arc<AtomicU64>` remote `ClusterStatusRequest` counters, and distributed `vec_add`/`vec_mul`/`dot`/`reduce_sum`/`rms_norm_rows`/`softmax_rows`/`matmul_batch` APIs.
+  - Added Unix `0600` key file permissions and persisted `*.ed25519.key` + `allowed_workers.json` enforcement across `jxvgpu server init-pki`, `server start --pki-dir`, and `worker join --pki-dir`.
+- **Phase R5 — SDK Polish, Telemetry, Compatibility, CI Hardening & Production Documentation (`JXV-H11..H14`, `JXV-M07..M10`, `JXV-L01`, `JXV-L03`, `JXV-L05`):**
+  - Added zero-copy `BufferMapGuard::as_f32_slice` / `as_f32_slice_mut` and converted `VirtualCommandQueue::execute` to operate zero-copy with buffer-ID aliasing protection (`JXV-H11`).
+  - Backed `JxVgpu::create_device` with a shared process-wide `OnceLock<Mutex<JxVgpuRuntime>>` and RAII `DeviceLease` reclamation preventing host oversubscription across SDK handles (`JXV-H12`).
+  - Wired `KernelTelemetryCounters` into `VirtualCommandQueue::execute` and `ComputeBackendProvider`, exposed `VirtualDeviceHandle::telemetry()`, added `KERNELS(AVG)` column to `TelemetryCollector`, and replaced per-tick full CPUID discovery with lightweight `detect_system_memory()` (`JXV-H13`, `JXV-M07`).
+  - Added decoupled `ComputeBackendProvider` trait for JXAI/ClideOS integration, expanded C/C++/Python SDKs (`vec_mul`, `relu`, `dot`, Python context managers, `bindings/python/pyproject.toml`), and added `jxvgpu-cli` unit tests (`JXV-M08`, `JXV-M10`).
+  - Hardened `.github/workflows/ci.yml` (`cargo fmt --all -- --check`, Linux & Windows C++20 `test_cpp_sdk`, `jxvgpu benchmark system`), made `scripts/package-release.{ps1,sh}` dynamically parse `Cargo.toml` version, updated `COMPATIBILITY.md`, `AUDIT_REPORT.md`, `CHANGELOG.md`, and created `PRODUCTION_READINESS.md`.
+
+---
+
+## Session 8 Report — Audit, Phase R1, Phase R2 & Phase R3 CPU/SIMD Optimization (2026-12-14..15)
 
 ### 1. Completed Milestones
 - **Complete Read-Only Audit (`AUDIT_REPORT.md`):** Audited all 15 Rust crates, C++20 kernels, C11/C++20/Python SDKs, distributed cluster, CI, and packaging. Identified 7 Critical, 14 High, 10 Medium, and 5 Low findings.
-- **Phase R1 — Critical Safety, UB & Concurrency Remediation:** (`JXV-C01`, `JXV-C02`, `JXV-H01..H03`, `JXV-H05..H07`, `JXV-H10`) — eliminated C++ `wrapping_sub` UB (ABI `0.4.0`), added RAII join-guard to `parallel_for`, unified `queued_tasks` backpressure, implemented Linux `sched_setaffinity`, replaced `mapped_flag` with `AtomicUsize` + `try_write` free guard + strict pool budget invariant, fixed truthful kernel flags, fixed `Tensor::to_f32_vec` `byte_offset()` + dtype-preserving `reshape`, and guarded all C ABI entrypoints with `catch_unwind` + `jxvgpu_last_error()`.
-- **Phase R2 — Real Pretrained GGUF LLM Inference Pipeline:**
-  - `JXV-C04`: Implemented zero-dependency read-only OS `mmap` GGUF loader (`crates/jxvgpu-ai/src/gguf/mmap.rs`), bounded metadata array depth/pre-allocation DoS guards, checked alignment/offset arithmetic, and malformed-GGUF regression tests.
-  - `JXV-C03`: Implemented real `GgufTokenizer` (SentencePiece `llama` + GPT-2 Byte-Level BPE) and full `TransformerModel::from_gguf_file` / `from_gguf` supporting zero-copy `mmap` weights (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q6_K`), tied embeddings, and optional `{arch}.vocab_size`.
-  - `JXV-C05`: Implemented deterministic `Sampler` (greedy, temperature, top-k, top-p, repetition penalty, RNG seed, `max_new_tokens == 0`, upfront context-length validation, EOS handling) in both `InferenceEngine` and `ContinuousBatchScheduler`.
-  - `JXV-C06`, `JXV-M01`, `JXV-M02`: Replaced double-allocated KV cache with single-copy aligned `DeviceBuffer` storage, added RAII `WeightMemoryGuard` / `TrackedKvBuffer` drop accounting (counters cleanly return to `0`), precomputed `RopeTable`, and reusable `InferenceScratch`.
-  - `JXV-C07`: Fixed `benchmark_ai` to report measured logit error vs FP32, added CLI `jxvgpu infer --model <path.gguf> --prompt "..."`, and validated **48/48 exact token-for-token greedy parity** against official `llama.cpp b13269` on real pretrained `stories15M-q4_0.gguf` (`247.4 tok/s` decode) and `stories15M-q8_0.gguf` (`246.9 tok/s` decode).
+- **Phase R1 — Critical Safety, UB & Concurrency Remediation:** (`JXV-C01`, `JXV-C02`, `JXV-H01..H03`, `JXV-H05..H07`, `JXV-H10`) — eliminated C++ `wrapping_sub` UB, added RAII join-guard to `parallel_for`, unified `queued_tasks` backpressure, implemented Linux `sched_setaffinity`, replaced `mapped_flag` with `AtomicUsize` + `try_write` free guard + strict pool budget invariant, fixed truthful kernel flags, fixed `Tensor::to_f32_vec` `byte_offset()` + dtype-preserving `reshape`, and guarded all C ABI entrypoints with `catch_unwind` + `jxvgpu_last_error()`.
+- **Phase R2 — Real Pretrained GGUF LLM Inference Pipeline:** (`JXV-C03..C07`, `JXV-M01..M02`) — zero-dependency OS `mmap` GGUF loader + DoS/fuzz guards, real `GgufTokenizer` (SentencePiece + GPT-2 BPE), zero-copy `mmap` pretrained weights (`F32`/`F16`/`BF16`/`Q8_0`/`Q4_0`/`Q6_K`), deterministic `Sampler` (greedy/temp/top-k/top-p/repeat-penalty), single-copy `DeviceBuffer` KV cache + RAII memory drop accounting, CLI `jxvgpu infer`, and 48/48 exact token parity vs `llama.cpp b13269`.
+- **Phase R3 — CPU Compute & SIMD Optimization (ABI `0.5.0`):** (`JXV-H04`, `JXV-H05`, `JXV-M06`, `JXV-L04`)
+  - Implemented register-blocked, L1-resident B-packed GEMM micro-kernels (`6x16` AVX2+FMA -> **47.15 GFLOP/s** 1T [+2.77x]; `6x32` AVX-512F -> **84.68 GFLOP/s** 1T [+3.92x], **278.09 GFLOP/s** 8T [+2.99x, 34.97x vs scalar 1T]).
+  - Implemented 4-row unrolled C++20 multi-row GEMV kernels (`matvec_f32`, `matvec_f16_f32`, `matvec_q8_0_f32`, `matvec_q4_0_f32`) with hardware F16C decode and runtime F16C feature checks.
+  - Implemented C++20 SIMD `rms_norm_f32` and `reduce_sum_f32` (AVX-512, AVX2, NEON, Scalar) and real ARM NEON `<arm_neon.h>` kernel translation unit (`cpp/kernels/kernels_neon.cpp`).
+  - Optimized `ParallelExecutor::parallel_for` to execute chunk 0 on the calling thread and calibrated `QuantizedWeightMatrix` parallel threshold (`131,072`), boosting real pretrained `stories15M-q4_0.gguf` decode `247.4 -> 450.0 tok/s` (+81.9%) and `stories15M-q8_0.gguf` decode `246.9 -> 441.4 tok/s` (+78.8%, prefill `565.4 tok/s` = 1.29x vs `llama.cpp b13269`).
+  - Added `jxvgpu benchmark system` (OS alloc vs 8.10x faster slab pool reuse, copy bandwidth, scheduler dispatch latency).
 
 ### 2. Tests Executed in Session 8
 | Suite | Command | Passed | Failed |
 | --- | --- | --- | --- |
 | Rust Workspace Tests (15 crates, +10 new R1+R2 tests) | `cargo test --workspace` | 39 (38 unit/integ/stress + 1 doctest) | 0 |
 | Clippy Strict Lint Check | `cargo clippy --workspace --all-targets -- -D warnings` | Pass (0 warnings) | 0 |
-| C++20 CMake Kernel & ABI `0.4.0` Tests | `ctest --test-dir build-cpp --output-on-failure` | 1 | 0 |
-| C++20 RAII SDK Test | `build-cpp/test_cpp_sdk.exe` | 1 | 0 |
-| Python 3 SDK Test | `python bindings/python/test_jxvgpu.py` | 1 | 0 |
+| C++20 CMake Kernel & ABI `0.5.0` Tests (incl. sub-slice MatMul, F16C GEMV, RMSNorm, Reduce) | `ctest --test-dir build-cpp --output-on-failure` | 1 | 0 |
 | Real Pretrained GGUF Parity vs `llama.cpp b13269` | `jxvgpu.exe infer` on `stories15M-{q4_0,q8_0}.gguf` | **48/48 exact match on both** | 0 |
 
 ### 3. Next Milestone
-- **Phase R3 — CPU Compute & SIMD Optimization:** C++20 F16C `matvec_f16_f32` + multi-row `matvec_q4_0_f32`/`matvec_q8_0_f32`, register-blocked B-packed AVX2/AVX-512 GEMM, SIMD/parallel `rms_norm`/`layer_norm`/`softmax`/`reduce`/`gelu`, real `<arm_neon.h>` kernels, and before/after benchmarks.
+- **Phase R4 — Distributed Compute Evolution & Security Hardening (`JXV-H08`, `JXV-H09`):** Non-blocking TLS accept handshakes, live remote status counters, background heartbeat reaper (`worker_timeout_ms`), cooperative `CancelTask`, persisted worker Ed25519 allowlist, `0600` key file permissions, and expanded distributed kernels (`vec_add`, `vec_mul`, `dot`, `reduce_sum`, batch workloads).
 
 ---
 

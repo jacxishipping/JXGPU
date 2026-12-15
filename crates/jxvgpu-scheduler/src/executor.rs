@@ -8,9 +8,7 @@ use serde::{Deserialize, Serialize};
 use jxvgpu_core::{JxError, JxResult};
 
 use crate::policy::{SchedulerConfig, SchedulingPolicy};
-use crate::task::{
-    CancellationToken, QueuedTask, TaskHandle, TaskId, TaskPriority, TaskReceipt,
-};
+use crate::task::{CancellationToken, QueuedTask, TaskHandle, TaskId, TaskPriority, TaskReceipt};
 use crate::work_queue::PriorityWorkQueue;
 use crate::work_stealing::WorkStealingRing;
 use crate::worker::{spawn_worker_thread, SharedWorkerContext};
@@ -175,25 +173,22 @@ impl ParallelExecutor {
 
         let shared_body = Arc::new(body);
         let mut guard = JoinAllGuard {
-            handles: Vec::with_capacity(num_chunks),
+            handles: Vec::with_capacity(num_chunks.saturating_sub(1)),
         };
         let mut first_err: Option<JxError> = None;
 
-        for chunk_idx in 0..num_chunks {
+        // Dispatch chunks 1..num_chunks to worker threads while the calling thread executes chunk 0
+        // directly (saves 1 thread wakeup & context switch on every fork-join barrier!).
+        for chunk_idx in 1..num_chunks {
             let start = chunk_idx * step;
             let end = (start + step).min(total_items);
             let f = Arc::clone(&shared_body);
-            match self.submit(
-                format!("parallel_chunk_{chunk_idx}"),
-                TaskPriority::Normal,
-                None,
-                move |token| {
-                    if token.is_cancelled() {
-                        return Ok(());
-                    }
-                    f(start, end)
-                },
-            ) {
+            match self.submit("parallel_chunk", TaskPriority::Normal, None, move |token| {
+                if token.is_cancelled() {
+                    return Ok(());
+                }
+                f(start, end)
+            }) {
                 Ok(h) => guard.handles.push(h),
                 Err(e) => {
                     first_err = Some(e);
@@ -202,6 +197,13 @@ impl ParallelExecutor {
                     }
                     break;
                 }
+            }
+        }
+
+        if first_err.is_none() {
+            let end0 = step.min(total_items);
+            if let Err(e) = shared_body(0, end0) {
+                first_err = Some(e);
             }
         }
 
@@ -438,7 +440,10 @@ mod tests {
             Ok(())
         });
 
-        assert!(res.is_err(), "expected backpressure error on 20 chunks with depth=2");
+        assert!(
+            res.is_err(),
+            "expected backpressure error on 20 chunks with depth=2"
+        );
         assert_eq!(
             in_flight.load(Ordering::SeqCst),
             0,

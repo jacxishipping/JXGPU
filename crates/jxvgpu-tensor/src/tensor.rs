@@ -91,7 +91,9 @@ impl Tensor {
     /// Creates a contiguous `F16` tensor by converting `f32` values into IEEE 754 binary16 storage.
     pub fn from_f16_f32(backend: &TensorBackend, shape: Shape, data: &[f32]) -> JxResult<Self> {
         if data.len() != shape.numel() {
-            return Err(JxError::InvalidArgument("from_f16_f32 length mismatch".into()));
+            return Err(JxError::InvalidArgument(
+                "from_f16_f32 length mismatch".into(),
+            ));
         }
         let bytes = DType::F16.storage_bytes_for(data.len())?;
         let storage = TensorStorage::allocate(backend.memory(), bytes)?;
@@ -139,7 +141,9 @@ impl Tensor {
     /// Quantizes `f32` values into symmetric `DType::I8` storage (`[-127..=127]`).
     pub fn quantize_i8(backend: &TensorBackend, shape: Shape, data: &[f32]) -> JxResult<Self> {
         if data.len() != shape.numel() {
-            return Err(JxError::InvalidArgument("quantize_i8 length mismatch".into()));
+            return Err(JxError::InvalidArgument(
+                "quantize_i8 length mismatch".into(),
+            ));
         }
         let q = jxvgpu_kernels::quantize_symmetric_i8(data)?;
         let bytes = DType::I8.storage_bytes_for(data.len())?;
@@ -162,7 +166,9 @@ impl Tensor {
     /// Quantizes `f32` values into packed 4-bit symmetric `DType::I4` storage (`[-7..=7]`, 2 values/byte).
     pub fn quantize_i4(backend: &TensorBackend, shape: Shape, data: &[f32]) -> JxResult<Self> {
         if data.len() != shape.numel() {
-            return Err(JxError::InvalidArgument("quantize_i4 length mismatch".into()));
+            return Err(JxError::InvalidArgument(
+                "quantize_i4 length mismatch".into(),
+            ));
         }
         let mut max_abs = 0.0f32;
         for &x in data {
@@ -362,7 +368,11 @@ impl Tensor {
                 DType::I4 => {
                     let byte = raw[elem_idx / 2];
                     let (low, high) = unpack_i4_pair(byte);
-                    let q = if elem_idx.is_multiple_of(2) { low } else { high };
+                    let q = if elem_idx.is_multiple_of(2) {
+                        low
+                    } else {
+                        high
+                    };
                     (q as f32) * self.scale
                 }
             };
@@ -375,15 +385,16 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use jxvgpu_core::detect_cpu_capabilities;
     use jxvgpu_kernels::KernelEngine;
     use jxvgpu_memory::{MemoryPolicy, VirtualMemoryEngine};
     use jxvgpu_scheduler::{ParallelExecutor, SchedulerConfig, SchedulingPolicy};
+    use std::sync::Arc;
 
     fn test_backend() -> TensorBackend {
         let host = detect_cpu_capabilities().expect("host");
-        let mem = VirtualMemoryEngine::new("JX-VGPU-TEST", MemoryPolicy::with_budget(16 * 1024 * 1024));
+        let mem =
+            VirtualMemoryEngine::new("JX-VGPU-TEST", MemoryPolicy::with_budget(16 * 1024 * 1024));
         let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
             2,
             SchedulingPolicy::Balanced,
@@ -400,20 +411,38 @@ mod tests {
         buf.write_f32(&data).expect("write");
 
         // Slice at byte_offset = 16 (starting at element index 4 -> values 5.0..=10.0)
-        let storage = TensorStorage::from_buffer(buf).slice(16, 6 * 4).expect("slice");
-        let t = Tensor::from_storage(&backend, storage, Shape::new(vec![2, 3]).unwrap(), DType::F32, 1.0)
-            .expect("from_storage");
-        assert_eq!(t.to_f32_vec().expect("read"), vec![5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+        let storage = TensorStorage::from_buffer(buf)
+            .slice(16, 6 * 4)
+            .expect("slice");
+        let t = Tensor::from_storage(
+            &backend,
+            storage,
+            Shape::new(vec![2, 3]).unwrap(),
+            DType::F32,
+            1.0,
+        )
+        .expect("from_storage");
+        assert_eq!(
+            t.to_f32_vec().expect("read"),
+            vec![5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        );
 
         // Transposed non-contiguous F16 tensor reshaped must preserve DType::F16 (JXV-H07)
-        let f16_t = Tensor::from_f16_f32(&backend, Shape::new(vec![2, 3]).unwrap(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-            .expect("f16");
+        let f16_t = Tensor::from_f16_f32(
+            &backend,
+            Shape::new(vec![2, 3]).unwrap(),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        )
+        .expect("f16");
         let reshaped = f16_t
             .transpose(0, 1)
             .expect("transpose")
             .reshape(Shape::new(vec![6]).unwrap())
             .expect("reshape");
         assert_eq!(reshaped.dtype(), DType::F16);
-        assert_eq!(reshaped.to_f32_vec().expect("read"), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert_eq!(
+            reshaped.to_f32_vec().expect("read"),
+            vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        );
     }
 }

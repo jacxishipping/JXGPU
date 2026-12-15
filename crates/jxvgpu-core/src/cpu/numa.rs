@@ -30,8 +30,9 @@ pub fn detect_numa_topology() -> NumaTopology {
                 .filter(|e| {
                     let name = e.file_name();
                     let name = name.to_string_lossy();
-                    name.strip_prefix("node")
-                        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                    name.strip_prefix("node").is_some_and(|rest| {
+                        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                    })
                 })
                 .count();
             if count > 0 {

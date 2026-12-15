@@ -24,7 +24,10 @@ fn multi_device_partitioning_and_simd_ceiling_enforcement() {
     let dev0 = rt.device_manager().get_device(&d0).expect("get d0");
     assert_eq!(dev0.capabilities().kind, DeviceKind::VirtualCpuCompute);
     assert_eq!(dev0.capabilities().backend, ExecutionBackend::NativeCpu);
-    assert_eq!(dev0.capabilities().memory_backing, MemoryBacking::HostSystemRam);
+    assert_eq!(
+        dev0.capabilities().memory_backing,
+        MemoryBacking::HostSystemRam
+    );
     assert_eq!(dev0.capabilities().active_simd_ceiling, SimdTier::Scalar);
     assert!(!dev0.capabilities().is_physical_gpu);
     assert!(!dev0.capabilities().cuda_compatible);

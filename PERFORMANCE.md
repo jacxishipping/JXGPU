@@ -86,3 +86,41 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 1. `lm_head` (`32000 x 288`, `F16`) executes via a scalar Rust `f16_to_f32` loop instead of a C++20 AVX2/AVX-512 F16C vectorized `matvec_f16_f32` kernel.
 2. Quantized `Q4_0`/`Q8_0` linear layers currently make 1 FFI call per output row and decode `f16` scales in scalar bit-ops rather than multi-row C++20 F16C GEMV kernels.
 3. Dense FP32 GEMM uses row-streaming tiling instead of register-blocked, B-packed micro-kernels.
+
+## 7. Phase R3 Optimization Results — Before vs After (ABI `0.5.0`, 2026-12-15)
+
+- **Host & Toolchain:** Same host (`Intel(R) Xeon(R) Platinum 8259CL @ 2.50GHz`, 4P/8L cores, AVX2+FMA+F16C+AVX-512F, Windows Server 2025 x64, `rustc 1.100.1`, MSVC `19.52.37029.0`, `--release`).
+- **Optimizations Applied:**
+  1. Register-blocked, L1-resident B-packed GEMM micro-kernels (`6x16` AVX2+FMA, `6x32` AVX-512F, `KC=64/128`, zero register spills).
+  2. Multi-row unrolled C++20 GEMV kernels (`matvec_f32`, `matvec_f16_f32`, `matvec_q8_0_f32`, `matvec_q4_0_f32`) with hardware F16C (`_mm_cvtph_ps`, `_mm256_cvtph_ps`, `_mm512_cvtph_ps`).
+  3. SIMD C++20 `rms_norm_f32` and `reduce_sum_f32` + real ARM NEON `<arm_neon.h>` kernel translation unit (`cpp/kernels/kernels_neon.cpp`).
+  4. Calling-thread chunk-0 execution inside `ParallelExecutor::parallel_for` (eliminating 1 thread wake + per-chunk `String` allocation per barrier) and calibrated parallel dispatch threshold (`131,072` ops).
+
+### 7.1 Dense FP32 GEMM (`512x512x512`) — Before vs After
+
+| Backend | Threads | Before (Phase 3 Baseline) | After (Phase R3 Register-Blocked) | Speedup vs Before | Speedup vs Scalar 1T | Max Abs Error |
+| --- | --- | --- | --- | --- | --- | --- |
+| Scalar Tiled (1T Ref) | 1 | 8.07 GFLOP/s | 7.95 GFLOP/s | 0.99x | 1.00x | `0.00e0` |
+| AVX2+FMA (`6x16` packed) | 1 | 17.02 GFLOP/s | **47.15 GFLOP/s** | **2.77x** | 5.93x | `1.29e-5` |
+| AVX-512F (`6x32` packed) | 1 | 21.60 GFLOP/s | **84.68 GFLOP/s** | **3.92x** | 10.65x | `1.24e-5` |
+| AVX-512F Parallel (`6x32`) | 8 | 92.96 GFLOP/s | **278.09 GFLOP/s** | **2.99x** | **34.97x** | `1.24e-5` |
+
+### 7.2 Real Pretrained GGUF LLM Inference (`stories15M`, 4 Threads, `ctx=256`, Greedy)
+
+| Model | Engine / Phase | Greedy Parity | Prefill (tok/s) | Decode (tok/s) | Decode Speedup vs R2 | Ratio vs `llama.cpp` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `stories15M-q4_0.gguf` | `llama.cpp b13269` | Baseline (48/48) | 2140.4 | 739.3 | — | 1.00x |
+| `stories15M-q4_0.gguf` | `JX-VGPU` Phase R2 (Before) | 48/48 (100%) | 452.2 | 247.4 | 1.00x | 0.33x |
+| `stories15M-q4_0.gguf` | `JX-VGPU` **Phase R3 (After)** | **48/48 (100%)** | **632.2** (+39.8%) | **450.0** | **1.82x** | **0.61x** |
+| `stories15M-q8_0.gguf` | `llama.cpp b13269` | Baseline (48/48) | 439.0 | 668.9 | — | 1.00x |
+| `stories15M-q8_0.gguf` | `JX-VGPU` Phase R2 (Before) | 48/48 (100%) | 399.6 | 246.9 | 1.00x | 0.37x |
+| `stories15M-q8_0.gguf` | `JX-VGPU` **Phase R3 (After)** | **48/48 (100%)** | **565.4** (+41.5%, **1.29x vs llama.cpp**) | **441.4** | **1.79x** | **0.66x** |
+
+### 7.3 System Allocator, Memory Bandwidth & Scheduler Overhead (`jxvgpu benchmark system`)
+
+| Workload | Dimensions | Mean Latency (us) | Throughput | Notes |
+| --- | --- | --- | --- | --- |
+| `mem_alloc_direct` | 64 KiB OS aligned alloc+free | 28.2 | 35,468 ops/s | `DirectOnly` baseline |
+| `mem_alloc_pooled` | 64 KiB slab pool reuse | **3.5** | **287,439 ops/s** | **8.10x faster** than OS alloc |
+| `mem_copy_bw` | 16 MiB `DeviceBuffer::copy` | 4563.9 | 7.35 GB/s | Single-threaded host copy |
+| `scheduler_dispatch` | 1 micro-task submit+wait (8T) | 19.5 | 51,203 tasks/s | `SchedulingPolicy::Latency` |

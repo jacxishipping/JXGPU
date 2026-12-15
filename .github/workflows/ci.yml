@@ -22,6 +22,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Rust formatting check
+        run: cargo fmt --all -- --check
+
       - name: Clippy strict lint check
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -50,6 +53,11 @@ jobs:
           cmake --build build-cpp-san
           ctest --test-dir build-cpp-san --output-on-failure
 
+      - name: Run C++20 external RAII SDK verification (Linux)
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Ibindings/c -Ibindings/cpp bindings/cpp/test_cpp_sdk.cpp -Ltarget/release -ljxvgpu_api -Wl,-rpath,'$ORIGIN' -o target/release/test_cpp_sdk
+          ./target/release/test_cpp_sdk
+
       - name: Run Python 3 SDK end-to-end verification
         run: python3 bindings/python/test_jxvgpu.py
 
@@ -60,6 +68,7 @@ jobs:
           ./target/release/jxvgpu device list
           ./target/release/jxvgpu memory status
           ./target/release/jxvgpu kernel list
+          ./target/release/jxvgpu benchmark system --json
           ./target/release/jxvgpu server start --bind 127.0.0.1:0 --local-workers 2 --self-test-dim 64
 
   windows:
@@ -73,6 +82,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Rust formatting check
+        run: cargo fmt --all -- --check
 
       - name: Clippy strict lint check
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -89,6 +101,14 @@ jobs:
           cmake --build build-cpp --config Release
           ctest --test-dir build-cpp -C Release --output-on-failure
 
+      - name: Run C++20 external RAII SDK verification (Windows)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -products * -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /std:c++20 /EHsc /W4 /WX /O2 /Ibindings\c /Ibindings\cpp bindings\cpp\test_cpp_sdk.cpp target\release\jxvgpu_api.dll.lib /Fe:target\release\test_cpp_sdk.exe
+          target\release\test_cpp_sdk.exe
+
       - name: Run Python 3 SDK end-to-end verification
         run: python bindings/python/test_jxvgpu.py
 
@@ -100,4 +120,5 @@ jobs:
           .\target\release\jxvgpu.exe device list
           .\target\release\jxvgpu.exe memory status
           .\target\release\jxvgpu.exe kernel list
+          .\target\release\jxvgpu.exe benchmark system --json
           .\target\release\jxvgpu.exe server start --bind 127.0.0.1:0 --local-workers 2 --self-test-dim 64

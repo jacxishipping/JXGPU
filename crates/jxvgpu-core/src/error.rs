@@ -43,6 +43,9 @@ pub enum JxError {
     #[error("unsupported operation or feature: {0}")]
     Unsupported(String),
 
+    #[error("operation cancelled")]
+    Cancelled,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

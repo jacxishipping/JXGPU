@@ -80,7 +80,12 @@ impl MemoryPool {
 
     /// Returns a block to the pool if within `max_pool_cached_bytes` AND total device `budget_bytes`,
     /// otherwise drops it immediately.
-    pub fn release(&mut self, block: AlignedBlock, policy: &MemoryPolicy, active_capacity_bytes: u64) {
+    pub fn release(
+        &mut self,
+        block: AlignedBlock,
+        policy: &MemoryPolicy,
+        active_capacity_bytes: u64,
+    ) {
         let cap = block.capacity_bytes();
         let align = block.alignment();
         let cap_u64 = cap as u64;

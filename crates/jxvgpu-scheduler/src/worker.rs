@@ -114,9 +114,7 @@ fn execute_task(worker_index: usize, task: QueuedTask, ctx: &SharedWorkerContext
     let execution_us = started.elapsed().as_micros() as u64;
     ctx.active_workers.fetch_sub(1, Ordering::Relaxed);
 
-    let timed_out = task
-        .timeout
-        .is_some_and(|limit| started.elapsed() > limit);
+    let timed_out = task.timeout.is_some_and(|limit| started.elapsed() > limit);
 
     let (status, error) = match outcome {
         Ok(Ok(())) if token.is_cancelled() => {

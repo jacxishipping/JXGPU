@@ -42,10 +42,10 @@ pub fn detect_simd_capabilities() -> SimdCapabilities {
 pub fn detect_vendor_and_model() -> (String, String) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        #[cfg(target_arch = "x86_64")]
-        use core::arch::x86_64::__cpuid;
         #[cfg(target_arch = "x86")]
         use core::arch::x86::__cpuid;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::__cpuid;
 
         let vendor = {
             let res = __cpuid(0);
@@ -98,14 +98,24 @@ pub fn detect_vendor_and_model() -> (String, String) {
                         if vendor.is_empty() && (key == "vendor_id" || key == "CPU implementer") {
                             vendor = val.to_string();
                         }
-                        if model.is_empty() && (key == "model name" || key == "Model" || key == "Hardware") {
+                        if model.is_empty()
+                            && (key == "model name" || key == "Model" || key == "Hardware")
+                        {
                             model = val.to_string();
                         }
                     }
                 }
                 return (
-                    if vendor.is_empty() { "Unknown".to_string() } else { vendor },
-                    if model.is_empty() { std::env::consts::ARCH.to_string() } else { model },
+                    if vendor.is_empty() {
+                        "Unknown".to_string()
+                    } else {
+                        vendor
+                    },
+                    if model.is_empty() {
+                        std::env::consts::ARCH.to_string()
+                    } else {
+                        model
+                    },
                 );
             }
         }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -11,7 +12,7 @@ use jxvgpu_dist_protocol::{
     PROTOCOL_VERSION,
 };
 use jxvgpu_dist_transport::{connect_mtls, read_message, write_message, WorkerIdentityKey};
-use jxvgpu_kernels::KernelEngine;
+use jxvgpu_kernels::{softmax_f32, KernelEngine};
 use jxvgpu_scheduler::{ParallelExecutor, SchedulerConfig, SchedulingPolicy};
 
 #[derive(Clone)]
@@ -49,7 +50,8 @@ impl Drop for RunningWorker {
 }
 
 /// Starts a sandboxed remote worker daemon that authenticates via mTLS + Ed25519 identity,
-/// advertises hardware capabilities, sends periodic heartbeats, and executes ONLY allowlisted kernels.
+/// advertises hardware capabilities, sends periodic heartbeats, supports cooperative job
+/// cancellation, and executes ONLY allowlisted kernels.
 pub fn spawn_worker_node(cfg: WorkerNodeConfig) -> JxResult<RunningWorker> {
     let host = detect_cpu_capabilities()?;
     let rt_cfg = RuntimeConfig::default();
@@ -82,7 +84,11 @@ pub fn spawn_worker_node(cfg: WorkerNodeConfig) -> JxResult<RunningWorker> {
     )));
     let kernels = KernelEngine::new(&host, None, Arc::clone(&executor));
 
-    let mut tls = connect_mtls(&cfg.coordinator_addr, &cfg.server_dns_name, cfg.tls_client_config)?;
+    let mut tls = connect_mtls(
+        &cfg.coordinator_addr,
+        &cfg.server_dns_name,
+        cfg.tls_client_config,
+    )?;
     let reg_msg = WireMessage::RegisterWorker {
         protocol_version: PROTOCOL_VERSION,
         identity: cfg.identity.sign_registration(),
@@ -96,7 +102,7 @@ pub fn spawn_worker_node(cfg: WorkerNodeConfig) -> JxResult<RunningWorker> {
             accepted: true,
             heartbeat_interval_ms,
             ..
-        } => heartbeat_interval_ms.max(100),
+        } => heartbeat_interval_ms.max(50),
         WireMessage::RegisterAck {
             accepted: false,
             reason,
@@ -129,6 +135,7 @@ pub fn spawn_worker_node(cfg: WorkerNodeConfig) -> JxResult<RunningWorker> {
             let active_tasks = AtomicUsize::new(0);
             let completed_tasks = AtomicU64::new(0);
             let failed_tasks = AtomicU64::new(0);
+            let mut cancelled_jobs: HashSet<u64> = HashSet::new();
             let mut last_hb = Instant::now();
             let hb_interval = Duration::from_millis(heartbeat_interval_ms);
 
@@ -139,6 +146,18 @@ pub fn spawn_worker_node(cfg: WorkerNodeConfig) -> JxResult<RunningWorker> {
                         task_id,
                         task,
                     }) => {
+                        if cancelled_jobs.contains(&job_id) {
+                            let cancel_reply = WireMessage::TaskCancelled {
+                                job_id,
+                                task_id,
+                                worker_id: worker_id.clone(),
+                            };
+                            if write_message(&mut tls, &cancel_reply).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+
                         active_tasks.fetch_add(1, Ordering::Relaxed);
                         let t0 = Instant::now();
                         let result = execute_allowlisted_task(&kernels, task);
@@ -173,8 +192,11 @@ pub fn spawn_worker_node(cfg: WorkerNodeConfig) -> JxResult<RunningWorker> {
                         }
                         last_hb = Instant::now();
                     }
-                    Ok(WireMessage::CancelTask { .. }) => {
-                        // Cooperative cancel acknowledged on idle/between tasks.
+                    Ok(WireMessage::CancelTask { job_id, .. }) => {
+                        if cancelled_jobs.len() > 1024 {
+                            cancelled_jobs.clear();
+                        }
+                        cancelled_jobs.insert(job_id);
                     }
                     Ok(_) => {}
                     Err(JxError::Io(ref io_err))
@@ -229,6 +251,38 @@ pub fn execute_allowlisted_task(
             let (sum, _) = kernels.dot_f32(&a, &b)?;
             Ok(TaskOutput::ScalarF32(sum))
         }
+        AllowlistedTask::ReduceSumF32 { data } => {
+            let sum = kernels.dispatcher().dispatch_reduce_sum(&data)?;
+            Ok(TaskOutput::ScalarF32(sum))
+        }
+        AllowlistedTask::RmsNormRowsF32 {
+            rows,
+            cols,
+            input,
+            weight,
+            eps,
+        } => {
+            let mut out = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                kernels.dispatcher().dispatch_rms_norm(
+                    &input[r * cols..(r + 1) * cols],
+                    &weight,
+                    &mut out[r * cols..(r + 1) * cols],
+                    eps,
+                )?;
+            }
+            Ok(TaskOutput::VectorF32(out))
+        }
+        AllowlistedTask::SoftmaxRowsF32 { rows, cols, input } => {
+            let mut out = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                softmax_f32(
+                    &input[r * cols..(r + 1) * cols],
+                    &mut out[r * cols..(r + 1) * cols],
+                )?;
+            }
+            Ok(TaskOutput::VectorF32(out))
+        }
         AllowlistedTask::MatMulRowBlockF32 {
             m_slice,
             k,
@@ -239,6 +293,101 @@ pub fn execute_allowlisted_task(
             let mut c_rows = vec![0.0f32; m_slice * n];
             kernels.matmul_f32(&a_rows, &b, &mut c_rows, m_slice, k, n)?;
             Ok(TaskOutput::VectorF32(c_rows))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executes_all_allowlisted_kernels_accurately() {
+        let host = detect_cpu_capabilities().expect("host");
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            2,
+            SchedulingPolicy::Balanced,
+        )));
+        let kernels = KernelEngine::new(&host, None, exec);
+
+        // VectorAdd
+        let add = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::VectorAddF32 {
+                a: vec![1.0, 2.0, 3.0],
+                b: vec![4.0, 5.0, 6.0],
+            },
+        )
+        .expect("add");
+        assert_eq!(add, TaskOutput::VectorF32(vec![5.0, 7.0, 9.0]));
+
+        // VectorMul
+        let mul = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::VectorMulF32 {
+                a: vec![2.0, 3.0],
+                b: vec![4.0, 5.0],
+            },
+        )
+        .expect("mul");
+        assert_eq!(mul, TaskOutput::VectorF32(vec![8.0, 15.0]));
+
+        // Dot & ReduceSum
+        let dot = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::DotProductF32 {
+                a: vec![1.0, 2.0, 3.0],
+                b: vec![2.0, 3.0, 4.0],
+            },
+        )
+        .expect("dot");
+        assert_eq!(dot, TaskOutput::ScalarF32(20.0));
+
+        let sum = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::ReduceSumF32 {
+                data: vec![1.5, 2.5, 6.0],
+            },
+        )
+        .expect("sum");
+        assert_eq!(sum, TaskOutput::ScalarF32(10.0));
+
+        // RmsNormRows & SoftmaxRows
+        let norm = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::RmsNormRowsF32 {
+                rows: 2,
+                cols: 2,
+                input: vec![3.0, 4.0, 0.0, 2.0],
+                weight: vec![1.0, 1.0],
+                eps: 1e-6,
+            },
+        )
+        .expect("rms_norm");
+        match norm {
+            TaskOutput::VectorF32(v) => {
+                assert_eq!(v.len(), 4);
+                assert!((v[3] - 2.0f32.sqrt()).abs() < 1e-4);
+            }
+            _ => panic!("expected vector"),
+        }
+
+        let sm = execute_allowlisted_task(
+            &kernels,
+            AllowlistedTask::SoftmaxRowsF32 {
+                rows: 1,
+                cols: 3,
+                input: vec![1.0, 1.0, 1.0],
+            },
+        )
+        .expect("softmax");
+        match sm {
+            TaskOutput::VectorF32(v) => {
+                for x in v {
+                    assert!((x - (1.0 / 3.0)).abs() < 1e-5);
+                }
+            }
+            _ => panic!("expected vector"),
         }
     }
 }

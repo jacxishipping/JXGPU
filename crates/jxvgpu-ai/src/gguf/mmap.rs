@@ -39,9 +39,7 @@ pub struct MmapFile {
 
 impl std::fmt::Debug for MmapFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MmapFile")
-            .field("len", &self.len)
-            .finish()
+        f.debug_struct("MmapFile").field("len", &self.len).finish()
     }
 }
 

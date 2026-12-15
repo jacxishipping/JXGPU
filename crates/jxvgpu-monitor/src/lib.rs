@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use jxvgpu_core::{detect_cpu_capabilities, CpuCapabilities};
+use jxvgpu_core::{detect_system_memory, CpuCapabilities};
 use jxvgpu_memory::MemorySnapshot;
 use jxvgpu_scheduler::ExecutorMetrics;
 
@@ -214,7 +214,8 @@ impl TelemetryCollector {
             _ => None,
         };
 
-        let live_host = detect_cpu_capabilities().unwrap_or_else(|_| host_fallback.clone());
+        // Refresh only dynamic host RAM counters per tick instead of full CPUID/sysfs discovery (JXV-M07).
+        let live_mem = detect_system_memory().unwrap_or_else(|_| host_fallback.memory.clone());
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -222,15 +223,15 @@ impl TelemetryCollector {
 
         TelemetrySnapshot {
             timestamp_unix_ms: ts,
-            cpu_model: live_host.model_name,
-            physical_cores: live_host.physical_cores,
-            logical_cores: live_host.logical_cores,
+            cpu_model: host_fallback.model_name.clone(),
+            physical_cores: host_fallback.physical_cores,
+            logical_cores: host_fallback.logical_cores,
             cpu_utilization_percent: cpu_util,
-            nominal_frequency_mhz: live_host.frequency.base_mhz,
+            nominal_frequency_mhz: host_fallback.frequency.base_mhz,
             thermal_celsius: read_thermal_celsius(),
             cache_perf_counters_available: false,
-            host_total_ram_bytes: live_host.memory.total_ram,
-            host_available_ram_bytes: live_host.memory.available_ram,
+            host_total_ram_bytes: live_mem.total_ram,
+            host_available_ram_bytes: live_mem.available_ram,
             devices,
         }
     }
@@ -242,7 +243,9 @@ impl TelemetryCollector {
             "JX-VGPU Live Monitor | {} ({}P/{}L cores)\n",
             snap.cpu_model, snap.physical_cores, snap.logical_cores
         ));
-        out.push_str("================================================================================\n");
+        out.push_str(
+            "================================================================================\n",
+        );
         let cpu_str = snap
             .cpu_utilization_percent
             .map(|u| format!("{u:5.1}%"))
@@ -266,16 +269,29 @@ impl TelemetryCollector {
         out.push_str(&format!(
             "Host RAM : {used_gib:.2} / {total_gib:.2} GiB used ({avail_gib:.2} GiB available) [System RAM]\n"
         ));
-        out.push_str("--------------------------------------------------------------------------------\n");
+        out.push_str(
+            "--------------------------------------------------------------------------------\n",
+        );
         out.push_str(&format!(
-            "{:<15} {:<10} {:<10} {:<10} {:<12} {:<12} {:<8}\n",
-            "DEVICE", "WORKERS", "QUEUE", "DONE/FAIL", "MEM ACTIVE", "POOL CACHE", "PRESSURE"
+            "{:<15} {:<8} {:<8} {:<10} {:<12} {:<12} {:<14} {:<8}\n",
+            "DEVICE",
+            "WORKERS",
+            "QUEUE",
+            "DONE/FAIL",
+            "MEM ACTIVE",
+            "POOL CACHE",
+            "KERNELS(AVG)",
+            "PRESSURE"
         ));
         for d in &snap.devices {
             let act_mib = d.memory.active_capacity_bytes as f64 / (1024.0 * 1024.0);
             let pool_mib = d.memory.pool_cached_bytes as f64 / (1024.0 * 1024.0);
+            let kern_col = format!(
+                "{}({:.0}us)",
+                d.kernels.kernels_executed, d.kernels.mean_kernel_exec_us
+            );
             out.push_str(&format!(
-                "{:<15} {:>2}/{:<7} {:>2}/{:<7} {:>4}/{:<5} {:>8.2} MiB {:>8.2} MiB {:?}\n",
+                "{:<15} {:>2}/{:<5} {:>2}/{:<5} {:>4}/{:<5} {:>8.2} MiB {:>8.2} MiB {:<14} {:?}\n",
                 d.device_id,
                 d.executor.active_workers,
                 d.executor.num_workers,
@@ -285,6 +301,7 @@ impl TelemetryCollector {
                 d.executor.failed_tasks,
                 act_mib,
                 pool_mib,
+                kern_col,
                 d.memory.pressure
             ));
         }
@@ -311,7 +328,7 @@ mod tests {
 
     #[test]
     fn captures_real_os_cpu_sample_and_formats_frame() {
-        let host = detect_cpu_capabilities().expect("host");
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let mut collector = TelemetryCollector::new();
         std::thread::sleep(Duration::from_millis(25));
         let snap = collector.collect(&host, Vec::new(), Duration::from_millis(10));

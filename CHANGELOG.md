@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security, Safety & Concurrency Fixes (Phases R1–R5)
+- Eliminated C++ pointer-provenance UB (`.wrapping_sub`) across `jxvgpu-core::ffi` and all C++20 `matmul_*_rows` kernels (`JXV-C01`).
+- Added RAII `JoinAllGuard` in `ParallelExecutor::parallel_for` preventing use-after-free on partial task submission failure (`JXV-C02`).
+- Replaced `DeviceBuffer::mapped_flag` with `active_maps: AtomicUsize`, added atomic `try_write` free protection, and enforced strict `active + pool_cached <= budget_bytes` RAM quota invariants (`JXV-H01`, `JXV-H02`).
+- Unified `queued_tasks` backpressure across `PriorityWorkQueue` and `WorkStealingRing` (`JXV-H03`) and implemented real Linux `sched_setaffinity` (`JXV-H06`).
+- Fixed `Tensor::to_f32_vec` storage `byte_offset()` handling and dtype-preserving non-contiguous `Tensor::reshape` (`JXV-H07`).
+- Guarded every C ABI entrypoint with `catch_unwind` and thread-local `jxvgpu_last_error()` propagated through C, C++, and Python SDKs (`JXV-H10`).
+- Hardened GGUF parser against nested-array DoS/OOM and malformed inputs; replaced full-file heap reads with zero-dependency OS `mmap` (`JXV-C04`).
+- Hardened distributed coordinator with bounded non-blocking mTLS handshakes (`MAX_CONCURRENT_HANDSHAKES = 32`, Slowloris protection), background heartbeat reaper, cooperative job cancellation, live remote status counters, `0600` private key permissions, and persisted Ed25519 allowlists (`JXV-H08`, `JXV-H09`).
+
+### Added — Real Pretrained GGUF LLM Inference, ABI `0.5.0` SIMD Optimization & SDK Polish
+- Complete pretrained GGUF LLM pipeline (`jxvgpu-ai`): SentencePiece & GPT-2 Byte-Level BPE `GgufTokenizer`, zero-copy `mmap` weights (`F32`/`F16`/`BF16`/`Q8_0`/`Q4_0`/`Q6_K`), single-copy `DeviceBuffer` KV cache with RAII memory reclamation, full `Sampler` (greedy/temperature/top-k/top-p/repetition penalty), and CLI `jxvgpu infer` verified to **48/48 exact token parity** against `llama.cpp b13269`.
+- C++20 Kernel ABI `0.5.0`: register-blocked L1 B-packed GEMM micro-kernels (`6x16` AVX2+FMA `47.15 GFLOP/s` 1T, `6x32` AVX-512F `84.68 GFLOP/s` 1T / `278.09 GFLOP/s` 8T), 4-row F16C/Q8_0/Q4_0 multi-row GEMV (`+81.9%` real `stories15M-q4_0` decode speedup to `450.0 tok/s`), C++20 SIMD `rms_norm_f32` and `reduce_sum_f32`, real ARM NEON `<arm_neon.h>` kernel file (`cpp/kernels/kernels_neon.cpp`), and `jxvgpu benchmark system`.
+- Expanded distributed compute cluster APIs: `distributed_vec_add_f32`, `distributed_vec_mul_f32`, `distributed_dot_f32`, `distributed_reduce_sum_f32`, `distributed_rms_norm_rows_f32`, `distributed_softmax_rows_f32`, and `distributed_matmul_batch_f32`.
+- Upgraded SDKs: zero-copy `VirtualCommandQueue::execute` with aliasing protection, process-wide shared runtime quota enforcement with RAII `DeviceLease` reclamation, live `KernelTelemetryCounters`, decoupled `ComputeBackendProvider` trait, expanded C/C++/Python SDK ops (`vec_mul`, `relu`, `dot`, context managers, `pyproject.toml`), and CLI unit tests.
+- Hardened CI (`cargo fmt --check`, C++20 `test_cpp_sdk` on Linux & Windows), dynamic version extraction in release scripts, and added `AUDIT_REPORT.md` and `PRODUCTION_READINESS.md`.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added — Phase 0 (Research & Architecture)

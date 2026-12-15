@@ -602,7 +602,8 @@ pub fn build_synthetic_gguf_v3(
             out.extend_from_slice(&d.to_le_bytes());
         }
         out.extend_from_slice(&(*gtype as u32).to_le_bytes());
-        running_offset = (running_offset + GGUF_DEFAULT_ALIGNMENT - 1) & !(GGUF_DEFAULT_ALIGNMENT - 1);
+        running_offset =
+            (running_offset + GGUF_DEFAULT_ALIGNMENT - 1) & !(GGUF_DEFAULT_ALIGNMENT - 1);
         out.extend_from_slice(&(running_offset as u64).to_le_bytes());
         running_offset += payload.len();
     }
@@ -696,10 +697,8 @@ mod tests {
             &[("token_embd.weight", vec![32, 4], GgmlType::F32, emb_bytes)],
         );
 
-        let tmp = std::env::temp_dir().join(format!(
-            "jxvgpu_test_mmap_{}.gguf",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("jxvgpu_test_mmap_{}.gguf", std::process::id()));
         std::fs::write(&tmp, &raw).expect("write temp gguf");
         let parsed = GgufFile::open(&tmp).expect("mmap open");
         assert_eq!(parsed.backing_mode(), "mmap");

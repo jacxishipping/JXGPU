@@ -67,7 +67,11 @@ impl MemoryPolicy {
         }
     }
 
-    pub fn select_alignment(&self, requested_bytes: usize, requested_align: Option<usize>) -> usize {
+    pub fn select_alignment(
+        &self,
+        requested_bytes: usize,
+        requested_align: Option<usize>,
+    ) -> usize {
         let base = if requested_bytes >= LARGE_BUFFER_THRESHOLD_BYTES {
             PAGE_ALIGNMENT_BYTES
         } else {

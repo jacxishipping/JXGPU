@@ -3,7 +3,7 @@ pub mod simd;
 
 pub use kernels::{
     activation::{gelu_f32, relu_f32},
-     list_registered_kernels,
+    list_registered_kernels,
     matrix::{matmul_f32, transpose_f32},
     normalization::{layer_norm_f32, rms_norm_f32},
     quantization::{dequantize_symmetric_i8, quantize_symmetric_i8, QuantizedTensorI8},

@@ -33,8 +33,9 @@ pub fn detect_system_memory() -> JxResult<MemoryCapabilities> {
 
     #[cfg(target_os = "linux")]
     {
-        let content = std::fs::read_to_string("/proc/meminfo")
-            .map_err(|e| JxError::HardwareDetection(format!("failed to read /proc/meminfo: {e}")))?;
+        let content = std::fs::read_to_string("/proc/meminfo").map_err(|e| {
+            JxError::HardwareDetection(format!("failed to read /proc/meminfo: {e}"))
+        })?;
         let mut total_kib: Option<u64> = None;
         let mut avail_kib: Option<u64> = None;
 
@@ -46,9 +47,9 @@ pub fn detect_system_memory() -> JxResult<MemoryCapabilities> {
             }
         }
 
-        let total = total_kib
-            .ok_or_else(|| JxError::HardwareDetection("MemTotal missing in /proc/meminfo".into()))?
-            * 1024;
+        let total = total_kib.ok_or_else(|| {
+            JxError::HardwareDetection("MemTotal missing in /proc/meminfo".into())
+        })? * 1024;
         let avail = avail_kib.unwrap_or(0) * 1024;
 
         Ok(MemoryCapabilities {

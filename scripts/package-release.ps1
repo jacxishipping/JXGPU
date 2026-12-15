@@ -1,11 +1,16 @@
 $ErrorActionPreference = "Stop"
 
-$Version = "0.1.0"
+$CargoToml = Get-Content -Raw "Cargo.toml"
+$VersionMatch = [regex]::Match($CargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+if (-not $VersionMatch.Success) {
+    throw "Could not extract workspace version from Cargo.toml"
+}
+$Version = $VersionMatch.Groups[1].Value
 $TargetArch = "windows-x86_64"
 $OutRoot = Join-Path (Get-Location) "build-release"
 $BundleDir = Join-Path $OutRoot "jxvgpu-$Version-$TargetArch"
 
-Write-Host "Building release CLI and C ABI shared library..."
+Write-Host "Building release CLI and C ABI shared library (v$Version)..."
 cargo build --release -p jxvgpu-cli -p jxvgpu-api
 
 if (Test-Path $BundleDir) { Remove-Item -Recurse -Force $BundleDir }
@@ -18,8 +23,8 @@ if (Test-Path "target\release\jxvgpu_api.dll.lib") {
 }
 Copy-Item "bindings\c\jxvgpu.h" "$BundleDir\include\c\"
 Copy-Item "bindings\cpp\jxvgpu.hpp" "$BundleDir\include\cpp\"
-Copy-Item "bindings\python\jxvgpu.py" "$BundleDir\python\"
-Copy-Item "README.md", "LICENSE", "SECURITY.md", "API_REFERENCE.md", "INSTALLATION.md", "COMPATIBILITY.md", "CHANGELOG.md" "$BundleDir\docs\"
+Copy-Item "bindings\python\jxvgpu.py", "bindings\python\pyproject.toml" "$BundleDir\python\"
+Copy-Item "README.md", "LICENSE", "SECURITY.md", "API_REFERENCE.md", "INSTALLATION.md", "COMPATIBILITY.md", "PRODUCTION_READINESS.md", "PERFORMANCE.md", "CHANGELOG.md" "$BundleDir\docs\"
 
 # Generate dependency SBOM manifest from Cargo.lock
 Copy-Item "Cargo.lock" "$BundleDir\SBOM-Cargo.lock"

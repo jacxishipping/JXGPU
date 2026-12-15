@@ -176,6 +176,8 @@ enum BenchmarkCommands {
         #[arg(long, default_value_t = 8)]
         gen_tokens: usize,
     },
+    /// Benchmark memory allocation latency, slab pool reuse, copy bandwidth, and scheduler overhead
+    System,
 }
 
 #[derive(Subcommand)]
@@ -328,15 +330,17 @@ fn run(cli: Cli) -> Result<bool, String> {
                 println!("============================================================");
                 println!(
                     "Host CPU      : {} ({}, {})",
-                    report.host_cpu.model_name,
-                    report.host_cpu.architecture,
-                    report.host_cpu.os
+                    report.host_cpu.model_name, report.host_cpu.architecture, report.host_cpu.os
                 );
                 println!(
                     "Cores         : {} physical / {} logical (SMT: {})",
                     report.host_cpu.physical_cores,
                     report.host_cpu.logical_cores,
-                    if report.host_cpu.smt_enabled { "enabled" } else { "disabled" }
+                    if report.host_cpu.smt_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
                 );
                 if let Some(mhz) = report.host_cpu.frequency.base_mhz {
                     println!(
@@ -595,6 +599,18 @@ fn run(cli: Cli) -> Result<bool, String> {
                 }
                 Ok(true)
             }
+            Some(BenchmarkCommands::System) => {
+                let report = runtime.benchmark_system().map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_benchmark_report(&report);
+                }
+                Ok(true)
+            }
             None => {
                 let mut vec_rep = runtime
                     .benchmark_vector(1_048_576)
@@ -726,8 +742,8 @@ fn run(cli: Cli) -> Result<bool, String> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
-                let pki = ClusterPki::generate_cluster_ca("jxvgpu-cluster")
-                    .map_err(|e| e.to_string())?;
+                let pki =
+                    ClusterPki::generate_cluster_ca("jxvgpu-cluster").map_err(|e| e.to_string())?;
                 let coord_creds = pki
                     .issue_node_cert("coordinator", &sans, true)
                     .map_err(|e| e.to_string())?;
@@ -738,6 +754,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                         &out_dir.join("coordinator.key"),
                     )
                     .map_err(|e| e.to_string())?;
+                let mut allowed_pubkeys: Vec<String> = Vec::new();
                 for idx in 0..workers {
                     let wid = format!("worker-{idx}");
                     let w_creds = pki
@@ -750,9 +767,18 @@ fn run(cli: Cli) -> Result<bool, String> {
                             &out_dir.join(format!("{wid}.key")),
                         )
                         .map_err(|e| e.to_string())?;
+                    let id_key = WorkerIdentityKey::generate(&wid);
+                    id_key
+                        .save_key_file(&out_dir.join(format!("{wid}.ed25519.key")))
+                        .map_err(|e| e.to_string())?;
+                    allowed_pubkeys.push(id_key.public_key_hex());
                 }
+                let allowlist_json =
+                    serde_json::to_string_pretty(&allowed_pubkeys).map_err(|e| e.to_string())?;
+                std::fs::write(out_dir.join("allowed_workers.json"), allowlist_json)
+                    .map_err(|e| e.to_string())?;
                 println!(
-                    "Generated Cluster CA, coordinator cert, and {workers} worker mTLS cert(s) in {}",
+                    "Generated Cluster CA, coordinator cert, {workers} worker mTLS cert(s), Ed25519 keys, and allowed_workers.json in {}",
                     out_dir.display()
                 );
                 Ok(true)
@@ -780,11 +806,38 @@ fn run(cli: Cli) -> Result<bool, String> {
                     (Some(pki), creds)
                 };
 
+                let mut allowed_pubkeys: Vec<String> = Vec::new();
+                if let Some(dir) = &pki_dir {
+                    let allowlist_path = dir.join("allowed_workers.json");
+                    if allowlist_path.exists() {
+                        let raw = std::fs::read_to_string(&allowlist_path).map_err(|e| {
+                            format!("failed to read {}: {e}", allowlist_path.display())
+                        })?;
+                        let parsed: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+                            format!("failed to parse {}: {e}", allowlist_path.display())
+                        })?;
+                        allowed_pubkeys.extend(parsed);
+                    }
+                }
+
                 let mut worker_keys = Vec::new();
-                let mut allowed_pubkeys = Vec::new();
                 for idx in 0..local_workers {
-                    let key = WorkerIdentityKey::generate(format!("worker-{idx}"));
-                    allowed_pubkeys.push(key.public_key_hex());
+                    let wid = format!("worker-{idx}");
+                    let key = if let Some(dir) = &pki_dir {
+                        let key_path = dir.join(format!("{wid}.ed25519.key"));
+                        if key_path.exists() {
+                            WorkerIdentityKey::load_key_file(&wid, &key_path)
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            WorkerIdentityKey::generate(&wid)
+                        }
+                    } else {
+                        WorkerIdentityKey::generate(&wid)
+                    };
+                    let pk = key.public_key_hex();
+                    if !allowed_pubkeys.contains(&pk) {
+                        allowed_pubkeys.push(pk);
+                    }
                     worker_keys.push(key);
                 }
 
@@ -792,7 +845,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                     bind_addr: bind,
                     heartbeat_interval_ms: 250,
                     worker_timeout_ms: 2_000,
-                    allowed_worker_pubkeys_hex: if allowed_pubkeys.is_empty() || pki_dir.is_some() {
+                    allowed_worker_pubkeys_hex: if allowed_pubkeys.is_empty() {
                         None
                     } else {
                         Some(allowed_pubkeys)
@@ -826,7 +879,9 @@ fn run(cli: Cli) -> Result<bool, String> {
                         worker_id: wid,
                         coordinator_addr: coordinator.bind_addr().to_string(),
                         server_dns_name: "localhost".to_string(),
-                        max_threads: (runtime.host_capabilities().logical_cores / local_workers.max(1)).max(1),
+                        max_threads: (runtime.host_capabilities().logical_cores
+                            / local_workers.max(1))
+                        .max(1),
                         memory_budget_bytes: 256 * 1024 * 1024,
                         identity: key,
                         tls_client_config: build_mtls_client_config(&w_creds)
@@ -900,7 +955,10 @@ fn run(cli: Cli) -> Result<bool, String> {
                         "vector_add_f32",
                         "vector_mul_f32",
                         "matmul_row_block_f32",
-                        "dot_product_f32"
+                        "dot_product_f32",
+                        "reduce_sum_f32",
+                        "rms_norm_rows_f32",
+                        "softmax_rows_f32"
                     ],
                     "arbitrary_remote_code_execution": false,
                     "default_bind": "127.0.0.1:9443"
@@ -913,7 +971,10 @@ fn run(cli: Cli) -> Result<bool, String> {
                 } else {
                     println!("JX-VGPU Distributed Coordinator Subsystem");
                     println!("------------------------------------------------------------");
-                    println!("Protocol      : v{}", jxvgpu_dist_protocol::PROTOCOL_VERSION);
+                    println!(
+                        "Protocol      : v{}",
+                        jxvgpu_dist_protocol::PROTOCOL_VERSION
+                    );
                     println!("Transport     : Mutual TLS (mTLS) + Ed25519 Signed Identities");
                     println!("Remote Exec   : Allowlisted kernels only (Zero RCE)");
                     println!("Default Bind  : 127.0.0.1:9443 (loopback secure default)");
@@ -944,7 +1005,10 @@ fn run(cli: Cli) -> Result<bool, String> {
                 } else {
                     println!("JX-VGPU Distributed Worker Node Readiness");
                     println!("------------------------------------------------------------");
-                    println!("Host CPU      : {} ({})", host.model_name, host.architecture);
+                    println!(
+                        "Host CPU      : {} ({})",
+                        host.model_name, host.architecture
+                    );
                     println!(
                         "Cores         : {} physical / {} logical",
                         host.physical_cores, host.logical_cores
@@ -978,13 +1042,21 @@ fn run(cli: Cli) -> Result<bool, String> {
                 } else {
                     max_threads.min(host.logical_cores)
                 };
-                let identity = WorkerIdentityKey::generate(&worker_id);
+                let key_path = pki_dir.join(format!("{worker_id}.ed25519.key"));
+                let identity = if key_path.exists() {
+                    WorkerIdentityKey::load_key_file(&worker_id, &key_path)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    WorkerIdentityKey::generate(&worker_id)
+                };
                 let _worker = spawn_worker_node(WorkerNodeConfig {
                     worker_id: worker_id.clone(),
                     coordinator_addr: coordinator.clone(),
                     server_dns_name: server_name,
                     max_threads: threads,
-                    memory_budget_bytes: runtime.config().effective_global_memory_budget_bytes(host),
+                    memory_budget_bytes: runtime
+                        .config()
+                        .effective_global_memory_budget_bytes(host),
                     identity,
                     tls_client_config: build_mtls_client_config(&creds)
                         .map_err(|e| e.to_string())?,
@@ -1010,5 +1082,65 @@ fn main() -> ExitCode {
             eprintln!("jxvgpu error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_and_runs_core_commands() {
+        let cases: &[&[&str]] = &[
+            &["jxvgpu", "--json", "doctor"],
+            &["jxvgpu", "--json", "device", "list"],
+            &["jxvgpu", "--json", "kernel", "list"],
+            &["jxvgpu", "--json", "memory", "status"],
+            &["jxvgpu", "--json", "server", "status"],
+            &["jxvgpu", "--json", "worker", "status"],
+        ];
+
+        for args in cases {
+            let cli = Cli::try_parse_from(*args)
+                .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
+            let ok = run(cli).unwrap_or_else(|e| panic!("command {args:?} failed: {e}"));
+            assert!(ok, "command {args:?} returned Ok(false)");
+        }
+    }
+
+    #[test]
+    fn cli_parses_infer_and_benchmark_system_flags() {
+        let cli = Cli::try_parse_from([
+            "jxvgpu",
+            "--json",
+            "infer",
+            "--model",
+            "model.gguf",
+            "--prompt",
+            "Hello",
+            "--max-tokens",
+            "32",
+            "--temperature",
+            "0.7",
+            "--top-k",
+            "40",
+            "--top-p",
+            "0.9",
+            "--repeat-penalty",
+            "1.1",
+            "--seed",
+            "42",
+        ])
+        .expect("parse infer");
+        assert!(matches!(cli.command, Commands::Infer { .. }));
+
+        let bench = Cli::try_parse_from(["jxvgpu", "--json", "benchmark", "system"])
+            .expect("parse benchmark system");
+        assert!(matches!(
+            bench.command,
+            Commands::Benchmark {
+                target: Some(BenchmarkCommands::System)
+            }
+        ));
     }
 }

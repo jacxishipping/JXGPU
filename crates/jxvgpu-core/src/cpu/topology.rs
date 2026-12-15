@@ -145,9 +145,8 @@ pub fn detect_affinity_capabilities() -> AffinityCapabilities {
         let mut proc_mask: usize = 0;
         let mut sys_mask: usize = 0;
         // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; output pointers are valid.
-        let ok = unsafe {
-            GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask)
-        };
+        let ok =
+            unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) };
         if ok != 0 {
             return AffinityCapabilities {
                 supported: true,

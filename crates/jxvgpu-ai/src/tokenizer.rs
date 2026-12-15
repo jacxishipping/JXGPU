@@ -55,9 +55,7 @@ impl GgufTokenizer {
 
         for (idx, val) in raw_tokens.iter().enumerate() {
             let tok = val.as_str().ok_or_else(|| {
-                JxError::InvalidArgument(format!(
-                    "tokenizer.ggml.tokens[{idx}] is not a string"
-                ))
+                JxError::InvalidArgument(format!("tokenizer.ggml.tokens[{idx}] is not a string"))
             })?;
             let id = idx as u32;
             tokens.push(tok.to_string());
@@ -320,8 +318,12 @@ impl GgufTokenizer {
     /// Decodes a sequence of token IDs back into a UTF-8 string.
     pub fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> String {
         match self.kind {
-            TokenizerKind::SentencePiece => self.decode_sentencepiece(token_ids, skip_special_tokens),
-            TokenizerKind::ByteLevelBpe => self.decode_byte_level_bpe(token_ids, skip_special_tokens),
+            TokenizerKind::SentencePiece => {
+                self.decode_sentencepiece(token_ids, skip_special_tokens)
+            }
+            TokenizerKind::ByteLevelBpe => {
+                self.decode_byte_level_bpe(token_ids, skip_special_tokens)
+            }
         }
     }
 

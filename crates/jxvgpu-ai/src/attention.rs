@@ -69,9 +69,7 @@ impl RopeTable {
             )));
         }
         if tensor.len() != seq_len * num_heads * head_dim {
-            return Err(JxError::InvalidArgument(
-                "RoPE buffer size mismatch".into(),
-            ));
+            return Err(JxError::InvalidArgument("RoPE buffer size mismatch".into()));
         }
 
         let half = self.rope_dim / 2;

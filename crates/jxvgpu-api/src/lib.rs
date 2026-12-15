@@ -1,11 +1,13 @@
 pub mod c_abi;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use jxvgpu_core::{CpuCapabilities, JxError, JxResult, RuntimeConfig, SimdTier};
 use jxvgpu_device::{DeviceCapabilities, DeviceConfig};
 use jxvgpu_kernels::{DispatchReceipt, KernelEngine};
 use jxvgpu_memory::{DeviceBuffer, MemorySnapshot, VirtualMemoryEngine};
+use jxvgpu_monitor::{KernelMetricsSnapshot, KernelTelemetryCounters};
 use jxvgpu_runtime::JxVgpuRuntime;
 use jxvgpu_scheduler::{CommandQueue, ParallelExecutor, TaskReceipt};
 use jxvgpu_tensor::TensorBackend;
@@ -13,6 +15,57 @@ use jxvgpu_tensor::TensorBackend;
 pub const SDK_API_VERSION_MAJOR: u32 = 0;
 pub const SDK_API_VERSION_MINOR: u32 = 1;
 pub const SDK_API_VERSION_PATCH: u32 = 0;
+
+static SHARED_RUNTIME: OnceLock<Mutex<JxVgpuRuntime>> = OnceLock::new();
+
+fn shared_runtime() -> JxResult<&'static Mutex<JxVgpuRuntime>> {
+    if let Some(rt) = SHARED_RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt_cfg = RuntimeConfig {
+        auto_create_default_device: false,
+        ..RuntimeConfig::default()
+    };
+    let runtime = JxVgpuRuntime::initialize(rt_cfg)?;
+    let _ = SHARED_RUNTIME.set(Mutex::new(runtime));
+    SHARED_RUNTIME
+        .get()
+        .ok_or_else(|| JxError::Device("failed to initialize shared JX-VGPU runtime".into()))
+}
+
+struct DeviceLease {
+    device_id: String,
+    runtime: &'static Mutex<JxVgpuRuntime>,
+}
+
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            let _ = rt.destroy_device(&self.device_id);
+        }
+    }
+}
+
+/// Stable, zero-coupling compute backend trait for external applications (such as JXAI or ClideOS)
+/// to integrate JX-VGPU without introducing runtime dependencies on those products.
+pub trait ComputeBackendProvider: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+    fn is_physical_gpu(&self) -> bool;
+    fn active_simd_tier(&self) -> SimdTier;
+    fn vec_add_f32(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt>;
+    fn vec_mul_f32(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt>;
+    fn dot_f32(&self, a: &[f32], b: &[f32]) -> JxResult<(f32, DispatchReceipt)>;
+    fn relu_f32(&self, input: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt>;
+    fn matmul_f32(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> JxResult<DispatchReceipt>;
+}
 
 /// Public versioned compute kernel operations executable via a `VirtualCommandQueue`.
 #[derive(Debug, Clone)]
@@ -24,6 +77,12 @@ pub enum ComputeKernel {
         elements: usize,
     },
     VectorMulF32 {
+        a: DeviceBuffer,
+        b: DeviceBuffer,
+        out: DeviceBuffer,
+        elements: usize,
+    },
+    DotProductF32 {
         a: DeviceBuffer,
         b: DeviceBuffer,
         out: DeviceBuffer,
@@ -76,14 +135,22 @@ impl JxVgpu {
         jxvgpu_core::detect_cpu_capabilities()
     }
 
-    /// Creates an isolated native CPU virtual compute device handle ready for memory allocation
-    /// and command queue kernel execution.
+    /// Returns the number of currently active virtual devices tracked by the process-wide runtime.
+    pub fn active_device_count() -> usize {
+        SHARED_RUNTIME
+            .get()
+            .and_then(|m| m.lock().ok())
+            .map(|rt| rt.list_devices().len())
+            .unwrap_or(0)
+    }
+
+    /// Creates an isolated native CPU virtual compute device handle backed by the process-wide
+    /// `DeviceManager`, enforcing global CPU thread and System RAM budgets across handles (JXV-H12).
     pub fn create_device(config: DeviceConfig) -> JxResult<VirtualDeviceHandle> {
-        let rt_cfg = RuntimeConfig {
-            auto_create_default_device: false,
-            ..RuntimeConfig::default()
-        };
-        let mut runtime = JxVgpuRuntime::initialize(rt_cfg)?;
+        let rt_lock = shared_runtime()?;
+        let mut runtime = rt_lock
+            .lock()
+            .map_err(|_| JxError::Device("shared JX-VGPU runtime lock poisoned".into()))?;
         let device_id = runtime.create_device(config)?;
         let capabilities = runtime
             .device_manager()
@@ -93,19 +160,23 @@ impl JxVgpu {
         let ctx = runtime.device_runtime(&device_id)?.clone();
 
         Ok(VirtualDeviceHandle {
-            device_id,
+            device_id: device_id.clone(),
             capabilities,
             memory: ctx.memory,
             executor: ctx.executor,
             kernels: ctx.kernels,
             tensor_backend: ctx.tensor_backend,
-            _runtime: Arc::new(Mutex::new(runtime)),
+            telemetry: ctx.telemetry,
+            _lease: Arc::new(DeviceLease {
+                device_id,
+                runtime: rt_lock,
+            }),
         })
     }
 }
 
 /// Safe public handle to an active virtual compute device.
-/// Dropping the last handle shuts down the device's worker pool and reclaims host RAM quotas.
+/// Dropping the last clone shuts down the device's worker pool and reclaims host CPU/RAM quotas.
 #[derive(Clone)]
 pub struct VirtualDeviceHandle {
     device_id: String,
@@ -114,7 +185,8 @@ pub struct VirtualDeviceHandle {
     executor: Arc<ParallelExecutor>,
     kernels: KernelEngine,
     tensor_backend: TensorBackend,
-    _runtime: Arc<Mutex<JxVgpuRuntime>>,
+    telemetry: Arc<KernelTelemetryCounters>,
+    _lease: Arc<DeviceLease>,
 }
 
 impl VirtualDeviceHandle {
@@ -150,6 +222,11 @@ impl VirtualDeviceHandle {
         self.memory.snapshot()
     }
 
+    /// Returns measured kernel execution telemetry recorded on this virtual device (JXV-H13).
+    pub fn telemetry(&self) -> KernelMetricsSnapshot {
+        self.telemetry.snapshot()
+    }
+
     pub fn tensor_backend(&self) -> &TensorBackend {
         &self.tensor_backend
     }
@@ -159,8 +236,66 @@ impl VirtualDeviceHandle {
         Ok(VirtualCommandQueue {
             queue,
             kernels: self.kernels.clone(),
+            telemetry: Arc::clone(&self.telemetry),
             last_dispatch: Arc::new(Mutex::new(None)),
         })
+    }
+}
+
+impl ComputeBackendProvider for VirtualDeviceHandle {
+    fn provider_name(&self) -> &'static str {
+        "JX-VGPU Native CPU"
+    }
+
+    fn is_physical_gpu(&self) -> bool {
+        self.capabilities.is_physical_gpu
+    }
+
+    fn active_simd_tier(&self) -> SimdTier {
+        self.kernels.dispatcher().selected_isa()
+    }
+
+    fn vec_add_f32(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt> {
+        let t0 = Instant::now();
+        let receipt = self.kernels.vec_add_f32(a, b, out)?;
+        self.telemetry.record(t0.elapsed().as_micros() as u64, 0);
+        Ok(receipt)
+    }
+
+    fn vec_mul_f32(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt> {
+        let t0 = Instant::now();
+        let receipt = self.kernels.vec_mul_f32(a, b, out)?;
+        self.telemetry.record(t0.elapsed().as_micros() as u64, 0);
+        Ok(receipt)
+    }
+
+    fn dot_f32(&self, a: &[f32], b: &[f32]) -> JxResult<(f32, DispatchReceipt)> {
+        let t0 = Instant::now();
+        let res = self.kernels.dot_f32(a, b)?;
+        self.telemetry.record(t0.elapsed().as_micros() as u64, 0);
+        Ok(res)
+    }
+
+    fn relu_f32(&self, input: &[f32], out: &mut [f32]) -> JxResult<DispatchReceipt> {
+        let t0 = Instant::now();
+        let receipt = jxvgpu_kernels::relu_f32(self.kernels.dispatcher(), input, out)?;
+        self.telemetry.record(t0.elapsed().as_micros() as u64, 0);
+        Ok(receipt)
+    }
+
+    fn matmul_f32(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> JxResult<DispatchReceipt> {
+        let t0 = Instant::now();
+        let receipt = self.kernels.matmul_f32(a, b, c, m, k, n)?;
+        self.telemetry.record(t0.elapsed().as_micros() as u64, 0);
+        Ok(receipt)
     }
 }
 
@@ -168,14 +303,19 @@ impl VirtualDeviceHandle {
 pub struct VirtualCommandQueue {
     queue: CommandQueue,
     kernels: KernelEngine,
+    telemetry: Arc<KernelTelemetryCounters>,
     last_dispatch: Arc<Mutex<Option<DispatchReceipt>>>,
 }
 
 impl VirtualCommandQueue {
     /// Enqueues a compute kernel onto the device's work-stealing command queue.
+    /// Operates **zero-copy** directly over mapped aligned `DeviceBuffer` slices whenever output
+    /// buffers do not alias input buffers (JXV-H11), falling back safely on aliased in-place buffers.
     pub fn execute(&self, kernel: ComputeKernel) -> JxResult<()> {
         let kernels = self.kernels.clone();
+        let telemetry = Arc::clone(&self.telemetry);
         let last_dispatch = Arc::clone(&self.last_dispatch);
+        let enqueued_at = Instant::now();
 
         match kernel {
             ComputeKernel::VectorAddF32 {
@@ -185,11 +325,32 @@ impl VirtualCommandQueue {
                 elements,
             } => {
                 self.queue.enqueue("sdk_vec_add_f32", move |_| {
-                    let va = a.read_f32(elements)?;
-                    let vb = b.read_f32(elements)?;
-                    let mut vout = vec![0.0f32; elements];
-                    let receipt = kernels.vec_add_f32(&va, &vb, &mut vout)?;
-                    out.write_f32(&vout)?;
+                    let started_at = Instant::now();
+                    let wait_us = started_at.duration_since(enqueued_at).as_micros() as u64;
+                    let receipt = if out.id() == a.id() || out.id() == b.id() {
+                        let va = a.read_f32(elements)?;
+                        let vb = b.read_f32(elements)?;
+                        let mut vout = vec![0.0f32; elements];
+                        let r = kernels.vec_add_f32(&va, &vb, &mut vout)?;
+                        out.write_f32(&vout)?;
+                        r
+                    } else if a.id() == b.id() {
+                        let ga = a.map()?;
+                        let mut gout = out.map_mut()?;
+                        let sa = ga.as_f32_slice(elements)?;
+                        let sout = gout.as_f32_slice_mut(elements)?;
+                        kernels.vec_add_f32(sa, sa, sout)?
+                    } else {
+                        let ga = a.map()?;
+                        let gb = b.map()?;
+                        let mut gout = out.map_mut()?;
+                        kernels.vec_add_f32(
+                            ga.as_f32_slice(elements)?,
+                            gb.as_f32_slice(elements)?,
+                            gout.as_f32_slice_mut(elements)?,
+                        )?
+                    };
+                    telemetry.record(started_at.elapsed().as_micros() as u64, wait_us);
                     if let Ok(mut g) = last_dispatch.lock() {
                         *g = Some(receipt);
                     }
@@ -204,11 +365,66 @@ impl VirtualCommandQueue {
                 elements,
             } => {
                 self.queue.enqueue("sdk_vec_mul_f32", move |_| {
-                    let va = a.read_f32(elements)?;
-                    let vb = b.read_f32(elements)?;
-                    let mut vout = vec![0.0f32; elements];
-                    let receipt = kernels.vec_mul_f32(&va, &vb, &mut vout)?;
-                    out.write_f32(&vout)?;
+                    let started_at = Instant::now();
+                    let wait_us = started_at.duration_since(enqueued_at).as_micros() as u64;
+                    let receipt = if out.id() == a.id() || out.id() == b.id() {
+                        let va = a.read_f32(elements)?;
+                        let vb = b.read_f32(elements)?;
+                        let mut vout = vec![0.0f32; elements];
+                        let r = kernels.vec_mul_f32(&va, &vb, &mut vout)?;
+                        out.write_f32(&vout)?;
+                        r
+                    } else if a.id() == b.id() {
+                        let ga = a.map()?;
+                        let mut gout = out.map_mut()?;
+                        let sa = ga.as_f32_slice(elements)?;
+                        let sout = gout.as_f32_slice_mut(elements)?;
+                        kernels.vec_mul_f32(sa, sa, sout)?
+                    } else {
+                        let ga = a.map()?;
+                        let gb = b.map()?;
+                        let mut gout = out.map_mut()?;
+                        kernels.vec_mul_f32(
+                            ga.as_f32_slice(elements)?,
+                            gb.as_f32_slice(elements)?,
+                            gout.as_f32_slice_mut(elements)?,
+                        )?
+                    };
+                    telemetry.record(started_at.elapsed().as_micros() as u64, wait_us);
+                    if let Ok(mut g) = last_dispatch.lock() {
+                        *g = Some(receipt);
+                    }
+                    Ok(())
+                })?;
+                Ok(())
+            }
+            ComputeKernel::DotProductF32 {
+                a,
+                b,
+                out,
+                elements,
+            } => {
+                self.queue.enqueue("sdk_dot_f32", move |_| {
+                    let started_at = Instant::now();
+                    let wait_us = started_at.duration_since(enqueued_at).as_micros() as u64;
+                    let (sum, receipt) = if out.id() == a.id() || out.id() == b.id() {
+                        let va = a.read_f32(elements)?;
+                        let vb = b.read_f32(elements)?;
+                        kernels.dot_f32(&va, &vb)?
+                    } else if a.id() == b.id() {
+                        let ga = a.map()?;
+                        let sa = ga.as_f32_slice(elements)?;
+                        kernels.dot_f32(sa, sa)?
+                    } else {
+                        let ga = a.map()?;
+                        let gb = b.map()?;
+                        kernels.dot_f32(ga.as_f32_slice(elements)?, gb.as_f32_slice(elements)?)?
+                    };
+                    {
+                        let mut gout = out.map_mut()?;
+                        gout.as_f32_slice_mut(1)?[0] = sum;
+                    }
+                    telemetry.record(started_at.elapsed().as_micros() as u64, wait_us);
                     if let Ok(mut g) = last_dispatch.lock() {
                         *g = Some(receipt);
                     }
@@ -218,11 +434,35 @@ impl VirtualCommandQueue {
             }
             ComputeKernel::MatMulF32 { a, b, c, m, k, n } => {
                 self.queue.enqueue("sdk_matmul_f32", move |_| {
-                    let va = a.read_f32(m * k)?;
-                    let vb = b.read_f32(k * n)?;
-                    let mut vc = vec![0.0f32; m * n];
-                    let receipt = kernels.matmul_f32(&va, &vb, &mut vc, m, k, n)?;
-                    c.write_f32(&vc)?;
+                    let started_at = Instant::now();
+                    let wait_us = started_at.duration_since(enqueued_at).as_micros() as u64;
+                    let receipt = if c.id() == a.id() || c.id() == b.id() {
+                        let va = a.read_f32(m * k)?;
+                        let vb = b.read_f32(k * n)?;
+                        let mut vc = vec![0.0f32; m * n];
+                        let r = kernels.matmul_f32(&va, &vb, &mut vc, m, k, n)?;
+                        c.write_f32(&vc)?;
+                        r
+                    } else if a.id() == b.id() {
+                        let ga = a.map()?;
+                        let mut gc = c.map_mut()?;
+                        let sa = ga.as_f32_slice(m * k)?;
+                        let sc = gc.as_f32_slice_mut(m * n)?;
+                        kernels.matmul_f32(sa, sa, sc, m, k, n)?
+                    } else {
+                        let ga = a.map()?;
+                        let gb = b.map()?;
+                        let mut gc = c.map_mut()?;
+                        kernels.matmul_f32(
+                            ga.as_f32_slice(m * k)?,
+                            gb.as_f32_slice(k * n)?,
+                            gc.as_f32_slice_mut(m * n)?,
+                            m,
+                            k,
+                            n,
+                        )?
+                    };
+                    telemetry.record(started_at.elapsed().as_micros() as u64, wait_us);
                     if let Ok(mut g) = last_dispatch.lock() {
                         *g = Some(receipt);
                     }
@@ -236,11 +476,24 @@ impl VirtualCommandQueue {
                 elements,
             } => {
                 self.queue.enqueue("sdk_relu_f32", move |_| {
-                    let vin = input.read_f32(elements)?;
-                    let mut vout = vec![0.0f32; elements];
-                    let receipt =
-                        jxvgpu_kernels::relu_f32(kernels.dispatcher(), &vin, &mut vout)?;
-                    out.write_f32(&vout)?;
+                    let started_at = Instant::now();
+                    let wait_us = started_at.duration_since(enqueued_at).as_micros() as u64;
+                    let receipt = if out.id() == input.id() {
+                        let vin = input.read_f32(elements)?;
+                        let mut vout = vec![0.0f32; elements];
+                        let r = jxvgpu_kernels::relu_f32(kernels.dispatcher(), &vin, &mut vout)?;
+                        out.write_f32(&vout)?;
+                        r
+                    } else {
+                        let gin = input.map()?;
+                        let mut gout = out.map_mut()?;
+                        jxvgpu_kernels::relu_f32(
+                            kernels.dispatcher(),
+                            gin.as_f32_slice(elements)?,
+                            gout.as_f32_slice_mut(elements)?,
+                        )?
+                    };
+                    telemetry.record(started_at.elapsed().as_micros() as u64, wait_us);
                     if let Ok(mut g) = last_dispatch.lock() {
                         *g = Some(receipt);
                     }
@@ -265,12 +518,21 @@ impl VirtualCommandQueue {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn public_rust_sdk_device_buffer_and_command_queue_workflow() {
-        let device = JxVgpu::create_device(DeviceConfig::cpu()).expect("create_device");
+        let _guard = TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let device = JxVgpu::create_device(
+            DeviceConfig::cpu()
+                .with_max_threads(1)
+                .with_memory_budget_bytes(64 * 1024 * 1024),
+        )
+        .expect("create_device");
         assert!(!device.capabilities().is_physical_gpu);
         assert_eq!(JxVgpu::api_version(), (0, 1, 0));
 
@@ -301,7 +563,33 @@ mod tests {
             assert!((val - (3 * i) as f32).abs() < 1e-5);
         }
 
-        // Verify explicit MatMul via SDK
+        // Verify aliased in-place execution does not deadlock RwLock (JXV-H11)
+        queue
+            .execute(ComputeKernel::VectorAddF32 {
+                a: out.clone(),
+                b: a.clone(),
+                out: out.clone(),
+                elements: n,
+            })
+            .expect("aliased execute");
+        queue.synchronize().expect("aliased sync");
+        let aliased = out.read_f32(n).expect("read aliased");
+        assert!((aliased[5] - 20.0).abs() < 1e-4);
+
+        // Verify DotProduct + ReLU + MatMul
+        let dot_out = device.allocate(4).unwrap();
+        queue
+            .execute(ComputeKernel::DotProductF32 {
+                a: a.clone(),
+                b: b.clone(),
+                out: dot_out.clone(),
+                elements: 4,
+            })
+            .unwrap();
+        queue.synchronize().unwrap();
+        // 0*0 + 1*2 + 2*4 + 3*6 = 28
+        assert!((dot_out.read_f32(1).unwrap()[0] - 28.0).abs() < 1e-4);
+
         let ma = device.allocate(4 * 4 * 4).unwrap();
         let mb = device.allocate(4 * 4 * 4).unwrap();
         let mc = device.allocate(4 * 4 * 4).unwrap();
@@ -320,5 +608,53 @@ mod tests {
         queue.synchronize().unwrap();
         let mat_out = mc.read_f32(16).unwrap();
         assert!(mat_out.iter().all(|&v| (v - 24.0).abs() < 1e-4));
+
+        // Verify live kernel telemetry counters incremented (JXV-H13)
+        assert!(device.telemetry().kernels_executed >= 4);
+
+        // Verify decoupled ComputeBackendProvider trait
+        let provider: &dyn ComputeBackendProvider = &device;
+        assert_eq!(provider.provider_name(), "JX-VGPU Native CPU");
+        assert!(!provider.is_physical_gpu());
+        let mut relu_out = [0.0f32; 4];
+        provider
+            .relu_f32(&[-2.0, -0.5, 0.0, 3.5], &mut relu_out)
+            .unwrap();
+        assert_eq!(relu_out, [0.0, 0.0, 0.0, 3.5]);
+    }
+
+    #[test]
+    fn shared_runtime_enforces_global_quotas_and_reclaims_on_drop() {
+        let _guard = TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = JxVgpu::discover_host().expect("host");
+        let full = JxVgpu::create_device(
+            DeviceConfig::cpu()
+                .with_max_threads(host.logical_cores)
+                .with_memory_budget_bytes(32 * 1024 * 1024),
+        )
+        .expect("full host threads device");
+        assert_eq!(JxVgpu::active_device_count(), 1);
+
+        // Requesting another device must fail with ResourceLimitExceeded (no oversubscription!)
+        let err = JxVgpu::create_device(
+            DeviceConfig::cpu()
+                .with_max_threads(1)
+                .with_memory_budget_bytes(32 * 1024 * 1024),
+        );
+        assert!(matches!(err, Err(JxError::ResourceLimitExceeded(_))));
+
+        // Dropping the device lease reclaims all threads immediately
+        drop(full);
+        assert_eq!(JxVgpu::active_device_count(), 0);
+
+        let reclaimed = JxVgpu::create_device(
+            DeviceConfig::cpu()
+                .with_max_threads(1)
+                .with_memory_budget_bytes(32 * 1024 * 1024),
+        )
+        .expect("quota reclaimed after drop");
+        assert_eq!(JxVgpu::active_device_count(), 1);
+        drop(reclaimed);
+        assert_eq!(JxVgpu::active_device_count(), 0);
     }
 }

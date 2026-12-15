@@ -88,6 +88,24 @@ public:
         }
     }
 
+    void vec_mul_f32(const Buffer& a, const Buffer& b, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_vec_mul_f32(handle_, a.raw(), b.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::vec_mul_f32 failed" + last_error_detail());
+        }
+    }
+
+    void relu_f32(const Buffer& input, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_relu_f32(handle_, input.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::relu_f32 failed" + last_error_detail());
+        }
+    }
+
+    void dot_f32(const Buffer& a, const Buffer& b, const Buffer& out, size_t elements) const {
+        if (jxvgpu_queue_dot_f32(handle_, a.raw(), b.raw(), out.raw(), elements) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::CommandQueue::dot_f32 failed" + last_error_detail());
+        }
+    }
+
     void matmul_f32(
         const Buffer& a,
         const Buffer& b,
