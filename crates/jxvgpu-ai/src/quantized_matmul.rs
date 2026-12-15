@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use jxvgpu_core::{JxError, JxResult};
+use jxvgpu_core::{ActQ8_0Block, JxError, JxResult};
 use jxvgpu_kernels::SimdDispatcher;
 use jxvgpu_scheduler::ParallelExecutor;
 use jxvgpu_tensor::{bf16_to_f32, f16_to_f32, f32_to_f16};
@@ -450,6 +450,61 @@ impl QuantizedWeightMatrix {
             out_f.max(1)
         };
 
+        // ABI 0.9.0 fast path: for single-vector decode (`seq_len == 1`), quantize the activation
+        // ONCE into ActQ8_0 blocks and execute strictly-linear 256-bit AVX2 integer `maddubs_epi16`
+        // GEMV (keeping full-turbo 256-bit clocks; batched `seq_len > 1` continues using zero-spill
+        // 8-sequence AVX-512 GEMM which measured ~1.5x faster at B=4..8).
+        if seq_len == 1
+            && dispatcher.supports_int8_avx2_gemv()
+            && matches!(
+                fmt,
+                WeightFormat::Q4_0
+                    | WeightFormat::Q8_0
+                    | WeightFormat::Q5_0
+                    | WeightFormat::Q4K
+                    | WeightFormat::Q6K
+            )
+            && in_f.is_multiple_of(32)
+        {
+            let num_blocks = in_f / 32;
+            const STACK_CAP: usize = 512; // zero heap allocation up to 16,384 input dims
+            let mut stack_buf = [ActQ8_0Block::default(); STACK_CAP];
+            let mut heap_buf = Vec::new();
+            let qx: &mut [ActQ8_0Block] = if num_blocks <= STACK_CAP {
+                &mut stack_buf[..num_blocks]
+            } else {
+                heap_buf.resize(num_blocks, ActQ8_0Block::default());
+                &mut heap_buf[..]
+            };
+            dispatcher.dispatch_quantize_act_q8_0_f32(input, qx)?;
+            let qx_slice: &[ActQ8_0Block] = qx;
+
+            if let (true, Some(exec)) = (use_parallel, executor) {
+                let chunk = out_f.div_ceil(exec.num_workers()).max(32);
+                let pqx = SendConstPtr(qx_slice.as_ptr());
+                let pb = SendConstPtr(all_bytes.as_ptr());
+                let pout = SendMutPtr(out.as_mut_ptr());
+                let disp = dispatcher.clone();
+
+                return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                    let rows = o_end - o_start;
+                    // SAFETY: `all_bytes`, `qx_slice`, and `out` outlive `parallel_for` (which joins all chunks).
+                    let w_chunk = unsafe {
+                        std::slice::from_raw_parts(
+                            pb.get().add(o_start * row_bytes),
+                            rows * row_bytes,
+                        )
+                    };
+                    let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
+                    let out_chunk =
+                        unsafe { std::slice::from_raw_parts_mut(pout.get().add(o_start), rows) };
+                    matvec_weight_chunk_q8_0(fmt, w_chunk, qx_ref, out_chunk, &disp)
+                });
+            } else {
+                return matvec_weight_chunk_q8_0(fmt, all_bytes, qx_slice, out, dispatcher);
+            }
+        }
+
         if let (true, Some(exec)) = (use_parallel, executor) {
             let chunk = out_f.div_ceil(exec.num_workers()).max(32);
             let pin = SendConstPtr(input.as_ptr());
@@ -580,6 +635,26 @@ impl QuantizedWeightMatrix {
             }
             Ok(())
         }
+    }
+}
+
+#[inline]
+fn matvec_weight_chunk_q8_0(
+    fmt: WeightFormat,
+    w_chunk: &[u8],
+    qx: &[ActQ8_0Block],
+    out: &mut [f32],
+    dispatcher: &SimdDispatcher,
+) -> JxResult<()> {
+    match fmt {
+        WeightFormat::Q4_0 => dispatcher.dispatch_matvec_q4_0_q8_0(w_chunk, qx, out),
+        WeightFormat::Q8_0 => dispatcher.dispatch_matvec_q8_0_q8_0(w_chunk, qx, out),
+        WeightFormat::Q5_0 => dispatcher.dispatch_matvec_q5_0_q8_0(w_chunk, qx, out),
+        WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_q8_0(w_chunk, qx, out),
+        WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_q8_0(w_chunk, qx, out),
+        other => Err(JxError::Unsupported(format!(
+            "ActQ8_0 integer GEMV is not defined for weight format {other}"
+        ))),
     }
 }
 

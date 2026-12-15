@@ -1,7 +1,33 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-15  
-**Current Phase:** Production Completion — **Phases R1, R2, R3, R4 & R5 Completed Locally** (`PRODUCTION_READINESS.md` RC ready; all 36 audit findings resolved & verified)
+**Current Phase:** **Phases R6–R10 Hardware-Validated** (`v0.2.0-rc.6`: C++20 Kernel ABI `0.9.0` `ActQ8_0` AVX2 integer SIMD GEMV + zero-alloc `ForkJoinSlot`)
+
+---
+
+## Session 10 Report — C++20 Kernel ABI `0.9.0` (`ActQ8_0` AVX2 Integer SIMD GEMV) & Zero-Alloc `ForkJoinSlot` (2026-12-15)
+
+### 1. Completed Milestones
+- **C++20 Kernel ABI `0.9.0` (`ActQ8_0` 256-bit AVX2 `maddubs_epi16` GEMV):**
+  - Defined 40-byte `jxvgpu_act_q8_0_block_t` (`float d; int16_t sum_q_lo; int16_t sum_q_hi; int8_t qs[32]`) enabling exact O(1) `int32`-folded bias subtraction across all five quantized weight formats (`Q4_0`, `Q8_0`, `Q5_0`, `Q4_K`, `Q6_K`) from a single stack-allocated activation quantization pass (zero heap alloc up to 16,384 input dims).
+  - Implemented strictly-linear 1-row 4-block-unrolled AVX2 `matvec_{q4_0,q8_0,q5_0}_q8_0_avx2` (`16.09 GB/s` 4T DRAM streaming, matching `llama.cpp` memory bandwidth) and 2-row AVX2 `matvec_{q4_k,q6_k}_q8_0_avx2`, avoiding Skylake-X AVX-512 license downclocking on single-request decode while preserving zero-spill 8-sequence AVX-512 GEMM for `seq_len > 1` batched decode.
+- **Zero-Allocation Static-Partition `ForkJoinSlot` (`jxvgpu-scheduler`):**
+  - Replaced per-chunk `Arc`/`Box`/`String`/`TaskHandle` allocations in `ParallelExecutor::parallel_for` with a stack-scoped `ForkJoinSlot` + RAII join guard (`ForkJoinJoinGuard`) and separated `fj_sleepers` for participating workers (`0..N-2`) so idle worker `N-1` stays parked without triggering `WakeAllConditionVariable` syscalls.
+  - Fixed and regression-tested the immediate-startup worker generation race (`local_fj_gen = 0u64`, 50-iteration stress test `fork_join_immediate_startup_has_no_generation_race`).
+- **Measured 4-Model Speedups vs ABI `0.8.0` (`docs/benchmarks/r10_abi090_full_comparison.{json,md}`, 4T vs `llama.cpp b13269`):**
+  - `stories15M-q8_0.gguf`: `376.4 → 437.6 tok/s` (`+16%`, `B=8: 884.8 agg tok/s`, EXACT parity).
+  - `qwen2.5-0.5b-instruct-q4_k_m.gguf`: `18.9 → 26.7 tok/s` (`+41%`, **`0.72×` of `llama.cpp` at 4T**, **`12.3 tok/s` vs `10.7` = `1.15×` at 1T**, `B=8: 58.4 agg tok/s`).
+  - `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`: `12.5 → 18.4 tok/s` (`+47%`, `0.63×` of `llama.cpp`, `B=8: 30.2 agg tok/s`, EXACT parity across `B=1..8`).
+  - `Llama-3.2-3B-Instruct-Q4_0.gguf`: `3.7 → 6.0 tok/s` (`+62%`, `0.62×` of `llama.cpp`, `B=8: 10.0 agg tok/s`, EXACT parity across `B=1..8`).
+
+### 2. Tests Executed in Session 10
+| Suite | Command | Result |
+| --- | --- | --- |
+| Rust Formatting & Strict Clippy | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) |
+| Full Rust Workspace Suite (15 crates) | `cargo test --workspace` | PASS (all unit, integration, stress & doc-tests) |
+| Standalone C++20 ABI `0.9.0` Suite (`/W4 /WX`) | `ctest --test-dir build-cpp -C Release --output-on-failure` | PASS (1/1, all 5 `ActQ8_0` scalar vs AVX2 + FP32 checks) |
+| C++20 RAII SDK + Python 3 SDK Live GGUF | `test_cpp_sdk.exe` & `test_jxvgpu.py` on `Qwen2.5-0.5B`, `TinyLlama-1.1B`, `stories15M` | PASS (6/6) |
+| Reproducible 4-Model R10 Comparison | `benchmarks/run_r10_comparison.py` vs `llama.cpp b13269` | PASS (`docs/benchmarks/r10_abi090_full_comparison.{json,md}`) |
 
 ---
 

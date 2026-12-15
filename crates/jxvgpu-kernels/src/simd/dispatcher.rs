@@ -562,6 +562,97 @@ impl SimdDispatcher {
             ),
         }
     }
+    /// Returns true when the active ISA tier can execute the ABI 0.9.0 AVX2 integer
+    /// `maddubs_epi16` quantized-activation GEMV path (`Q4_0 / Q8_0 / Q5_0 × ActQ8_0`).
+    /// Enabled for both `Avx2Fma` and `Avx512` (when `f16c` is supported) to keep x86_64
+    /// cores at full 256-bit turbo clocks without AVX-512 frequency downclocking.
+    pub fn supports_int8_avx2_gemv(&self) -> bool {
+        matches!(self.selected_isa, SimdTier::Avx2Fma | SimdTier::Avx512) && self.has_f16c
+    }
+
+    /// Quantizes an FP32 activation vector (`len == out_blocks.len() * 32`) into `ActQ8_0Block`
+    /// blocks for integer SIMD GEMV (ABI 0.9.0).
+    pub fn dispatch_quantize_act_q8_0_f32(
+        &self,
+        x: &[f32],
+        out_blocks: &mut [jxvgpu_core::ActQ8_0Block],
+    ) -> JxResult<()> {
+        if matches!(self.selected_isa, SimdTier::Avx2Fma | SimdTier::Avx512) {
+            CppKernelBridge::quantize_act_q8_0_f32_avx2(x, out_blocks)
+        } else {
+            CppKernelBridge::quantize_act_q8_0_f32_scalar(x, out_blocks)
+        }
+    }
+
+    /// Dispatches 4-row unrolled integer SIMD `Q4_0 × ActQ8_0` GEMV (ABI 0.9.0).
+    pub fn dispatch_matvec_q4_0_q8_0(
+        &self,
+        w_q4_bytes: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_int8_avx2_gemv() {
+            CppKernelBridge::matvec_q4_0_q8_0_avx2(w_q4_bytes, qx, out)
+        } else {
+            CppKernelBridge::matvec_q4_0_q8_0_scalar(w_q4_bytes, qx, out)
+        }
+    }
+
+    /// Dispatches 4-row unrolled integer SIMD `Q8_0 × ActQ8_0` GEMV (ABI 0.9.0).
+    pub fn dispatch_matvec_q8_0_q8_0(
+        &self,
+        w_q8_bytes: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_int8_avx2_gemv() {
+            CppKernelBridge::matvec_q8_0_q8_0_avx2(w_q8_bytes, qx, out)
+        } else {
+            CppKernelBridge::matvec_q8_0_q8_0_scalar(w_q8_bytes, qx, out)
+        }
+    }
+
+    /// Dispatches 4-row unrolled integer SIMD `Q5_0 × ActQ8_0` GEMV (ABI 0.9.0).
+    pub fn dispatch_matvec_q5_0_q8_0(
+        &self,
+        w_q5_bytes: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_int8_avx2_gemv() {
+            CppKernelBridge::matvec_q5_0_q8_0_avx2(w_q5_bytes, qx, out)
+        } else {
+            CppKernelBridge::matvec_q5_0_q8_0_scalar(w_q5_bytes, qx, out)
+        }
+    }
+
+    /// Dispatches 2-row unrolled integer SIMD `Q4_K × ActQ8_0` GEMV (ABI 0.9.0).
+    pub fn dispatch_matvec_q4_k_q8_0(
+        &self,
+        w_q4k_bytes: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_int8_avx2_gemv() {
+            CppKernelBridge::matvec_q4_k_q8_0_avx2(w_q4k_bytes, qx, out)
+        } else {
+            CppKernelBridge::matvec_q4_k_q8_0_scalar(w_q4k_bytes, qx, out)
+        }
+    }
+
+    /// Dispatches 2-row unrolled integer SIMD `Q6_K × ActQ8_0` GEMV (ABI 0.9.0).
+    pub fn dispatch_matvec_q6_k_q8_0(
+        &self,
+        w_q6k_bytes: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_int8_avx2_gemv() {
+            CppKernelBridge::matvec_q6_k_q8_0_avx2(w_q6k_bytes, qx, out)
+        } else {
+            CppKernelBridge::matvec_q6_k_q8_0_scalar(w_q6k_bytes, qx, out)
+        }
+    }
 }
 
 #[cfg(test)]

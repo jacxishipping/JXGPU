@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-15
+
+### Added & Optimized — C++20 Kernel ABI `0.9.0` (`ActQ8_0` AVX2 Integer SIMD GEMV) & Zero-Alloc `ForkJoinSlot`
+- **C++20 Kernel ABI `0.9.0`:**
+  - Added 40-byte `jxvgpu_act_q8_0_block_t` (`d`, `sum_q_lo`, `sum_q_hi`, `qs[32]`) and `jxvgpu_quantize_act_q8_0_f32_{scalar,avx2}` for stack-allocated, single-pass activation quantization.
+  - Implemented strictly-linear 1-row 4-block-unrolled 256-bit AVX2 `maddubs_epi16` GEMV for `Q4_0`, `Q8_0`, and `Q5_0` (`16.09 GB/s` 4T DRAM streaming) plus 2-row AVX2 integer SIMD `ActQ8_0` GEMV for `Q4_K` and `Q6_K`, eliminating AVX-512 downclocking on single-request decode while preserving zero-spill 8-sequence AVX-512 batched GEMM for `seq_len > 1`.
+- **Zero-Alloc Static-Partition `ForkJoinSlot` (`jxvgpu-scheduler`):**
+  - Eliminated per-chunk `Arc`/`Box`/`String`/`TaskHandle` heap allocations in `ParallelExecutor::parallel_for` with RAII unwind-safe join guards, separated `fj_sleepers` to eliminate `WakeAllConditionVariable` syscalls during hot inference, and added immediate-startup race regression test `fork_join_immediate_startup_has_no_generation_race`.
+- **Python SDK (`bindings/python/jxvgpu.py`):** Made `Device.close()` defensive against partial `__init__` errors.
+- **Measured Single-Request Decode Speedups vs `v0.2.0-rc.5` (4T, `docs/benchmarks/r10_abi090_full_comparison.md`):**
+  - `stories15M-q8_0.gguf`: `376.4 → 437.6 tok/s` (`+16%`, `B=8: 884.8 agg tok/s`).
+  - `qwen2.5-0.5b-instruct-q4_k_m.gguf`: `18.9 → 26.7 tok/s` (`+41%`, `0.72×` of `llama.cpp b13269` at 4T; `1.15×` at 1T; `B=8: 58.4 agg tok/s`).
+  - `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`: `12.5 → 18.4 tok/s` (`+47%`, `0.63×` of `llama.cpp b13269`, `B=8: 30.2 agg tok/s`, 100% exact parity).
+  - `Llama-3.2-3B-Instruct-Q4_0.gguf`: `3.7 → 6.0 tok/s` (`+62%`, `0.62×` of `llama.cpp b13269`, `B=8: 10.0 agg tok/s`, 100% exact parity).
+
 ## [0.2.0-rc.5] - 2026-12-15
 
 ### Added & Hardware-Validated — C++20 Kernel ABI `0.8.0` (`Q4_K`/`Q5_0`) & `Qwen2`/`Qwen2.5` Support

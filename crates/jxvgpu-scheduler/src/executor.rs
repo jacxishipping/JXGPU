@@ -11,7 +11,7 @@ use crate::policy::{SchedulerConfig, SchedulingPolicy};
 use crate::task::{CancellationToken, QueuedTask, TaskHandle, TaskId, TaskPriority, TaskReceipt};
 use crate::work_queue::PriorityWorkQueue;
 use crate::work_stealing::WorkStealingRing;
-use crate::worker::{spawn_worker_thread, SharedWorkerContext};
+use crate::worker::{spawn_worker_thread, ForkJoinPayload, ForkJoinSlot, SharedWorkerContext};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutorMetrics {
@@ -50,6 +50,7 @@ impl ParallelExecutor {
             config,
             priority_queue,
             steal_ring,
+            fork_join: ForkJoinSlot::new(),
             queued_tasks: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             active_workers: AtomicUsize::new(0),
@@ -128,7 +129,7 @@ impl ParallelExecutor {
         // High/Low priority tasks use the strict priority queue.
         if priority == TaskPriority::Normal {
             self.shared.steal_ring.push_global(task);
-            self.shared.priority_queue.notify_all();
+            self.shared.priority_queue.wake_sleepers();
         } else if let Err(e) = self.shared.priority_queue.push(task) {
             self.shared.queued_tasks.fetch_sub(1, Ordering::AcqRel);
             return Err(e);
@@ -151,6 +152,79 @@ impl ParallelExecutor {
 
         if num_chunks == 1 || self.num_workers() <= 1 {
             return body(0, total_items);
+        }
+
+        // Fast static-partition zero-allocation fork-join path when chunks <= num_workers and
+        // no other caller currently owns the fork-join slot.
+        if num_chunks <= self.num_workers() {
+            if let Ok(_dispatch_guard) = self.shared.fork_join.dispatch_lock.try_lock() {
+                if self.shared.shutdown.load(Ordering::SeqCst) {
+                    return Err(JxError::Device("executor is shutting down".into()));
+                }
+                fn trampoline<F: Fn(usize, usize) -> JxResult<()> + Sync>(
+                    ptr: *const (),
+                    start: usize,
+                    end: usize,
+                ) -> JxResult<()> {
+                    // SAFETY: `ptr` points to `body` on the caller's stack frame, which stays
+                    // pinned and valid until `ForkJoinJoinGuard::drop` confirms `remaining == 0`.
+                    let f = unsafe { &*(ptr as *const F) };
+                    f(start, end)
+                }
+
+                struct ForkJoinJoinGuard<'a> {
+                    fj: &'a ForkJoinSlot,
+                }
+                impl Drop for ForkJoinJoinGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut spins = 0u32;
+                        while self.fj.remaining.load(Ordering::Acquire) != 0 {
+                            if spins < 512 {
+                                spins += 1;
+                                std::hint::spin_loop();
+                            } else if let Ok(g) = self.fj.done_mu.lock() {
+                                if self.fj.remaining.load(Ordering::Acquire) != 0 {
+                                    let _ =
+                                        self.fj.done_cvar.wait_timeout(g, Duration::from_millis(1));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let fj = &self.shared.fork_join;
+                if let Ok(mut err_slot) = fj.first_err.lock() {
+                    *err_slot = None;
+                }
+                let worker_chunks = num_chunks - 1;
+                // SAFETY: We hold `dispatch_lock` and `remaining == 0` (no worker reads `payload`).
+                unsafe {
+                    *fj.payload.get() = ForkJoinPayload {
+                        total_items,
+                        step,
+                        worker_chunks,
+                        fn_ptr: (&body as *const F).cast::<()>(),
+                        trampoline: trampoline::<F>,
+                    };
+                }
+                fj.remaining.store(worker_chunks, Ordering::Release);
+                let _join_guard = ForkJoinJoinGuard { fj };
+                fj.generation.fetch_add(1, Ordering::SeqCst);
+                if fj.fj_sleepers.load(Ordering::SeqCst) > 0 {
+                    self.shared.priority_queue.notify_all();
+                }
+
+                // Caller executes chunk 0 directly while workers 0..worker_chunks run chunks 1..num_chunks.
+                let end0 = step.min(total_items);
+                let chunk0_res = body(0, end0);
+                drop(_join_guard);
+
+                let worker_err = fj.first_err.lock().ok().and_then(|mut g| g.take());
+                return match (chunk0_res, worker_err) {
+                    (Err(e), _) | (Ok(()), Some(e)) => Err(e),
+                    (Ok(()), None) => Ok(()),
+                };
+            }
         }
 
         /// RAII guard guaranteeing every already-submitted chunk is waited to completion
@@ -246,9 +320,12 @@ impl ParallelExecutor {
         if self
             .shared
             .shutdown
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire)
             .is_ok()
         {
+            // Wait for any active fork-join call to observe shutdown/finish before joining workers.
+            let _fj_drain = self.shared.fork_join.dispatch_lock.lock();
+            drop(_fj_drain);
             self.shared.priority_queue.notify_all();
             if let Ok(mut guard) = self.workers.lock() {
                 for handle in guard.drain(..) {
@@ -449,5 +526,23 @@ mod tests {
             0,
             "all launched chunks must complete before parallel_for returns"
         );
+    }
+
+    #[test]
+    fn fork_join_immediate_startup_has_no_generation_race() {
+        // Regression test: dispatching `parallel_for` immediately after `ParallelExecutor::new()`
+        // before OS worker threads enter their loops must never miss generation 1 or deadlock.
+        for _ in 0..50 {
+            let exec =
+                ParallelExecutor::new(SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced));
+            let sum = Arc::new(AtomicUsize::new(0));
+            let s = Arc::clone(&sum);
+            exec.parallel_for(256, 64, move |start, end| {
+                s.fetch_add(end - start, Ordering::Relaxed);
+                Ok(())
+            })
+            .expect("immediate parallel_for must succeed");
+            assert_eq!(sum.load(Ordering::Acquire), 256);
+        }
     }
 }
