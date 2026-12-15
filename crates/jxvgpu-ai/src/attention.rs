@@ -15,16 +15,41 @@ pub struct RopeTable {
 
 impl RopeTable {
     pub fn precompute(max_seq_len: usize, rope_dim: usize, rope_theta: f32) -> JxResult<Self> {
+        Self::precompute_with_freq_factors(max_seq_len, rope_dim, rope_theta, None)
+    }
+
+    /// Precomputes RoPE tables with optional per-pair `rope_freqs.weight` scaling factors
+    /// (used by Llama-3.1/3.2 models, matching `llama.cpp`'s `theta_extrap / freq_factors[pair]`).
+    pub fn precompute_with_freq_factors(
+        max_seq_len: usize,
+        rope_dim: usize,
+        rope_theta: f32,
+        freq_factors: Option<&[f32]>,
+    ) -> JxResult<Self> {
         if rope_dim == 0 || !rope_dim.is_multiple_of(2) {
             return Err(JxError::InvalidArgument(format!(
                 "RoPE rope_dim ({rope_dim}) must be a positive even number"
             )));
         }
         let half = rope_dim / 2;
+        if let Some(ff) = freq_factors {
+            if ff.len() != half {
+                return Err(JxError::InvalidArgument(format!(
+                    "rope_freqs length ({}) != rope_dim/2 ({half})",
+                    ff.len()
+                )));
+            }
+        }
         let mut inv_freqs = Vec::with_capacity(half);
         for pair in 0..half {
             let freq_exp = (2 * pair) as f32 / (rope_dim as f32);
-            inv_freqs.push(1.0f32 / rope_theta.powf(freq_exp));
+            let factor = freq_factors.map(|ff| ff[pair]).unwrap_or(1.0);
+            if !factor.is_finite() || factor <= 0.0 {
+                return Err(JxError::InvalidArgument(format!(
+                    "invalid rope_freqs[{pair}] = {factor} (must be finite and > 0)"
+                )));
+            }
+            inv_freqs.push(1.0f32 / (rope_theta.powf(freq_exp) * factor));
         }
 
         let mut cos = vec![0.0f32; max_seq_len * half];
@@ -481,5 +506,40 @@ impl KvCachePool {
 
     pub fn cached_count(&self) -> usize {
         self.cached.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rope_table_freq_factors_scale_and_validate() {
+        let base = RopeTable::precompute(8, 4, 10_000.0).expect("base rope");
+        let ones =
+            RopeTable::precompute_with_freq_factors(8, 4, 10_000.0, Some(&[1.0, 1.0])).expect("1s");
+        assert_eq!(base.cos, ones.cos);
+        assert_eq!(base.sin, ones.sin);
+
+        let scaled = RopeTable::precompute_with_freq_factors(8, 4, 500_000.0, Some(&[1.0, 8.0]))
+            .expect("scaled rope");
+        let mut t_base = vec![1.0f32, 0.5, -0.25, 0.75];
+        let mut t_scaled = t_base.clone();
+        base.apply_inplace_f32(&mut t_base, 1, 1, 4, 5)
+            .expect("apply base");
+        scaled
+            .apply_inplace_f32(&mut t_scaled, 1, 1, 4, 5)
+            .expect("apply scaled");
+        assert_ne!(t_base, t_scaled);
+
+        // Reject invalid length and non-positive/non-finite factors
+        assert!(RopeTable::precompute_with_freq_factors(8, 4, 10_000.0, Some(&[1.0])).is_err());
+        assert!(
+            RopeTable::precompute_with_freq_factors(8, 4, 10_000.0, Some(&[1.0, 0.0])).is_err()
+        );
+        assert!(
+            RopeTable::precompute_with_freq_factors(8, 4, 10_000.0, Some(&[f32::NAN, 1.0]))
+                .is_err()
+        );
     }
 }

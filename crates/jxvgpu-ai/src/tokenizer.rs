@@ -56,6 +56,7 @@ pub struct GgufTokenizer {
     unk_token_id: u32,
     add_bos_token: bool,
     add_space_prefix: bool,
+    use_llama3_pre: bool,
     byte_tokens: [Option<u32>; 256],
 }
 
@@ -156,11 +157,22 @@ impl GgufTokenizer {
             .filter(|&id| (id as usize) < tokens.len())
             .unwrap_or(0);
 
+        let pre_name = gguf
+            .metadata
+            .get("tokenizer.ggml.pre")
+            .and_then(GgufMetadataValue::as_str)
+            .unwrap_or("");
+        let use_llama3_pre = matches!(pre_name, "llama-bpe" | "llama3" | "llama-v3" | "qwen2");
+
         let add_bos_token = gguf
             .metadata
             .get("tokenizer.ggml.add_bos_token")
             .and_then(GgufMetadataValue::as_bool)
-            .unwrap_or(kind == TokenizerKind::SentencePiece && bos_token_id.is_some());
+            .unwrap_or(
+                bos_token_id.is_some()
+                    && (kind == TokenizerKind::SentencePiece
+                        || matches!(pre_name, "llama-bpe" | "llama3" | "llama-v3")),
+            );
         let add_space_prefix = gguf
             .metadata
             .get("tokenizer.ggml.add_space_prefix")
@@ -203,6 +215,7 @@ impl GgufTokenizer {
             unk_token_id,
             add_bos_token,
             add_space_prefix,
+            use_llama3_pre,
             byte_tokens,
         })
     }
@@ -471,9 +484,13 @@ impl GgufTokenizer {
     }
 
     fn encode_byte_level_bpe(&self, text: &str, out: &mut Vec<u32>) {
-        // Split into simple GPT-2 chunks (leading space attached to word, punctuation separated)
-        // so cross-word merges respect whitespace boundaries.
-        let chunks = split_bpe_chunks(text);
+        // Split using model-family-specific BPE pre-tokenization (Llama-3 / cl100k_base vs GPT-2)
+        // so contractions, 3-digit numbers, punctuation, and whitespace match reference tokenizers.
+        let chunks = if self.use_llama3_pre {
+            split_llama3_bpe_chunks(text)
+        } else {
+            split_bpe_chunks(text)
+        };
         let b2u = gpt2_bytes_to_unicode();
 
         for chunk in chunks {
@@ -599,6 +616,176 @@ fn split_bpe_chunks(text: &str) -> Vec<&str> {
             i += ch.len_utf8();
         }
         chunks.push(&text[start..i]);
+    }
+    chunks
+}
+
+/// Exact zero-dependency implementation of the Llama-3 / tiktoken `cl100k_base` BPE pre-tokenizer:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn split_llama3_bpe_chunks(text: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut i = 0usize;
+    let len = text.len();
+
+    let peek_char = |pos: usize| -> Option<(char, usize)> {
+        text[pos..].chars().next().map(|c| (c, pos + c.len_utf8()))
+    };
+
+    while i < len {
+        let rest = &text[i..];
+
+        // 1. Case-insensitive English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if rest.starts_with('\'') {
+            let b = rest.as_bytes();
+            let matched = if b.len() >= 3 {
+                let c1 = b[1].to_ascii_lowercase();
+                let c2 = b[2].to_ascii_lowercase();
+                matches!((c1, c2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l'))
+            } else {
+                false
+            };
+            if matched {
+                chunks.push(&text[i..i + 3]);
+                i += 3;
+                continue;
+            }
+            if b.len() >= 2 {
+                let c1 = b[1].to_ascii_lowercase();
+                if matches!(c1, b's' | b't' | b'm' | b'd') {
+                    chunks.push(&text[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        let (ch0, next0) = peek_char(i).unwrap();
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if ch0.is_alphabetic() {
+            let mut end = next0;
+            while let Some((c, n)) = peek_char(end) {
+                if c.is_alphabetic() {
+                    end = n;
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if ch0 != '\r' && ch0 != '\n' && !ch0.is_numeric() {
+            if let Some((ch1, next1)) = peek_char(next0) {
+                if ch1.is_alphabetic() {
+                    let mut end = next1;
+                    while let Some((c, n)) = peek_char(end) {
+                        if c.is_alphabetic() {
+                            end = n;
+                        } else {
+                            break;
+                        }
+                    }
+                    chunks.push(&text[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // 3. \p{N}{1,3}
+        if ch0.is_numeric() {
+            let mut end = next0;
+            let mut digits = 1usize;
+            while digits < 3 {
+                if let Some((c, n)) = peek_char(end) {
+                    if c.is_numeric() {
+                        end = n;
+                        digits += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[i..end]);
+            i = end;
+            continue;
+        }
+
+        // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+        let punct_start = if ch0 == ' ' {
+            if let Some((ch1, _)) = peek_char(next0) {
+                if !ch1.is_whitespace() && !ch1.is_alphabetic() && !ch1.is_numeric() {
+                    Some(next0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if !ch0.is_whitespace() {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(ps) = punct_start {
+            let mut end = ps;
+            while let Some((c, n)) = peek_char(end) {
+                if !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric() {
+                    end = n;
+                } else {
+                    break;
+                }
+            }
+            while let Some((c, n)) = peek_char(end) {
+                if c == '\r' || c == '\n' {
+                    end = n;
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[i..end]);
+            i = end;
+            continue;
+        }
+
+        // 5, 6, 7. Whitespace runs: \s*[\r\n]+ | \s+(?!\S) | \s+
+        let mut end = next0;
+        let mut last_nl_end: Option<usize> = if ch0 == '\r' || ch0 == '\n' {
+            Some(next0)
+        } else {
+            None
+        };
+        while let Some((c, n)) = peek_char(end) {
+            if c.is_whitespace() {
+                end = n;
+                if c == '\r' || c == '\n' {
+                    last_nl_end = Some(end);
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(nl_end) = last_nl_end {
+            chunks.push(&text[i..nl_end]);
+            i = nl_end;
+        } else if end < len {
+            // \s+(?!\S): leave the last whitespace char for the following token if run length > 1
+            let last_ws = text[i..end].chars().next_back().unwrap();
+            let split_at = end - last_ws.len_utf8();
+            if split_at > i {
+                chunks.push(&text[i..split_at]);
+                i = split_at;
+            } else {
+                chunks.push(&text[i..end]);
+                i = end;
+            }
+        } else {
+            chunks.push(&text[i..end]);
+            i = end;
+        }
     }
     chunks
 }
@@ -818,5 +1005,19 @@ mod tests {
         let decoded = bpe.decode(&chat_ids, true);
         assert!(decoded.contains("Bonjour, 世界!"));
         assert!(decoded.contains("assistant\n"));
+
+        // Verify Llama-3 / cl100k_base BPE pre-tokenizer rules (contractions, 3-digit numbers, whitespace)
+        assert_eq!(
+            split_llama3_bpe_chunks("Hello, world! 2026 is great."),
+            vec!["Hello", ",", " world", "!", " ", "202", "6", " is", " great", "."]
+        );
+        assert_eq!(
+            split_llama3_bpe_chunks("She didn't know why it wasn't working."),
+            vec!["She", " didn", "'t", " know", " why", " it", " wasn", "'t", " working", "."]
+        );
+        assert_eq!(
+            split_llama3_bpe_chunks("They'll say we've done 123456 tests."),
+            vec!["They", "'ll", " say", " we", "'ve", " done", " ", "123", "456", " tests", "."]
+        );
     }
 }

@@ -272,8 +272,21 @@ impl TransformerModel {
 
         let norm_bytes = (config.num_layers * 2 + 1) * h * 4;
         let norm_guard = memory_mgr.track_weight_region(norm_bytes, norm_bytes)?;
-        let rope_table =
-            RopeTable::precompute(config.max_seq_len, spec.rope_dim, config.rope_theta)?;
+        let rope_freqs: Option<Vec<f32>> = if gguf.tensors.contains_key("rope_freqs.weight") {
+            let (info, raw) = gguf.tensor_bytes("rope_freqs.weight")?;
+            let fmt = WeightFormat::from_ggml_type(info.ggml_type);
+            let mut factors = vec![0.0f32; spec.rope_dim / 2];
+            dequantize_row_bytes(fmt, raw, &mut factors);
+            Some(factors)
+        } else {
+            None
+        };
+        let rope_table = RopeTable::precompute_with_freq_factors(
+            config.max_seq_len,
+            spec.rope_dim,
+            config.rope_theta,
+            rope_freqs.as_deref(),
+        )?;
         let tokenizer = GgufTokenizer::from_gguf(gguf).ok();
 
         Ok(Self {

@@ -436,6 +436,9 @@ impl GgufFile {
         if !spec.tied_embeddings {
             check_mat_tensor("output.weight", &[h, vocab])?;
         }
+        if self.tensors.contains_key("rope_freqs.weight") {
+            check_norm_tensor("rope_freqs.weight", &[(spec.rope_dim / 2) as u64])?;
+        }
 
         for l in 0..spec.num_layers {
             check_norm_tensor(&format!("blk.{l}.attn_norm.weight"), &[h])?;
@@ -458,6 +461,7 @@ impl GgufFile {
         let mut expected: HashSet<String> = HashSet::new();
         expected.insert("token_embd.weight".to_string());
         expected.insert("output_norm.weight".to_string());
+        expected.insert("rope_freqs.weight".to_string());
         if !spec.tied_embeddings {
             expected.insert("output.weight".to_string());
         }

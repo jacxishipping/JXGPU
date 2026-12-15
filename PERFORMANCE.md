@@ -184,3 +184,17 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
 | 2 | 5616.8 | 2808.41 | 11.0 | 1.11× | **EXACT (100%)** |
 | 4 | 9514.6 | 2378.66 | 13.0 | 1.31× | **EXACT (100%)** |
 | 8 | 9823.2 | 1227.90 | **25.2** | **2.54×** | **EXACT (100%)** |
+
+## 10. Phase R10 Real 3B-Class Llama-3.2 Pretrained Validation (`Llama-3.2-3B-Instruct-Q4_0.gguf`, 2026-12-15)
+
+- **Model (Real Pretrained 3.2B Weights, Zero Synthetic Weights):**
+  - `bartowski/Llama-3.2-3B-Instruct-GGUF` → `Llama-3.2-3B-Instruct-Q4_0.gguf`
+  - **SHA-256:** `4d491003bf6b...` (full hash in `docs/benchmarks/r10_3b_comparison.json`)
+  - **Architecture:** LLaMA-3.2 28 layers, `H=3072`, `I=8192`, **24Q / 8KV GQA**, `vocab=128,256`, `ctx=131,072`, `rope_theta=500,000`, `rope_freqs.weight` frequency scaling, tied embeddings (`1832.88 MiB` file, `1825.40 MiB` `mmap` tensors: `58 F32`, `193 Q4_0`, `3 Q4_1`, `1 Q6_K`).
+- **LLaMA-3 Byte-Level BPE Tokenizer Parity (`llama-tokenize.exe` vs `jxvgpu`):**
+  - Tested across 6 diverse prompts (prose, punctuation, 4- and 6-digit numbers, `'t`/`'ll`/`'ve` contractions, `\n`/`\t`, double spaces, UTF-8 `"Café naïve résumé"`): **6 / 6 (100% EXACT token-ID match)**.
+- **Single-Request Greedy Parity & Speed (4 Threads, `ctx=256`, AVX-512):**
+  - **Greedy Parity vs `llama.cpp b13269`:** **24 / 24 EXACT (100%)** (`"The capital of France is Paris. The capital of France is located in the Île-de-France region. The capital of France is also known"`).
+  - **Cold Load (`mmap`):** `470.2 – 498.8 ms` (vs `llama.cpp`'s `3099.7 ms`).
+  - **Decode Throughput:** `2.6 – 3.7 tok/s` (vs `llama.cpp`'s `6.16 tok/s` quiet / `2.9 tok/s` under VM contention; see `docs/benchmarks/r10_3b_comparison.md`).
+  - **Batched Decode (`B=1, 2, 4`, 16 tok/req):** `2.2 → 3.2 agg tok/s` (**`1.44×`** at `B=4`, **100% EXACT** parity at every batch size).

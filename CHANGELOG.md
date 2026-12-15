@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Implemented 2-row unrolled C++20 SIMD `jxvgpu_kernel_matvec_q6_k_f32` (`Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C`, `ARM NEON`) eliminating scalar `Q6_K` `lm_head` overhead (**+61%** single-request decode speedup on `TinyLlama-1.1B-Chat-v1.0.Q4_0.gguf`).
 - Implemented genuine batched `jxvgpu_kernel_matmul_q4_0_f32` (`Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C` 2-row × 8-sequence ZMM register-resident micro-kernel, `ARM NEON`) + `_mm_prefetch` software prefetching across `Q8_0`/`Q4_0`/`Q6_K`, achieving **`2.54×` batch `B=8` scaling (`25.2 agg tok/s`)** on `TinyLlama-1.1B` with 100% exact parity.
 - Hardware-validated 1B-class real pretrained GQA inference (`TinyLlama-1.1B-Chat-v1.0.Q4_0.gguf`, 22L, `32Q/4KV` GQA, `Q4_0` + `Q6_K`) to **100% exact token-ID & greedy token parity** against `llama.cpp b13269` (`docs/benchmarks/r10_1b_comparison.{json,md}`).
+- Added `GgmlType::Q4_1` / `WeightFormat::Q4_1`, optional `rope_freqs.weight` Llama-3.1/3.2 frequency scaling (`RopeTable::precompute_with_freq_factors`), and exact zero-dependency Llama-3 / `cl100k_base` BPE pre-tokenizer (`split_llama3_bpe_chunks` + default `add_bos=true` for `llama-bpe`).
+- Hardware-validated 3B-class real pretrained inference (`Llama-3.2-3B-Instruct-Q4_0.gguf`, 28L, `24Q/8KV` GQA, `vocab=128,256`, tied embeddings) to **6/6 exact LLaMA-3 BPE token-ID parity** and **24/24 exact greedy token parity** against `llama.cpp b13269` (`docs/benchmarks/r10_3b_comparison.{json,md}`).
 
 ## [0.2.0-rc.2] - 2026-12-15
 
