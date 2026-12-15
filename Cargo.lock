@@ -303,6 +303,7 @@ dependencies = [
 name = "jxvgpu-api"
 version = "0.2.0-rc.3"
 dependencies = [
+ "jxvgpu-ai",
  "jxvgpu-core",
  "jxvgpu-device",
  "jxvgpu-kernels",
@@ -311,6 +312,7 @@ dependencies = [
  "jxvgpu-runtime",
  "jxvgpu-scheduler",
  "jxvgpu-tensor",
+ "serde",
  "serde_json",
 ]
 

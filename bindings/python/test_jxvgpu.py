@@ -1,6 +1,7 @@
 """End-to-end verification tests for JX-VGPU Python bindings."""
 
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import jxvgpu  # noqa: E402
 
 def main() -> None:
     ver = jxvgpu.Device.api_version()
-    assert ver == (0, 1, 0), f"unexpected version: {ver}"
+    assert ver == (0, 2, 0), f"unexpected version: {ver}"
 
     host = jxvgpu.Device.discover_host()
     assert host["physical_cores"] >= 1
@@ -71,7 +72,41 @@ def main() -> None:
                 mat = mc.read_f32(16)
                 assert all(math.isclose(v, 24.0, rel_tol=1e-5) for v in mat)
 
-    print("PASS: python_sdk_tests (C ABI v0.1.0, vec_add + vec_mul + relu + dot + matmul verified)")
+        # SDK ABI 0.2.0 negative model loading check
+        try:
+            dev.load_gguf_model("nonexistent_jxvgpu_model_path.gguf", max_context_len=128)
+            raise AssertionError("expected RuntimeError for missing GGUF model")
+        except RuntimeError:
+            pass
+
+        # Optional real pretrained GGUF inference, streaming, early-break cancel & batch test
+        model_path = os.environ.get("JXVGPU_TEST_GGUF_MODEL")
+        if model_path:
+            with dev.load_gguf_model(model_path, max_context_len=128) as model:
+                minfo = model.info()
+                assert minfo["has_tokenizer"] is True
+                cfg = jxvgpu.GenerationConfig(max_new_tokens=8, temperature=0.0)
+                single = model.generate("Once upon a time", config=cfg)
+                assert len(single["raw"]["generated_tokens"]) > 0
+
+                # Streaming generator + early-break cooperative cancellation
+                streamed = []
+                for tok in model.iter_stream("Once upon a time", config=cfg):
+                    streamed.append(tok)
+                    if len(streamed) >= 3:
+                        break
+                assert len(streamed) == 3
+
+                # Genuine continuous batched inference
+                batch = model.generate_batch(
+                    ["Once upon a time", "A little dog"], max_batch_size=2, config=cfg
+                )
+                assert batch["metrics"]["completed_requests"] == 2
+                assert batch["items"][0]["generated_text"] == single["generated_text"]
+
+    print(
+        "PASS: python_sdk_tests (C ABI v0.2.0, vec_add + vec_mul + relu + dot + matmul + AI SDK verified)"
+    )
 
 
 if __name__ == "__main__":

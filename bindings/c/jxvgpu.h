@@ -8,9 +8,10 @@
  *   `jxvgpu_string_free()` (never C `free()`).
  * - The pointer returned by `jxvgpu_last_error()` is thread-local borrowed memory valid until
  *   the next JX-VGPU C ABI call on the same thread; callers MUST NOT free it.
- * - Opaque handles created by `jxvgpu_device_create_cpu`, `jxvgpu_buffer_allocate`, and
- *   `jxvgpu_queue_create` MUST be released via `jxvgpu_device_destroy`, `jxvgpu_buffer_free`,
- *   and `jxvgpu_queue_destroy` respectively. Passing NULL to any destroy/free helper is a safe no-op.
+ * - Opaque handles created by `jxvgpu_device_create_cpu`, `jxvgpu_buffer_allocate`,
+ *   `jxvgpu_queue_create`, and `jxvgpu_model_load_gguf` MUST be released via
+ *   `jxvgpu_device_destroy`, `jxvgpu_buffer_free`, `jxvgpu_queue_destroy`, and
+ *   `jxvgpu_model_destroy` respectively. Passing NULL to any destroy/free helper is a safe no-op.
  */
 
 #include <stddef.h>
@@ -28,6 +29,27 @@ extern "C" {
 typedef struct JxVgpuDeviceHandle JxVgpuDeviceHandle;
 typedef struct JxVgpuBufferHandle JxVgpuBufferHandle;
 typedef struct JxVgpuQueueHandle JxVgpuQueueHandle;
+typedef struct JxVgpuModelHandle JxVgpuModelHandle;
+
+typedef struct JxVgpuGenerationConfigC {
+    uint32_t max_new_tokens;
+    float temperature;
+    uint32_t top_k;
+    float top_p;
+    float repetition_penalty;
+    uint32_t repetition_last_n;
+    uint64_t seed;
+    int32_t eos_token_id; /* < 0 uses model tokenizer default */
+    uint8_t stop_on_eos;  /* 0 = false, non-zero = true */
+} JxVgpuGenerationConfigC;
+
+/* Return 0 to continue generating, non-zero to stop early (cooperative cancellation). */
+typedef int32_t (*JxVgpuTokenCallback)(
+    uint32_t token_id,
+    const char* text_delta_utf8,
+    size_t step_index,
+    void* user_data
+);
 
 typedef struct JxVgpuVersionC {
     uint32_t major;
@@ -118,6 +140,39 @@ int32_t jxvgpu_queue_matmul_f32(
     size_t n
 );
 int32_t jxvgpu_queue_synchronize(const JxVgpuQueueHandle* queue);
+
+/* --- AI Inference, Streaming & Continuous Batching C ABI (v0.2.0) --- */
+JxVgpuGenerationConfigC jxvgpu_generation_config_default(void);
+int32_t jxvgpu_model_load_gguf(
+    const JxVgpuDeviceHandle* device,
+    const char* path_utf8,
+    size_t max_context_len,
+    JxVgpuModelHandle** out_model
+);
+void jxvgpu_model_destroy(JxVgpuModelHandle* model);
+char* jxvgpu_model_info_json(const JxVgpuModelHandle* model);
+int32_t jxvgpu_model_generate_text_json(
+    const JxVgpuModelHandle* model,
+    const char* prompt_utf8,
+    const JxVgpuGenerationConfigC* config,
+    char** out_json
+);
+int32_t jxvgpu_model_generate_stream_json(
+    const JxVgpuModelHandle* model,
+    const char* prompt_utf8,
+    const JxVgpuGenerationConfigC* config,
+    JxVgpuTokenCallback callback,
+    void* user_data,
+    char** out_json
+);
+int32_t jxvgpu_model_generate_batch_json(
+    const JxVgpuModelHandle* model,
+    const char* const* prompts_utf8,
+    size_t num_prompts,
+    size_t max_batch_size,
+    const JxVgpuGenerationConfigC* config,
+    char** out_json
+);
 
 #ifdef __cplusplus
 }

@@ -3,8 +3,8 @@
 **Last Updated:** 2026-12-15  
 **Target Repository:** `https://github.com/jacxishipping/JXGPU`  
 **Verification Host:** Windows Server 2025 Datacenter (`x86_64`), Intel Xeon Platinum 8259CL @ 2.50 GHz (4P/8L cores, AVX2+FMA, F16C, AVX-512F/BW/DQ/VL), 31.54 GiB RAM, `rustc 1.100.1`, MSVC `19.52.37029.0`, Python `3.15.2`  
-**C++ Kernel ABI Version:** `0.6.0`  
-**Public SDK / C ABI Version:** `0.1.0`
+**C++ Kernel ABI Version:** `0.7.0`  
+**Public SDK / C ABI Version:** `0.2.0`
 
 ---
 

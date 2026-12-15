@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::ffi::CString;
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -8,8 +8,8 @@ use jxvgpu_device::DeviceConfig;
 use jxvgpu_memory::DeviceBuffer;
 
 use crate::{
-    ComputeKernel, JxVgpu, VirtualCommandQueue, VirtualDeviceHandle, SDK_API_VERSION_MAJOR,
-    SDK_API_VERSION_MINOR, SDK_API_VERSION_PATCH,
+    ComputeKernel, GenerationConfig, JxVgpu, VirtualCommandQueue, VirtualDeviceHandle,
+    VirtualModelHandle, SDK_API_VERSION_MAJOR, SDK_API_VERSION_MINOR, SDK_API_VERSION_PATCH,
 };
 
 pub const JXVGPU_OK: i32 = 0;
@@ -66,6 +66,57 @@ pub struct JxVgpuBufferHandle(DeviceBuffer);
 
 /// Opaque C handle to a JX-VGPU command queue.
 pub struct JxVgpuQueueHandle(VirtualCommandQueue);
+
+/// Opaque C handle to a loaded GGUF model bound to a JX-VGPU virtual device (ABI 0.2.0).
+pub struct JxVgpuModelHandle(VirtualModelHandle);
+
+/// C ABI generation parameters matching `GenerationConfig` (ABI 0.2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct JxVgpuGenerationConfigC {
+    pub max_new_tokens: u32,
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub repetition_penalty: f32,
+    pub repetition_last_n: u32,
+    pub seed: u64,
+    /// Negative value (`< 0`) uses the model tokenizer's default EOS token ID.
+    pub eos_token_id: i32,
+    /// Zero = false, non-zero = true.
+    pub stop_on_eos: u8,
+}
+
+/// C streaming token callback invoked after each decoded token.
+/// Return `0` to continue generating, or non-zero to stop early (cooperative cancellation).
+pub type JxVgpuTokenCallback = Option<
+    unsafe extern "C" fn(
+        token_id: u32,
+        text_delta_utf8: *const c_char,
+        step_index: usize,
+        user_data: *mut c_void,
+    ) -> i32,
+>;
+
+impl From<JxVgpuGenerationConfigC> for GenerationConfig {
+    fn from(c: JxVgpuGenerationConfigC) -> Self {
+        Self {
+            max_new_tokens: c.max_new_tokens as usize,
+            temperature: c.temperature,
+            top_k: c.top_k as usize,
+            top_p: c.top_p,
+            repetition_penalty: c.repetition_penalty,
+            repetition_last_n: c.repetition_last_n as usize,
+            seed: c.seed,
+            eos_token_id: if c.eos_token_id < 0 {
+                None
+            } else {
+                Some(c.eos_token_id as u32)
+            },
+            stop_on_eos: c.stop_on_eos != 0,
+        }
+    }
+}
 
 #[repr(C)]
 pub struct JxVgpuVersionC {
@@ -494,6 +545,241 @@ pub unsafe extern "C" fn jxvgpu_queue_synchronize(queue: *const JxVgpuQueueHandl
     })
 }
 
+/// Returns default deterministic greedy `JxVgpuGenerationConfigC` settings (ABI 0.2.0).
+#[no_mangle]
+pub extern "C" fn jxvgpu_generation_config_default() -> JxVgpuGenerationConfigC {
+    let d = GenerationConfig::default();
+    JxVgpuGenerationConfigC {
+        max_new_tokens: d.max_new_tokens as u32,
+        temperature: d.temperature,
+        top_k: d.top_k as u32,
+        top_p: d.top_p,
+        repetition_penalty: d.repetition_penalty,
+        repetition_last_n: d.repetition_last_n as u32,
+        seed: d.seed,
+        eos_token_id: -1,
+        stop_on_eos: u8::from(d.stop_on_eos),
+    }
+}
+
+/// Loads a pretrained GGUF model via zero-copy OS `mmap` bound to `device` (ABI 0.2.0).
+/// `max_context_len == 0` uses the model's default context length cap (`<= 4096`).
+///
+/// # Safety
+/// `device`, `path_utf8` (NUL-terminated UTF-8 path), and `out_model` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_model_load_gguf(
+    device: *const JxVgpuDeviceHandle,
+    path_utf8: *const c_char,
+    max_context_len: usize,
+    out_model: *mut *mut JxVgpuModelHandle,
+) -> i32 {
+    ffi_guard(|| {
+        if device.is_null() || path_utf8.is_null() || out_model.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_model_load_gguf: null device, path_utf8, or out_model pointer".into(),
+            ));
+        }
+        let path_str = CStr::from_ptr(path_utf8).to_str().map_err(|_| {
+            JxError::InvalidArgument("jxvgpu_model_load_gguf: path_utf8 is not valid UTF-8".into())
+        })?;
+        if path_str.is_empty() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_model_load_gguf: path_utf8 cannot be empty".into(),
+            ));
+        }
+        let ctx_opt = if max_context_len == 0 {
+            None
+        } else {
+            Some(max_context_len)
+        };
+        let model = (*device).0.load_gguf_model(path_str, ctx_opt)?;
+        *out_model = Box::into_raw(Box::new(JxVgpuModelHandle(model)));
+        Ok(())
+    })
+}
+
+/// Destroys a loaded model handle and releases its mapped GGUF weights and KV memory guards.
+///
+/// # Safety
+/// `model` must be null or a pointer created by `jxvgpu_model_load_gguf`.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_model_destroy(model: *mut JxVgpuModelHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !model.is_null() {
+            let _ = Box::from_raw(model);
+        }
+    }));
+}
+
+/// Returns a newly allocated JSON string describing the model's validated spec and memory usage.
+/// Caller MUST free the returned pointer via `jxvgpu_string_free`.
+///
+/// # Safety
+/// `model` must be a valid non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_model_info_json(model: *const JxVgpuModelHandle) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_model_info_json: null model pointer".into(),
+            ));
+        }
+        let info = (*model).0.info();
+        let json = serde_json::to_string(&info)
+            .map_err(|e| JxError::Config(format!("failed to serialize model info: {e}")))?;
+        CString::new(json)
+            .map(CString::into_raw)
+            .map_err(|e| JxError::Config(format!("invalid CString in model info JSON: {e}")))
+    }));
+    match res {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => {
+            set_last_error(err.to_string());
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("unexpected Rust panic in jxvgpu_model_info_json");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Generates text from `prompt_utf8` and returns a `TextGenerationResult` JSON string in `*out_json`.
+/// Passing `config == NULL` uses `jxvgpu_generation_config_default()`.
+/// Caller MUST free `*out_json` via `jxvgpu_string_free`.
+///
+/// # Safety
+/// `model`, `prompt_utf8`, and `out_json` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_model_generate_text_json(
+    model: *const JxVgpuModelHandle,
+    prompt_utf8: *const c_char,
+    config: *const JxVgpuGenerationConfigC,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    jxvgpu_model_generate_stream_json(
+        model,
+        prompt_utf8,
+        config,
+        None,
+        std::ptr::null_mut(),
+        out_json,
+    )
+}
+
+/// Runs streaming text inference, invoking `callback` after every decoded token with its UTF-8
+/// text delta. Returning a non-zero value from `callback` stops decoding cleanly.
+/// If `out_json` is non-null, writes the final `TextGenerationResult` JSON string (freed via `jxvgpu_string_free`).
+///
+/// # Safety
+/// `model` and `prompt_utf8` must be valid non-null pointers; `callback` (if Some) must be safe to call
+/// synchronously on the calling thread with `user_data`.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_model_generate_stream_json(
+    model: *const JxVgpuModelHandle,
+    prompt_utf8: *const c_char,
+    config: *const JxVgpuGenerationConfigC,
+    callback: JxVgpuTokenCallback,
+    user_data: *mut c_void,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_guard(|| {
+        if model.is_null() || prompt_utf8.is_null() {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_model_generate_stream_json: null model or prompt_utf8 pointer".into(),
+            ));
+        }
+        let prompt = CStr::from_ptr(prompt_utf8).to_str().map_err(|_| {
+            JxError::InvalidArgument(
+                "jxvgpu_model_generate_stream_json: prompt_utf8 is not valid UTF-8".into(),
+            )
+        })?;
+        let gen_cfg: GenerationConfig = if config.is_null() {
+            GenerationConfig::default()
+        } else {
+            (*config).into()
+        };
+
+        let result = (*model)
+            .0
+            .generate_text_streaming(prompt, &gen_cfg, None, |tok| {
+                if let Some(cb) = callback {
+                    let sanitized = tok.text_delta.replace('\0', "");
+                    let c_delta = CString::new(sanitized).unwrap_or_default();
+                    let rc = cb(tok.token_id, c_delta.as_ptr(), tok.step_index, user_data);
+                    rc == 0
+                } else {
+                    true
+                }
+            })?;
+
+        if !out_json.is_null() {
+            let json = serde_json::to_string(&result).map_err(|e| {
+                JxError::Config(format!("failed to serialize generation JSON: {e}"))
+            })?;
+            let cstr = CString::new(json)
+                .map_err(|e| JxError::Config(format!("invalid CString in generation JSON: {e}")))?;
+            *out_json = cstr.into_raw();
+        }
+        Ok(())
+    })
+}
+
+/// Runs genuine continuous batched text inference over `num_prompts` prompts and writes a
+/// `BatchTextResult` JSON string to `*out_json` (freed via `jxvgpu_string_free`).
+///
+/// # Safety
+/// `model`, `prompts_utf8` (array of `num_prompts` NUL-terminated UTF-8 pointers), and `out_json`
+/// must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jxvgpu_model_generate_batch_json(
+    model: *const JxVgpuModelHandle,
+    prompts_utf8: *const *const c_char,
+    num_prompts: usize,
+    max_batch_size: usize,
+    config: *const JxVgpuGenerationConfigC,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_guard(|| {
+        if model.is_null() || prompts_utf8.is_null() || out_json.is_null() || num_prompts == 0 {
+            return Err(JxError::InvalidArgument(
+                "jxvgpu_model_generate_batch_json: null pointer or zero num_prompts".into(),
+            ));
+        }
+        let ptrs = std::slice::from_raw_parts(prompts_utf8, num_prompts);
+        let mut prompts = Vec::with_capacity(num_prompts);
+        for (idx, &p) in ptrs.iter().enumerate() {
+            if p.is_null() {
+                return Err(JxError::InvalidArgument(format!(
+                    "jxvgpu_model_generate_batch_json: prompts_utf8[{idx}] is null"
+                )));
+            }
+            let s = CStr::from_ptr(p).to_str().map_err(|_| {
+                JxError::InvalidArgument(format!(
+                    "jxvgpu_model_generate_batch_json: prompts_utf8[{idx}] is not valid UTF-8"
+                ))
+            })?;
+            prompts.push(s.to_string());
+        }
+        let gen_cfg: GenerationConfig = if config.is_null() {
+            GenerationConfig::default()
+        } else {
+            (*config).into()
+        };
+        let batch = (*model)
+            .0
+            .generate_text_batch(&prompts, &gen_cfg, max_batch_size)?;
+        let json = serde_json::to_string(&batch)
+            .map_err(|e| JxError::Config(format!("failed to serialize batch JSON: {e}")))?;
+        let cstr = CString::new(json)
+            .map_err(|e| JxError::Config(format!("invalid CString in batch JSON: {e}")))?;
+        *out_json = cstr.into_raw();
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +875,50 @@ mod tests {
             jxvgpu_queue_destroy(queue);
             jxvgpu_buffer_free(buf);
             jxvgpu_device_destroy(dev);
+        }
+    }
+
+    #[test]
+    fn sdk_0_2_model_c_abi_rejects_null_and_invalid_arguments_safely() {
+        let _guard = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let def = jxvgpu_generation_config_default();
+        assert_eq!(def.max_new_tokens, 32);
+        assert_eq!(def.temperature, 0.0);
+        assert_eq!(def.eos_token_id, -1);
+        assert_eq!(def.stop_on_eos, 1);
+
+        let mut model: *mut JxVgpuModelHandle = std::ptr::null_mut();
+        let mut out_json: *mut c_char = std::ptr::null_mut();
+        // SAFETY: Null pointers must return INVALID_ARG cleanly without dereferencing.
+        unsafe {
+            assert_eq!(
+                jxvgpu_model_load_gguf(std::ptr::null(), std::ptr::null(), 0, &mut model),
+                JXVGPU_ERR_INVALID_ARG
+            );
+            assert!(jxvgpu_model_info_json(std::ptr::null()).is_null());
+            assert_eq!(
+                jxvgpu_model_generate_text_json(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out_json
+                ),
+                JXVGPU_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                jxvgpu_model_generate_batch_json(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    &mut out_json
+                ),
+                JXVGPU_ERR_INVALID_ARG
+            );
+            jxvgpu_model_destroy(std::ptr::null_mut());
         }
     }
 }

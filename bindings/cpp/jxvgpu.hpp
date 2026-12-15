@@ -4,8 +4,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -129,6 +132,120 @@ private:
     JxVgpuQueueHandle* handle_ = nullptr;
 };
 
+class Model {
+public:
+    explicit Model(JxVgpuModelHandle* raw) : handle_(raw) {}
+    ~Model() {
+        if (handle_ != nullptr) {
+            jxvgpu_model_destroy(handle_);
+        }
+    }
+
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+
+    Model(Model&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+    Model& operator=(Model&& other) noexcept {
+        if (this != &other) {
+            if (handle_ != nullptr) {
+                jxvgpu_model_destroy(handle_);
+            }
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    static JxVgpuGenerationConfigC default_generation_config() noexcept {
+        return jxvgpu_generation_config_default();
+    }
+
+    std::string info_json() const {
+        char* raw = jxvgpu_model_info_json(handle_);
+        if (raw == nullptr) {
+            throw std::runtime_error("jxvgpu::Model::info_json failed" + last_error_detail());
+        }
+        std::string result(raw);
+        jxvgpu_string_free(raw);
+        return result;
+    }
+
+    std::string generate_text_json(
+        const std::string& prompt,
+        const JxVgpuGenerationConfigC* config = nullptr
+    ) const {
+        char* raw = nullptr;
+        if (jxvgpu_model_generate_text_json(handle_, prompt.c_str(), config, &raw) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::Model::generate_text_json failed" + last_error_detail());
+        }
+        std::string result(raw != nullptr ? raw : "");
+        jxvgpu_string_free(raw);
+        return result;
+    }
+
+    std::string generate_stream_json(
+        const std::string& prompt,
+        const std::function<bool(uint32_t, std::string_view, size_t)>& on_token,
+        const JxVgpuGenerationConfigC* config = nullptr
+    ) const {
+        struct StreamCtx {
+            const std::function<bool(uint32_t, std::string_view, size_t)>* cb;
+            std::exception_ptr error;
+        } ctx{&on_token, nullptr};
+
+        auto trampoline = [](uint32_t token_id, const char* delta, size_t step, void* ud) -> int32_t {
+            auto* c = static_cast<StreamCtx*>(ud);
+            try {
+                const bool keep_going = (*c->cb)(token_id, delta != nullptr ? std::string_view(delta) : std::string_view(), step);
+                return keep_going ? 0 : 1;
+            } catch (...) {
+                c->error = std::current_exception();
+                return 1;
+            }
+        };
+
+        char* raw = nullptr;
+        const int32_t status = jxvgpu_model_generate_stream_json(
+            handle_, prompt.c_str(), config, trampoline, &ctx, &raw);
+        std::string result;
+        if (raw != nullptr) {
+            result.assign(raw);
+            jxvgpu_string_free(raw);
+        }
+        if (ctx.error != nullptr) {
+            std::rethrow_exception(ctx.error);
+        }
+        if (status != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::Model::generate_stream_json failed" + last_error_detail());
+        }
+        return result;
+    }
+
+    std::string generate_batch_json(
+        const std::vector<std::string>& prompts,
+        size_t max_batch_size = 0,
+        const JxVgpuGenerationConfigC* config = nullptr
+    ) const {
+        std::vector<const char*> ptrs;
+        ptrs.reserve(prompts.size());
+        for (const auto& p : prompts) {
+            ptrs.push_back(p.c_str());
+        }
+        char* raw = nullptr;
+        if (jxvgpu_model_generate_batch_json(
+                handle_, ptrs.data(), ptrs.size(), max_batch_size, config, &raw) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::Model::generate_batch_json failed" + last_error_detail());
+        }
+        std::string result(raw != nullptr ? raw : "");
+        jxvgpu_string_free(raw);
+        return result;
+    }
+
+    const JxVgpuModelHandle* raw() const noexcept { return handle_; }
+
+private:
+    JxVgpuModelHandle* handle_ = nullptr;
+};
+
 class Device {
 public:
     static Device create_cpu(uint32_t max_threads = 0, uint64_t memory_budget_bytes = 0) {
@@ -191,6 +308,14 @@ public:
             throw std::runtime_error("jxvgpu::Device::create_command_queue failed" + last_error_detail());
         }
         return CommandQueue(raw);
+    }
+
+    Model load_gguf_model(const std::string& path_utf8, size_t max_context_len = 0) const {
+        JxVgpuModelHandle* raw = nullptr;
+        if (jxvgpu_model_load_gguf(handle_, path_utf8.c_str(), max_context_len, &raw) != JXVGPU_OK) {
+            throw std::runtime_error("jxvgpu::Device::load_gguf_model failed" + last_error_detail());
+        }
+        return Model(raw);
     }
 
 private:

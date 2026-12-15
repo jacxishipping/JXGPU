@@ -1,8 +1,17 @@
 pub mod c_abi;
 
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
+pub use jxvgpu_ai::{
+    BatchExecutionMetrics, ContinuousBatchScheduler, GenerationConfig, GenerationResult,
+    InferenceEngine, InferenceRequest, ModelMemoryBreakdown, ModelMemoryManager, StreamToken,
+    TextGenerationResult, TransformerModel, ValidatedModelSpec,
+};
 use jxvgpu_core::{CpuCapabilities, JxError, JxResult, RuntimeConfig, SimdTier};
 use jxvgpu_device::{DeviceCapabilities, DeviceConfig};
 use jxvgpu_kernels::{DispatchReceipt, KernelEngine};
@@ -13,7 +22,7 @@ use jxvgpu_scheduler::{CommandQueue, ParallelExecutor, TaskReceipt};
 use jxvgpu_tensor::TensorBackend;
 
 pub const SDK_API_VERSION_MAJOR: u32 = 0;
-pub const SDK_API_VERSION_MINOR: u32 = 1;
+pub const SDK_API_VERSION_MINOR: u32 = 2;
 pub const SDK_API_VERSION_PATCH: u32 = 0;
 
 static SHARED_RUNTIME: OnceLock<Mutex<JxVgpuRuntime>> = OnceLock::new();
@@ -239,6 +248,167 @@ impl VirtualDeviceHandle {
             telemetry: Arc::clone(&self.telemetry),
             last_dispatch: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Loads a real pretrained GGUF model via zero-copy OS `mmap`, bound to this virtual device's
+    /// memory budget, SIMD dispatcher, and parallel worker pool (SDK ABI 0.2.0).
+    pub fn load_gguf_model(
+        &self,
+        path: impl AsRef<Path>,
+        max_context_len: Option<usize>,
+    ) -> JxResult<VirtualModelHandle> {
+        let model_mem = Arc::new(ModelMemoryManager::new(self.memory.clone()));
+        let model = TransformerModel::from_gguf_file(
+            path,
+            max_context_len,
+            model_mem,
+            self.kernels.dispatcher().clone(),
+            Arc::clone(&self.executor),
+        )?;
+        Ok(VirtualModelHandle {
+            engine: InferenceEngine::new(Arc::new(model)),
+            _lease: Arc::clone(&self._lease),
+        })
+    }
+}
+
+/// Per-prompt output from batched text generation (`VirtualModelHandle::generate_text_batch`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchTextItem {
+    pub request_id: u64,
+    pub prompt: String,
+    pub generated_text: String,
+    pub generated_tokens: Vec<u32>,
+}
+
+/// Complete batched text inference result with aggregate `ContinuousBatchScheduler` telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchTextResult {
+    pub items: Vec<BatchTextItem>,
+    pub metrics: BatchExecutionMetrics,
+}
+
+/// Model inspection summary returned by `VirtualModelHandle::info()` / `jxvgpu_model_info_json()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfoSummary {
+    pub spec: Option<ValidatedModelSpec>,
+    pub weight_format: String,
+    pub has_tokenizer: bool,
+    pub memory: ModelMemoryBreakdown,
+}
+
+/// Safe public handle to a loaded GGUF LLM bound to a `VirtualDeviceHandle`.
+/// Supports single-request generation, incremental UTF-8 token streaming with cooperative
+/// cancellation, and genuine continuous batched decode via `ContinuousBatchScheduler`.
+pub struct VirtualModelHandle {
+    engine: InferenceEngine,
+    _lease: Arc<DeviceLease>,
+}
+
+impl VirtualModelHandle {
+    pub fn model(&self) -> &Arc<TransformerModel> {
+        self.engine.model()
+    }
+
+    pub fn info(&self) -> ModelInfoSummary {
+        let m = self.engine.model();
+        ModelInfoSummary {
+            spec: m.gguf_spec().cloned(),
+            weight_format: m.weight_format().to_string(),
+            has_tokenizer: m.tokenizer().is_some(),
+            memory: m.memory_manager().breakdown(),
+        }
+    }
+
+    pub fn generate_text(
+        &self,
+        prompt: &str,
+        cfg: &GenerationConfig,
+    ) -> JxResult<TextGenerationResult> {
+        self.engine.generate_text(prompt, cfg)
+    }
+
+    pub fn generate_text_streaming<F>(
+        &self,
+        prompt: &str,
+        cfg: &GenerationConfig,
+        cancel_flag: Option<&AtomicBool>,
+        on_token: F,
+    ) -> JxResult<TextGenerationResult>
+    where
+        F: FnMut(&StreamToken) -> bool,
+    {
+        self.engine
+            .generate_text_streaming(prompt, cfg, cancel_flag, on_token)
+    }
+
+    /// Executes multiple text prompts concurrently using genuine batched decode (`ContinuousBatchScheduler`).
+    pub fn generate_text_batch(
+        &self,
+        prompts: &[String],
+        cfg: &GenerationConfig,
+        max_batch_size: usize,
+    ) -> JxResult<BatchTextResult> {
+        if prompts.is_empty() {
+            return Err(JxError::InvalidArgument(
+                "prompts slice cannot be empty".into(),
+            ));
+        }
+        let m = self.engine.model();
+        let tokenizer = m.tokenizer().ok_or_else(|| {
+            JxError::Unsupported(
+                "model has no embedded GGUF tokenizer for text batch generation".into(),
+            )
+        })?;
+        let mut effective_cfg = cfg.clone();
+        if effective_cfg.eos_token_id.is_none() {
+            effective_cfg.eos_token_id = tokenizer.eos_token_id();
+        }
+        effective_cfg.validate(Some(m.config().vocab_size))?;
+
+        let batch_cap = if max_batch_size == 0 {
+            prompts.len().clamp(1, 32)
+        } else {
+            max_batch_size
+        };
+        let mut scheduler = ContinuousBatchScheduler::try_new(Arc::clone(m), batch_cap)?;
+        for (idx, prompt) in prompts.iter().enumerate() {
+            if prompt.is_empty() {
+                return Err(JxError::InvalidArgument(format!(
+                    "prompts[{idx}] cannot be empty"
+                )));
+            }
+            let prompt_tokens = tokenizer.encode(prompt, None);
+            if prompt_tokens.is_empty() {
+                return Err(JxError::InvalidArgument(format!(
+                    "prompts[{idx}] tokenized to zero tokens"
+                )));
+            }
+            scheduler.try_enqueue(InferenceRequest {
+                request_id: idx as u64,
+                prompt_tokens,
+                max_new_tokens: effective_cfg.max_new_tokens,
+                eos_token_id: effective_cfg.eos_token_id,
+                generation_config: Some(effective_cfg.clone()),
+            })?;
+        }
+
+        let (mut outputs, metrics) = scheduler.run_until_empty_with_metrics()?;
+        outputs.sort_by_key(|(req_id, _)| *req_id);
+        let items = outputs
+            .into_iter()
+            .map(|(req_id, tokens)| {
+                let text = tokenizer.decode(&tokens, true);
+                BatchTextItem {
+                    request_id: req_id,
+                    prompt: prompts[req_id as usize].clone(),
+                    generated_text: text,
+                    generated_tokens: tokens,
+                }
+            })
+            .collect();
+
+        Ok(BatchTextResult { items, metrics })
     }
 }
 
@@ -534,7 +704,7 @@ mod tests {
         )
         .expect("create_device");
         assert!(!device.capabilities().is_physical_gpu);
-        assert_eq!(JxVgpu::api_version(), (0, 1, 0));
+        assert_eq!(JxVgpu::api_version(), (0, 2, 0));
 
         let n = 1024usize;
         let a = device.allocate(n * 4).expect("alloc a");

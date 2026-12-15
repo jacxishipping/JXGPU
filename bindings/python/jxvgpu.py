@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import json
 import os
+import queue
 import sys
+import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 
 class _VersionC(ctypes.Structure):
@@ -26,6 +29,55 @@ class _DeviceInfoC(ctypes.Structure):
         ("memory_budget_bytes", ctypes.c_uint64),
         ("active_memory_bytes", ctypes.c_uint64),
     ]
+
+
+class _GenerationConfigC(ctypes.Structure):
+    _fields_ = [
+        ("max_new_tokens", ctypes.c_uint32),
+        ("temperature", ctypes.c_float),
+        ("top_k", ctypes.c_uint32),
+        ("top_p", ctypes.c_float),
+        ("repetition_penalty", ctypes.c_float),
+        ("repetition_last_n", ctypes.c_uint32),
+        ("seed", ctypes.c_uint64),
+        ("eos_token_id", ctypes.c_int32),
+        ("stop_on_eos", ctypes.c_uint8),
+    ]
+
+
+_TOKEN_CALLBACK_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_uint32,
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+)
+
+
+@dataclass
+class GenerationConfig:
+    max_new_tokens: int = 32
+    temperature: float = 0.0
+    top_k: int = 40
+    top_p: float = 0.95
+    repetition_penalty: float = 1.0
+    repetition_last_n: int = 64
+    seed: int = 42
+    eos_token_id: Optional[int] = None
+    stop_on_eos: bool = True
+
+    def _to_c(self) -> _GenerationConfigC:
+        return _GenerationConfigC(
+            max_new_tokens=int(self.max_new_tokens),
+            temperature=float(self.temperature),
+            top_k=int(self.top_k),
+            top_p=float(self.top_p),
+            repetition_penalty=float(self.repetition_penalty),
+            repetition_last_n=int(self.repetition_last_n),
+            seed=int(self.seed),
+            eos_token_id=-1 if self.eos_token_id is None else int(self.eos_token_id),
+            stop_on_eos=1 if self.stop_on_eos else 0,
+        )
 
 
 def _default_library_names() -> List[str]:
@@ -172,6 +224,51 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.jxvgpu_queue_synchronize.argtypes = [ctypes.c_void_p]
     lib.jxvgpu_queue_synchronize.restype = ctypes.c_int32
 
+    lib.jxvgpu_generation_config_default.argtypes = []
+    lib.jxvgpu_generation_config_default.restype = _GenerationConfigC
+
+    lib.jxvgpu_model_load_gguf.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.jxvgpu_model_load_gguf.restype = ctypes.c_int32
+
+    lib.jxvgpu_model_destroy.argtypes = [ctypes.c_void_p]
+    lib.jxvgpu_model_destroy.restype = None
+
+    lib.jxvgpu_model_info_json.argtypes = [ctypes.c_void_p]
+    lib.jxvgpu_model_info_json.restype = ctypes.c_void_p
+
+    lib.jxvgpu_model_generate_text_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_GenerationConfigC),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.jxvgpu_model_generate_text_json.restype = ctypes.c_int32
+
+    lib.jxvgpu_model_generate_stream_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_GenerationConfigC),
+        _TOKEN_CALLBACK_T,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.jxvgpu_model_generate_stream_json.restype = ctypes.c_int32
+
+    lib.jxvgpu_model_generate_batch_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(_GenerationConfigC),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.jxvgpu_model_generate_batch_json.restype = ctypes.c_int32
+
 
 def _check_status(lib: ctypes.CDLL, fn_name: str, status: int) -> None:
     if status != 0:
@@ -265,6 +362,159 @@ class CommandQueue:
         self.close()
 
 
+class Model:
+    """Loaded pretrained GGUF model bound to a JX-VGPU virtual CPU device (SDK ABI 0.2.0)."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: ctypes.c_void_p) -> None:
+        self._lib = lib
+        self._handle = handle
+
+    def info(self) -> Dict[str, object]:
+        ptr = self._lib.jxvgpu_model_info_json(self._handle)
+        if not ptr:
+            raw = self._lib.jxvgpu_last_error()
+            detail = f": {raw.decode('utf-8', errors='replace')}" if raw else ""
+            raise RuntimeError(f"jxvgpu_model_info_json failed{detail}")
+        try:
+            data = ctypes.cast(ptr, ctypes.c_char_p).value
+            assert data is not None
+            return json.loads(data.decode("utf-8"))
+        finally:
+            self._lib.jxvgpu_string_free(ptr)
+
+    def generate(
+        self, prompt: str, config: Optional[GenerationConfig] = None
+    ) -> Dict[str, object]:
+        c_cfg = config._to_c() if config is not None else None
+        cfg_ptr = ctypes.byref(c_cfg) if c_cfg is not None else None
+        out_ptr = ctypes.c_void_p()
+        status = self._lib.jxvgpu_model_generate_text_json(
+            self._handle, prompt.encode("utf-8"), cfg_ptr, ctypes.byref(out_ptr)
+        )
+        _check_status(self._lib, "jxvgpu_model_generate_text_json", status)
+        try:
+            data = ctypes.cast(out_ptr.value, ctypes.c_char_p).value
+            assert data is not None
+            return json.loads(data.decode("utf-8"))
+        finally:
+            self._lib.jxvgpu_string_free(out_ptr)
+
+    def stream(
+        self,
+        prompt: str,
+        on_token: Callable[[int, str, int], bool],
+        config: Optional[GenerationConfig] = None,
+    ) -> Dict[str, object]:
+        c_cfg = config._to_c() if config is not None else None
+        cfg_ptr = ctypes.byref(c_cfg) if c_cfg is not None else None
+        cb_error: List[BaseException] = []
+
+        def _trampoline(token_id: int, delta: bytes, step_index: int, _: object) -> int:
+            try:
+                keep_going = on_token(
+                    int(token_id),
+                    delta.decode("utf-8", errors="replace") if delta else "",
+                    int(step_index),
+                )
+                return 0 if keep_going else 1
+            except BaseException as exc:  # pragma: no cover
+                cb_error.append(exc)
+                return 1
+
+        c_cb = _TOKEN_CALLBACK_T(_trampoline)
+        out_ptr = ctypes.c_void_p()
+        status = self._lib.jxvgpu_model_generate_stream_json(
+            self._handle, prompt.encode("utf-8"), cfg_ptr, c_cb, None, ctypes.byref(out_ptr)
+        )
+        try:
+            if cb_error:
+                raise cb_error[0]
+            _check_status(self._lib, "jxvgpu_model_generate_stream_json", status)
+            data = ctypes.cast(out_ptr.value, ctypes.c_char_p).value
+            assert data is not None
+            return json.loads(data.decode("utf-8"))
+        finally:
+            if out_ptr.value:
+                self._lib.jxvgpu_string_free(out_ptr)
+
+    def iter_stream(
+        self, prompt: str, config: Optional[GenerationConfig] = None
+    ) -> Iterator[Dict[str, object]]:
+        """Yields incremental token dicts `{token_id, text_delta, step_index}` and cancels cleanly on early break."""
+        q: "queue.Queue[Optional[Tuple[str, object]]]" = queue.Queue()
+        stop = threading.Event()
+
+        def _worker() -> None:
+            try:
+                def _on_tok(tok_id: int, delta: str, step: int) -> bool:
+                    if stop.is_set():
+                        return False
+                    q.put(("tok", {"token_id": tok_id, "text_delta": delta, "step_index": step}))
+                    return not stop.is_set()
+
+                self.stream(prompt, _on_tok, config=config)
+            except BaseException as exc:
+                q.put(("err", exc))
+            finally:
+                q.put(None)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                kind, payload = item
+                if kind == "err":
+                    raise payload  # type: ignore[misc]
+                yield payload  # type: ignore[misc]
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+
+    def generate_batch(
+        self,
+        prompts: Sequence[str],
+        max_batch_size: int = 0,
+        config: Optional[GenerationConfig] = None,
+    ) -> Dict[str, object]:
+        encoded = [p.encode("utf-8") for p in prompts]
+        arr = (ctypes.c_char_p * len(encoded))(*encoded)
+        c_cfg = config._to_c() if config is not None else None
+        cfg_ptr = ctypes.byref(c_cfg) if c_cfg is not None else None
+        out_ptr = ctypes.c_void_p()
+        status = self._lib.jxvgpu_model_generate_batch_json(
+            self._handle,
+            arr,
+            len(encoded),
+            int(max_batch_size),
+            cfg_ptr,
+            ctypes.byref(out_ptr),
+        )
+        _check_status(self._lib, "jxvgpu_model_generate_batch_json", status)
+        try:
+            data = ctypes.cast(out_ptr.value, ctypes.c_char_p).value
+            assert data is not None
+            return json.loads(data.decode("utf-8"))
+        finally:
+            self._lib.jxvgpu_string_free(out_ptr)
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.jxvgpu_model_destroy(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "Model":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class Device:
     def __init__(
         self,
@@ -322,6 +572,14 @@ class Device:
         status = self._lib.jxvgpu_queue_create(self._handle, ctypes.byref(q))
         _check_status(self._lib, "jxvgpu_queue_create", status)
         return CommandQueue(self._lib, q)
+
+    def load_gguf_model(self, path: str | Path, max_context_len: int = 0) -> Model:
+        m = ctypes.c_void_p()
+        status = self._lib.jxvgpu_model_load_gguf(
+            self._handle, str(path).encode("utf-8"), int(max_context_len), ctypes.byref(m)
+        )
+        _check_status(self._lib, "jxvgpu_model_load_gguf", status)
+        return Model(self._lib, m)
 
     def close(self) -> None:
         if self._handle:

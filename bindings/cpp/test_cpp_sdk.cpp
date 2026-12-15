@@ -2,11 +2,12 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 int main() {
     const auto ver = jxvgpu_sdk_version();
-    if (ver.major != 0 || ver.minor != 1) {
+    if (ver.major != 0 || ver.minor != 2) {
         std::fprintf(stderr, "FAIL: unexpected SDK version %u.%u.%u\n", ver.major, ver.minor, ver.patch);
         return 1;
     }
@@ -102,6 +103,65 @@ int main() {
     if (!caught_overflow) {
         std::fprintf(stderr, "FAIL: matmul_f32 overflow did not throw descriptive runtime_error\n");
         return 1;
+    }
+
+    // SDK ABI 0.2.0 AI model error handling + optional real GGUF inference/streaming/batch test
+    bool caught_missing_model = false;
+    try {
+        auto bad_model = device.load_gguf_model("nonexistent_jxvgpu_model_path.gguf", 128);
+        (void)bad_model;
+    } catch (const std::runtime_error&) {
+        caught_missing_model = true;
+    }
+    if (!caught_missing_model) {
+        std::fprintf(stderr, "FAIL: missing GGUF model did not throw runtime_error\n");
+        return 1;
+    }
+
+#if defined(_MSC_VER)
+    char* model_env = nullptr;
+    size_t model_env_len = 0;
+    const bool has_model = (_dupenv_s(&model_env, &model_env_len, "JXVGPU_TEST_GGUF_MODEL") == 0 && model_env != nullptr && model_env[0] != '\0');
+    const std::string model_path = has_model ? std::string(model_env) : std::string();
+    std::free(model_env);
+#else
+    const char* model_env = std::getenv("JXVGPU_TEST_GGUF_MODEL");
+    const bool has_model = (model_env != nullptr && model_env[0] != '\0');
+    const std::string model_path = has_model ? std::string(model_env) : std::string();
+#endif
+    if (has_model) {
+        auto model = device.load_gguf_model(model_path, 128);
+        const std::string minfo = model.info_json();
+        if (minfo.find("\"has_tokenizer\":true") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: model info missing tokenizer flag\n");
+            return 1;
+        }
+        auto cfg = jxvgpu::Model::default_generation_config();
+        cfg.max_new_tokens = 8;
+        cfg.temperature = 0.0f;
+        const std::string gen_json = model.generate_text_json("Once upon a time", &cfg);
+        if (gen_json.find("\"generated_text\"") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: generate_text_json missing generated_text\n");
+            return 1;
+        }
+        size_t streamed = 0;
+        const std::string stream_json = model.generate_stream_json(
+            "Once upon a time",
+            [&](uint32_t, std::string_view, size_t) -> bool {
+                ++streamed;
+                return streamed < 3; // cooperative early stop after 3 tokens
+            },
+            &cfg
+        );
+        if (streamed != 3 || stream_json.find("\"generated_text\"") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: streaming early stop produced %zu tokens\n", streamed);
+            return 1;
+        }
+        const std::string batch_json = model.generate_batch_json({"Once upon a time", "A little dog"}, 2, &cfg);
+        if (batch_json.find("\"completed_requests\":2") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: batch inference did not complete 2 requests\n");
+            return 1;
+        }
     }
 
     std::printf("PASS: cpp_sdk_tests (C++20 RAII SDK over jxvgpu_api C ABI v%u.%u.%u)\n", ver.major, ver.minor, ver.patch);
