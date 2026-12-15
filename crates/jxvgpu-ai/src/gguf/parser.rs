@@ -244,9 +244,9 @@ impl GgufFile {
                 JxError::InvalidArgument("missing required GGUF key 'general.architecture'".into())
             })?;
 
-        if arch != "llama" && arch != "jxvgpu_llama" && arch != "mistral" {
+        if arch != "llama" && arch != "jxvgpu_llama" && arch != "mistral" && arch != "qwen2" {
             return Err(JxError::Unsupported(format!(
-                "GGUF architecture '{arch}' is not supported (supported: 'llama', 'mistral', 'jxvgpu_llama')"
+                "GGUF architecture '{arch}' is not supported (supported: 'llama', 'mistral', 'qwen2', 'jxvgpu_llama')"
             )));
         }
 
@@ -373,6 +373,7 @@ impl GgufFile {
             rms_norm_eps,
             rope_theta,
             rope_dim,
+            rope_neox: arch == "qwen2",
             tied_embeddings,
             tensor_count: self.tensors.len(),
             backing_mode: self.backing_mode().to_string(),
@@ -445,6 +446,15 @@ impl GgufFile {
             check_mat_tensor(&format!("blk.{l}.attn_q.weight"), &[h, h])?;
             check_mat_tensor(&format!("blk.{l}.attn_k.weight"), &[h, kv])?;
             check_mat_tensor(&format!("blk.{l}.attn_v.weight"), &[h, kv])?;
+            if self.tensors.contains_key(&format!("blk.{l}.attn_q.bias")) {
+                check_norm_tensor(&format!("blk.{l}.attn_q.bias"), &[h])?;
+            }
+            if self.tensors.contains_key(&format!("blk.{l}.attn_k.bias")) {
+                check_norm_tensor(&format!("blk.{l}.attn_k.bias"), &[kv])?;
+            }
+            if self.tensors.contains_key(&format!("blk.{l}.attn_v.bias")) {
+                check_norm_tensor(&format!("blk.{l}.attn_v.bias"), &[kv])?;
+            }
             check_mat_tensor(&format!("blk.{l}.attn_output.weight"), &[h, h])?;
             check_norm_tensor(&format!("blk.{l}.ffn_norm.weight"), &[h])?;
             check_mat_tensor(&format!("blk.{l}.ffn_gate.weight"), &[h, inter])?;
@@ -471,6 +481,9 @@ impl GgufFile {
                 "attn_q.weight",
                 "attn_k.weight",
                 "attn_v.weight",
+                "attn_q.bias",
+                "attn_k.bias",
+                "attn_v.bias",
                 "attn_output.weight",
                 "ffn_norm.weight",
                 "ffn_gate.weight",

@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define JXVGPU_ABI_MAJOR 0u
-#define JXVGPU_ABI_MINOR 7u
+#define JXVGPU_ABI_MINOR 8u
 #define JXVGPU_ABI_PATCH 0u
 
 #define JXVGPU_RECOMMENDED_ALIGNMENT_BYTES 64u
@@ -227,6 +227,52 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_f32_avx512(
     size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_f32_neon(
     const void* w_q6k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+/* GGML Q4_K (144 bytes / 256 weights per superblock) multi-row GEMV & batched GEMM (ABI 0.8.0) */
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_f32_scalar(
+    const void* w_q4k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_f32_avx2(
+    const void* w_q4k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_f32_avx512(
+    const void* w_q4k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_f32_neon(
+    const void* w_q4k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_f32_scalar(
+    const void* w_q4k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_f32_avx2(
+    const void* w_q4k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_f32_avx512(
+    const void* w_q4k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_f32_neon(
+    const void* w_q4k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+/* GGML Q5_0 (22 bytes / 32 weights per block: f16 d + u8 qh[4] + u8 qs[16]) multi-row GEMV & batched GEMM (ABI 0.8.0) */
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_f32_scalar(
+    const void* w_q5_0, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_f32_avx2(
+    const void* w_q5_0, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_f32_avx512(
+    const void* w_q5_0, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_f32_neon(
+    const void* w_q5_0, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_f32_scalar(
+    const void* w_q5_0, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_f32_avx2(
+    const void* w_q5_0, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_f32_avx512(
+    const void* w_q5_0, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_f32_neon(
+    const void* w_q5_0, const float* x, float* out,
     size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 
 #ifdef __cplusplus

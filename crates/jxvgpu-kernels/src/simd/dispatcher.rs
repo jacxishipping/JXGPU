@@ -458,6 +458,110 @@ impl SimdDispatcher {
             ),
         }
     }
+
+    /// Dispatches multi-row GGML `Q4_K` matrix-vector multiply (144 bytes / 256 weights, ABI 0.8.0).
+    pub fn dispatch_matvec_q4_k_f32(
+        &self,
+        w_q4k_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => {
+                CppKernelBridge::matvec_q4_k_f32_avx512(w_q4k_bytes, x, out)
+            }
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matvec_q4_k_f32_avx2(w_q4k_bytes, x, out),
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_q4_k_f32_neon(w_q4k_bytes, x, out),
+            _ => CppKernelBridge::matvec_q4_k_f32_scalar(w_q4k_bytes, x, out),
+        }
+    }
+
+    /// Dispatches genuine batched GGML `Q4_K` GEMM (ABI 0.8.0).
+    pub fn dispatch_matmul_q4_k_f32(
+        &self,
+        w_q4k_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matmul_q4_k_f32_avx512(
+                w_q4k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matmul_q4_k_f32_avx2(
+                w_q4k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+            (SimdTier::Neon, _) => CppKernelBridge::matmul_q4_k_f32_neon(
+                w_q4k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+            _ => CppKernelBridge::matmul_q4_k_f32_scalar(
+                w_q4k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+        }
+    }
+
+    /// Dispatches multi-row GGML `Q5_0` matrix-vector multiply (22 bytes / 32 weights, ABI 0.8.0).
+    pub fn dispatch_matvec_q5_0_f32(
+        &self,
+        w_q5_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matvec_q5_0_f32_avx512(w_q5_bytes, x, out),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matvec_q5_0_f32_avx2(w_q5_bytes, x, out),
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_q5_0_f32_neon(w_q5_bytes, x, out),
+            _ => CppKernelBridge::matvec_q5_0_f32_scalar(w_q5_bytes, x, out),
+        }
+    }
+
+    /// Dispatches genuine batched GGML `Q5_0` GEMM (ABI 0.8.0).
+    pub fn dispatch_matmul_q5_0_f32(
+        &self,
+        w_q5_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matmul_q5_0_f32_avx512(
+                w_q5_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matmul_q5_0_f32_avx2(
+                w_q5_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+            (SimdTier::Neon, _) => CppKernelBridge::matmul_q5_0_f32_neon(
+                w_q5_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+            _ => CppKernelBridge::matmul_q5_0_f32_scalar(
+                w_q5_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

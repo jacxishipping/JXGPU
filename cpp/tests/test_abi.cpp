@@ -412,6 +412,126 @@ int main() {
         return fail("matmul_q6_k out_stride < out_rows must return INVALID_ARG");
     }
 
+    // ABI 0.8.0 Q4_K matvec & batched GEMM parity (scalar vs AVX2 vs AVX-512)
+    constexpr size_t Q4K_ROWS = 5;
+    constexpr size_t Q4K_BPR = 2;
+    std::vector<uint8_t> q4k_w(Q4K_ROWS * Q4K_BPR * 144, 0);
+    for (size_t r = 0; r < Q4K_ROWS; ++r) {
+        for (size_t blk_idx = 0; blk_idx < Q4K_BPR; ++blk_idx) {
+            uint8_t* blk = q4k_w.data() + (r * Q4K_BPR + blk_idx) * 144;
+            blk[0] = 0x00; blk[1] = 0x34; // d = 0.25
+            blk[2] = 0x00; blk[3] = 0x30; // dmin = 0.125
+            for (size_t i = 0; i < 12; ++i) blk[4 + i] = static_cast<uint8_t>((r * 23 + blk_idx * 17 + i * 11 + 5) & 0xFFu);
+            for (size_t i = 0; i < 128; ++i) blk[16 + i] = static_cast<uint8_t>((r * 13 + blk_idx * 7 + i * 5) & 0xFFu);
+        }
+    }
+    std::vector<float> q4k_x(Q4K_BPR * 256, 0.0f), q4k_ref(Q4K_ROWS, 0.0f), q4k_simd(Q4K_ROWS, 0.0f);
+    for (size_t i = 0; i < q4k_x.size(); ++i) q4k_x[i] = (static_cast<float>(i % 27) - 13.0f) * 0.05f;
+    if (jxvgpu_kernel_matvec_q4_k_f32_scalar(q4k_w.data(), q4k_x.data(), q4k_ref.data(), Q4K_ROWS, Q4K_BPR) != JXVGPU_STATUS_OK) {
+        return fail("matvec_q4_k scalar failed");
+    }
+    if (cpu.avx2_fma && cpu.f16c) {
+        if (jxvgpu_kernel_matvec_q4_k_f32_avx2(q4k_w.data(), q4k_x.data(), q4k_simd.data(), Q4K_ROWS, Q4K_BPR) != JXVGPU_STATUS_OK) {
+            return fail("matvec_q4_k avx2 failed");
+        }
+        for (size_t r = 0; r < Q4K_ROWS; ++r) {
+            if (std::fabs(q4k_ref[r] - q4k_simd[r]) > 2e-3f) return fail("matvec_q4_k avx2 mismatch");
+        }
+    }
+    if (cpu.avx512f && cpu.f16c) {
+        if (jxvgpu_kernel_matvec_q4_k_f32_avx512(q4k_w.data(), q4k_x.data(), q4k_simd.data(), Q4K_ROWS, Q4K_BPR) != JXVGPU_STATUS_OK) {
+            return fail("matvec_q4_k avx512 failed");
+        }
+        for (size_t r = 0; r < Q4K_ROWS; ++r) {
+            if (std::fabs(q4k_ref[r] - q4k_simd[r]) > 2e-3f) return fail("matvec_q4_k avx512 mismatch");
+        }
+    }
+    for (size_t seq : test_seqs) {
+        std::vector<float> bx(seq * Q4K_BPR * 256, 0.0f);
+        for (size_t i = 0; i < bx.size(); ++i) bx[i] = (static_cast<float>(i % 31) - 15.0f) * 0.03f;
+        std::vector<float> bo_ref(seq * Q4K_ROWS, 0.0f), bo_simd(seq * Q4K_ROWS, 0.0f);
+        if (jxvgpu_kernel_matmul_q4_k_f32_scalar(q4k_w.data(), bx.data(), bo_ref.data(), seq, Q4K_ROWS, Q4K_BPR, Q4K_ROWS) != JXVGPU_STATUS_OK) {
+            return fail("matmul_q4_k scalar failed");
+        }
+        if (cpu.avx2_fma && cpu.f16c) {
+            if (jxvgpu_kernel_matmul_q4_k_f32_avx2(q4k_w.data(), bx.data(), bo_simd.data(), seq, Q4K_ROWS, Q4K_BPR, Q4K_ROWS) != JXVGPU_STATUS_OK) {
+                return fail("matmul_q4_k avx2 failed");
+            }
+            for (size_t i = 0; i < bo_ref.size(); ++i) {
+                if (std::fabs(bo_ref[i] - bo_simd[i]) > 2e-3f) return fail("matmul_q4_k avx2 mismatch");
+            }
+        }
+        if (cpu.avx512f && cpu.f16c) {
+            if (jxvgpu_kernel_matmul_q4_k_f32_avx512(q4k_w.data(), bx.data(), bo_simd.data(), seq, Q4K_ROWS, Q4K_BPR, Q4K_ROWS) != JXVGPU_STATUS_OK) {
+                return fail("matmul_q4_k avx512 failed");
+            }
+            for (size_t i = 0; i < bo_ref.size(); ++i) {
+                if (std::fabs(bo_ref[i] - bo_simd[i]) > 2e-3f) return fail("matmul_q4_k avx512 mismatch");
+            }
+        }
+    }
+
+    // ABI 0.8.0 Q5_0 matvec & batched GEMM parity (scalar vs AVX2 vs AVX-512)
+    constexpr size_t Q5_ROWS = 7;
+    constexpr size_t Q5_BPR = 3;
+    std::vector<uint8_t> q5_w(Q5_ROWS * Q5_BPR * 22, 0);
+    for (size_t r = 0; r < Q5_ROWS; ++r) {
+        for (size_t blk_idx = 0; blk_idx < Q5_BPR; ++blk_idx) {
+            uint8_t* blk = q5_w.data() + (r * Q5_BPR + blk_idx) * 22;
+            blk[0] = 0x00; blk[1] = 0x38; // d = 0.5
+            blk[2] = static_cast<uint8_t>((r * 37 + blk_idx * 19 + 0xA5u) & 0xFFu);
+            blk[3] = static_cast<uint8_t>((r * 29 + blk_idx * 13 + 0x5Au) & 0xFFu);
+            blk[4] = static_cast<uint8_t>((r * 17 + blk_idx * 11 + 0x3Cu) & 0xFFu);
+            blk[5] = static_cast<uint8_t>((r * 43 + blk_idx * 23 + 0xC3u) & 0xFFu);
+            for (size_t i = 0; i < 16; ++i) blk[6 + i] = static_cast<uint8_t>((r * 11 + blk_idx * 7 + i * 3) & 0xFFu);
+        }
+    }
+    std::vector<float> q5_x(Q5_BPR * 32, 0.0f), q5_ref(Q5_ROWS, 0.0f), q5_simd(Q5_ROWS, 0.0f);
+    for (size_t i = 0; i < q5_x.size(); ++i) q5_x[i] = (static_cast<float>(i % 21) - 10.0f) * 0.08f;
+    if (jxvgpu_kernel_matvec_q5_0_f32_scalar(q5_w.data(), q5_x.data(), q5_ref.data(), Q5_ROWS, Q5_BPR) != JXVGPU_STATUS_OK) {
+        return fail("matvec_q5_0 scalar failed");
+    }
+    if (cpu.avx2_fma && cpu.f16c) {
+        if (jxvgpu_kernel_matvec_q5_0_f32_avx2(q5_w.data(), q5_x.data(), q5_simd.data(), Q5_ROWS, Q5_BPR) != JXVGPU_STATUS_OK) {
+            return fail("matvec_q5_0 avx2 failed");
+        }
+        for (size_t r = 0; r < Q5_ROWS; ++r) {
+            if (std::fabs(q5_ref[r] - q5_simd[r]) > 1e-3f) return fail("matvec_q5_0 avx2 mismatch");
+        }
+    }
+    if (cpu.avx512f && cpu.f16c) {
+        if (jxvgpu_kernel_matvec_q5_0_f32_avx512(q5_w.data(), q5_x.data(), q5_simd.data(), Q5_ROWS, Q5_BPR) != JXVGPU_STATUS_OK) {
+            return fail("matvec_q5_0 avx512 failed");
+        }
+        for (size_t r = 0; r < Q5_ROWS; ++r) {
+            if (std::fabs(q5_ref[r] - q5_simd[r]) > 1e-3f) return fail("matvec_q5_0 avx512 mismatch");
+        }
+    }
+    for (size_t seq : test_seqs) {
+        std::vector<float> bx(seq * Q5_BPR * 32, 0.0f);
+        for (size_t i = 0; i < bx.size(); ++i) bx[i] = (static_cast<float>(i % 19) - 9.0f) * 0.07f;
+        std::vector<float> bo_ref(seq * Q5_ROWS, 0.0f), bo_simd(seq * Q5_ROWS, 0.0f);
+        if (jxvgpu_kernel_matmul_q5_0_f32_scalar(q5_w.data(), bx.data(), bo_ref.data(), seq, Q5_ROWS, Q5_BPR, Q5_ROWS) != JXVGPU_STATUS_OK) {
+            return fail("matmul_q5_0 scalar failed");
+        }
+        if (cpu.avx2_fma && cpu.f16c) {
+            if (jxvgpu_kernel_matmul_q5_0_f32_avx2(q5_w.data(), bx.data(), bo_simd.data(), seq, Q5_ROWS, Q5_BPR, Q5_ROWS) != JXVGPU_STATUS_OK) {
+                return fail("matmul_q5_0 avx2 failed");
+            }
+            for (size_t i = 0; i < bo_ref.size(); ++i) {
+                if (std::fabs(bo_ref[i] - bo_simd[i]) > 1e-3f) return fail("matmul_q5_0 avx2 mismatch");
+            }
+        }
+        if (cpu.avx512f && cpu.f16c) {
+            if (jxvgpu_kernel_matmul_q5_0_f32_avx512(q5_w.data(), bx.data(), bo_simd.data(), seq, Q5_ROWS, Q5_BPR, Q5_ROWS) != JXVGPU_STATUS_OK) {
+                return fail("matmul_q5_0 avx512 failed");
+            }
+            for (size_t i = 0; i < bo_ref.size(); ++i) {
+                if (std::fabs(bo_ref[i] - bo_simd[i]) > 1e-3f) return fail("matmul_q5_0 avx512 mismatch");
+            }
+        }
+    }
+
     std::printf(
         "PASS: jxvgpu_abi_tests (ABI %u.%u.%u, compiler=%s, std=%s, profile=%s, avx2=%d, f16c=%d, avx512=%d)\n",
         info.abi_major,

@@ -9,6 +9,7 @@ use crate::model_memory::{ModelMemoryManager, TrackedKvBuffer};
 pub struct RopeTable {
     max_seq_len: usize,
     rope_dim: usize,
+    neox_style: bool,
     cos: Vec<f32>,
     sin: Vec<f32>,
 }
@@ -66,9 +67,17 @@ impl RopeTable {
         Ok(Self {
             max_seq_len,
             rope_dim,
+            neox_style: false,
             cos,
             sin,
         })
+    }
+
+    /// Configures NeoX half-split RoPE pairing `(i, i + rope_dim/2)` (used by Qwen2/Qwen2.5)
+    /// vs LLaMA interleaved pairing `(2*i, 2*i + 1)`.
+    pub fn with_neox_style(mut self, neox: bool) -> Self {
+        self.neox_style = neox;
+        self
     }
 
     /// Applies RoPE in-place to `tensor` of shape `[seq_len, num_heads, head_dim]` using precomputed tables.
@@ -104,15 +113,28 @@ impl RopeTable {
             let sin_row = &self.sin[table_row..table_row + half];
             for h in 0..num_heads {
                 let base = (s * num_heads + h) * head_dim;
-                for pair in 0..half {
-                    let cos_a = cos_row[pair];
-                    let sin_a = sin_row[pair];
-                    let idx0 = base + 2 * pair;
-                    let idx1 = idx0 + 1;
-                    let x0 = tensor[idx0];
-                    let x1 = tensor[idx1];
-                    tensor[idx0] = x0 * cos_a - x1 * sin_a;
-                    tensor[idx1] = x0 * sin_a + x1 * cos_a;
+                if self.neox_style {
+                    for pair in 0..half {
+                        let cos_a = cos_row[pair];
+                        let sin_a = sin_row[pair];
+                        let idx0 = base + pair;
+                        let idx1 = base + pair + half;
+                        let x0 = tensor[idx0];
+                        let x1 = tensor[idx1];
+                        tensor[idx0] = x0 * cos_a - x1 * sin_a;
+                        tensor[idx1] = x0 * sin_a + x1 * cos_a;
+                    }
+                } else {
+                    for pair in 0..half {
+                        let cos_a = cos_row[pair];
+                        let sin_a = sin_row[pair];
+                        let idx0 = base + 2 * pair;
+                        let idx1 = idx0 + 1;
+                        let x0 = tensor[idx0];
+                        let x1 = tensor[idx1];
+                        tensor[idx0] = x0 * cos_a - x1 * sin_a;
+                        tensor[idx1] = x0 * sin_a + x1 * cos_a;
+                    }
                 }
             }
         }

@@ -108,6 +108,9 @@ pub struct TransformerLayerWeights {
     pub wq: QuantizedWeightMatrix,
     pub wk: QuantizedWeightMatrix,
     pub wv: QuantizedWeightMatrix,
+    pub bq: Option<Vec<f32>>,
+    pub bk: Option<Vec<f32>>,
+    pub bv: Option<Vec<f32>>,
     pub wo: QuantizedWeightMatrix,
     pub ffn_norm: Vec<f32>,
     pub w_gate: QuantizedWeightMatrix,
@@ -226,18 +229,27 @@ impl TransformerModel {
             QuantizedWeightMatrix::from_gguf_region(out_f, in_f, fmt, region, Some(guard))
         };
 
-        let load_norm = |name: &str| -> JxResult<Vec<f32>> {
+        let load_vec = |name: &str, len: usize| -> JxResult<Vec<f32>> {
             let (info, raw) = gguf.tensor_bytes(name)?;
             let fmt = WeightFormat::from_ggml_type(info.ggml_type);
-            let mut out = vec![0.0f32; h];
+            let mut out = vec![0.0f32; len];
             dequantize_row_bytes(fmt, raw, &mut out);
             Ok(out)
+        };
+        let load_norm = |name: &str| -> JxResult<Vec<f32>> { load_vec(name, h) };
+        let load_opt_bias = |name: &str, len: usize| -> JxResult<Option<Vec<f32>>> {
+            if gguf.tensors.contains_key(name) {
+                Ok(Some(load_vec(name, len)?))
+            } else {
+                Ok(None)
+            }
         };
 
         let token_embeddings = load_mat("token_embd.weight", vocab, h)?;
 
         let mut layers = Vec::with_capacity(config.num_layers);
         let mut primary_weight_format = token_embeddings.format();
+        let mut extra_bias_bytes = 0usize;
         for l in 0..config.num_layers {
             let wq = load_mat(&format!("blk.{l}.attn_q.weight"), h, h)?;
             if l == 0 {
@@ -245,6 +257,12 @@ impl TransformerModel {
             }
             let wk = load_mat(&format!("blk.{l}.attn_k.weight"), kv, h)?;
             let wv = load_mat(&format!("blk.{l}.attn_v.weight"), kv, h)?;
+            let bq = load_opt_bias(&format!("blk.{l}.attn_q.bias"), h)?;
+            let bk = load_opt_bias(&format!("blk.{l}.attn_k.bias"), kv)?;
+            let bv = load_opt_bias(&format!("blk.{l}.attn_v.bias"), kv)?;
+            extra_bias_bytes += bq.as_ref().map_or(0, |v| v.len() * 4)
+                + bk.as_ref().map_or(0, |v| v.len() * 4)
+                + bv.as_ref().map_or(0, |v| v.len() * 4);
             let wo = load_mat(&format!("blk.{l}.attn_output.weight"), h, h)?;
             let w_gate = load_mat(&format!("blk.{l}.ffn_gate.weight"), inter, h)?;
             let w_up = load_mat(&format!("blk.{l}.ffn_up.weight"), inter, h)?;
@@ -255,6 +273,9 @@ impl TransformerModel {
                 wq,
                 wk,
                 wv,
+                bq,
+                bk,
+                bv,
                 wo,
                 ffn_norm: load_norm(&format!("blk.{l}.ffn_norm.weight"))?,
                 w_gate,
@@ -270,7 +291,7 @@ impl TransformerModel {
             load_mat("output.weight", vocab, h)?
         };
 
-        let norm_bytes = (config.num_layers * 2 + 1) * h * 4;
+        let norm_bytes = (config.num_layers * 2 + 1) * h * 4 + extra_bias_bytes;
         let norm_guard = memory_mgr.track_weight_region(norm_bytes, norm_bytes)?;
         let rope_freqs: Option<Vec<f32>> = if gguf.tensors.contains_key("rope_freqs.weight") {
             let (info, raw) = gguf.tensor_bytes("rope_freqs.weight")?;
@@ -286,7 +307,8 @@ impl TransformerModel {
             spec.rope_dim,
             config.rope_theta,
             rope_freqs.as_deref(),
-        )?;
+        )?
+        .with_neox_style(spec.rope_neox);
         let tokenizer = GgufTokenizer::from_gguf(gguf).ok();
 
         Ok(Self {
@@ -356,6 +378,9 @@ impl TransformerModel {
                 wq: build_tracked(h, h, l * 10 + 2, weight_format)?,
                 wk: build_tracked(kv, h, l * 10 + 3, weight_format)?,
                 wv: build_tracked(kv, h, l * 10 + 4, weight_format)?,
+                bq: None,
+                bk: None,
+                bv: None,
                 wo: build_tracked(h, h, l * 10 + 5, weight_format)?,
                 ffn_norm: vec![1.0f32; h],
                 w_gate: build_tracked(inter, h, l * 10 + 6, weight_format)?,
@@ -504,6 +529,30 @@ impl TransformerModel {
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
+            if let Some(bq) = &layer.bq {
+                for s in 0..seq_len {
+                    let row = &mut scratch.q[s * h..(s + 1) * h];
+                    for (dst, &b) in row.iter_mut().zip(bq.iter()) {
+                        *dst += b;
+                    }
+                }
+            }
+            if let Some(bk) = &layer.bk {
+                for s in 0..seq_len {
+                    let row = &mut scratch.k[s * kv_dim..(s + 1) * kv_dim];
+                    for (dst, &b) in row.iter_mut().zip(bk.iter()) {
+                        *dst += b;
+                    }
+                }
+            }
+            if let Some(bv) = &layer.bv {
+                for s in 0..seq_len {
+                    let row = &mut scratch.v[s * kv_dim..(s + 1) * kv_dim];
+                    for (dst, &b) in row.iter_mut().zip(bv.iter()) {
+                        *dst += b;
+                    }
+                }
+            }
 
             // Precomputed Rotary Position Embeddings on Q and K
             self.rope_table.apply_inplace_f32(
@@ -704,6 +753,30 @@ impl TransformerModel {
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
+            if let Some(bq) = &layer.bq {
+                for b in 0..bsz {
+                    let row = &mut scratch.q[b * h..(b + 1) * h];
+                    for (dst, &bias) in row.iter_mut().zip(bq.iter()) {
+                        *dst += bias;
+                    }
+                }
+            }
+            if let Some(bk) = &layer.bk {
+                for b in 0..bsz {
+                    let row = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
+                    for (dst, &bias) in row.iter_mut().zip(bk.iter()) {
+                        *dst += bias;
+                    }
+                }
+            }
+            if let Some(bv) = &layer.bv {
+                for b in 0..bsz {
+                    let row = &mut scratch.v[b * kv_dim..(b + 1) * kv_dim];
+                    for (dst, &bias) in row.iter_mut().zip(bv.iter()) {
+                        *dst += bias;
+                    }
+                }
+            }
 
             // Independent per-sequence RoPE, isolated KV-cache write, and causal GQA
             for (b, (&pos, kv_cache)) in positions.iter().zip(kv_caches.iter_mut()).enumerate() {

@@ -14,7 +14,9 @@ pub enum GgmlType {
     F16 = 1,
     Q4_0 = 2,
     Q4_1 = 3,
+    Q5_0 = 6,
     Q8_0 = 8,
+    Q4K = 12,
     Q6K = 14,
     BF16 = 30,
 }
@@ -26,11 +28,13 @@ impl GgmlType {
             1 => Ok(GgmlType::F16),
             2 => Ok(GgmlType::Q4_0),
             3 => Ok(GgmlType::Q4_1),
+            6 => Ok(GgmlType::Q5_0),
             8 => Ok(GgmlType::Q8_0),
+            12 => Ok(GgmlType::Q4K),
             14 => Ok(GgmlType::Q6K),
             30 => Ok(GgmlType::BF16),
             other => Err(JxError::Unsupported(format!(
-                "GGML tensor type id {other} is not yet validated in JX-VGPU (supported: F32=0, F16=1, Q4_0=2, Q4_1=3, Q8_0=8, Q6_K=14, BF16=30)"
+                "GGML tensor type id {other} is not yet validated in JX-VGPU (supported: F32=0, F16=1, Q4_0=2, Q4_1=3, Q5_0=6, Q8_0=8, Q4_K=12, Q6_K=14, BF16=30)"
             ))),
         }
     }
@@ -38,8 +42,8 @@ impl GgmlType {
     pub fn block_elements(self) -> usize {
         match self {
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => 1,
-            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q8_0 => 32,
-            GgmlType::Q6K => 256,
+            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q8_0 => 32,
+            GgmlType::Q4K | GgmlType::Q6K => 256,
         }
     }
 
@@ -49,7 +53,9 @@ impl GgmlType {
             GgmlType::F16 | GgmlType::BF16 => 2,
             GgmlType::Q4_0 => 18, // 2B f16 scale + 16B nibbles
             GgmlType::Q4_1 => 20, // 2B f16 scale + 2B f16 min + 16B nibbles
+            GgmlType::Q5_0 => 22, // 2B f16 scale + 4B qh + 16B nibbles
             GgmlType::Q8_0 => 34, // 2B f16 scale + 32B int8
+            GgmlType::Q4K => 144, // 2B d + 2B dmin + 12B scales + 128B qs
             GgmlType::Q6K => 210, // 128B ql + 64B qh + 16B scales + 2B f16 d
         }
     }
@@ -165,6 +171,7 @@ pub struct ValidatedModelSpec {
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub rope_dim: usize,
+    pub rope_neox: bool,
     pub tied_embeddings: bool,
     pub tensor_count: usize,
     pub backing_mode: String,

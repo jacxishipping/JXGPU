@@ -57,6 +57,7 @@ pub struct GgufTokenizer {
     add_bos_token: bool,
     add_space_prefix: bool,
     use_llama3_pre: bool,
+    bpe_max_digits: usize,
     byte_tokens: [Option<u32>; 256],
 }
 
@@ -163,6 +164,7 @@ impl GgufTokenizer {
             .and_then(GgufMetadataValue::as_str)
             .unwrap_or("");
         let use_llama3_pre = matches!(pre_name, "llama-bpe" | "llama3" | "llama-v3" | "qwen2");
+        let bpe_max_digits = if pre_name == "qwen2" { 1 } else { 3 };
 
         let add_bos_token = gguf
             .metadata
@@ -216,6 +218,7 @@ impl GgufTokenizer {
             add_bos_token,
             add_space_prefix,
             use_llama3_pre,
+            bpe_max_digits,
             byte_tokens,
         })
     }
@@ -487,7 +490,7 @@ impl GgufTokenizer {
         // Split using model-family-specific BPE pre-tokenization (Llama-3 / cl100k_base vs GPT-2)
         // so contractions, 3-digit numbers, punctuation, and whitespace match reference tokenizers.
         let chunks = if self.use_llama3_pre {
-            split_llama3_bpe_chunks(text)
+            split_llama3_bpe_chunks(text, self.bpe_max_digits)
         } else {
             split_bpe_chunks(text)
         };
@@ -622,7 +625,7 @@ fn split_bpe_chunks(text: &str) -> Vec<&str> {
 
 /// Exact zero-dependency implementation of the Llama-3 / tiktoken `cl100k_base` BPE pre-tokenizer:
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-fn split_llama3_bpe_chunks(text: &str) -> Vec<&str> {
+fn split_llama3_bpe_chunks(text: &str, max_digits: usize) -> Vec<&str> {
     let mut chunks = Vec::new();
     let mut i = 0usize;
     let len = text.len();
@@ -693,11 +696,11 @@ fn split_llama3_bpe_chunks(text: &str) -> Vec<&str> {
             }
         }
 
-        // 3. \p{N}{1,3}
+        // 3. \p{N}{1,max_digits} (3 for Llama-3, 1 for Qwen2)
         if ch0.is_numeric() {
             let mut end = next0;
             let mut digits = 1usize;
-            while digits < 3 {
+            while digits < max_digits {
                 if let Some((c, n)) = peek_char(end) {
                     if c.is_numeric() {
                         end = n;
@@ -1008,15 +1011,19 @@ mod tests {
 
         // Verify Llama-3 / cl100k_base BPE pre-tokenizer rules (contractions, 3-digit numbers, whitespace)
         assert_eq!(
-            split_llama3_bpe_chunks("Hello, world! 2026 is great."),
+            split_llama3_bpe_chunks("Hello, world! 2026 is great.", 3),
             vec!["Hello", ",", " world", "!", " ", "202", "6", " is", " great", "."]
         );
         assert_eq!(
-            split_llama3_bpe_chunks("She didn't know why it wasn't working."),
+            split_llama3_bpe_chunks("Hello, world! 2026 is great.", 1),
+            vec!["Hello", ",", " world", "!", " ", "2", "0", "2", "6", " is", " great", "."]
+        );
+        assert_eq!(
+            split_llama3_bpe_chunks("She didn't know why it wasn't working.", 3),
             vec!["She", " didn", "'t", " know", " why", " it", " wasn", "'t", " working", "."]
         );
         assert_eq!(
-            split_llama3_bpe_chunks("They'll say we've done 123456 tests."),
+            split_llama3_bpe_chunks("They'll say we've done 123456 tests.", 3),
             vec!["They", "'ll", " say", " we", "'ve", " done", " ", "123", "456", " tests", "."]
         );
     }

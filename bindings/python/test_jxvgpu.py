@@ -82,27 +82,28 @@ def main() -> None:
         # Optional real pretrained GGUF inference, streaming, early-break cancel & batch test
         model_path = os.environ.get("JXVGPU_TEST_GGUF_MODEL")
         if model_path:
-            with dev.load_gguf_model(model_path, max_context_len=128) as model:
-                minfo = model.info()
-                assert minfo["has_tokenizer"] is True
-                cfg = jxvgpu.GenerationConfig(max_new_tokens=8, temperature=0.0)
-                single = model.generate("Once upon a time", config=cfg)
-                assert len(single["raw"]["generated_tokens"]) > 0
+            with jxvgpu.Device(max_threads=2, memory_budget_bytes=0) as ai_dev:
+                with ai_dev.load_gguf_model(model_path, max_context_len=128) as model:
+                    minfo = model.info()
+                    assert minfo["has_tokenizer"] is True
+                    cfg = jxvgpu.GenerationConfig(max_new_tokens=8, temperature=0.0)
+                    single = model.generate("Once upon a time", config=cfg)
+                    assert len(single["raw"]["generated_tokens"]) > 0
 
-                # Streaming generator + early-break cooperative cancellation
-                streamed = []
-                for tok in model.iter_stream("Once upon a time", config=cfg):
-                    streamed.append(tok)
-                    if len(streamed) >= 3:
-                        break
-                assert len(streamed) == 3
+                    # Streaming generator + early-break cooperative cancellation
+                    streamed = []
+                    for tok in model.iter_stream("Once upon a time", config=cfg):
+                        streamed.append(tok)
+                        if len(streamed) >= 3:
+                            break
+                    assert len(streamed) == 3
 
-                # Genuine continuous batched inference
-                batch = model.generate_batch(
-                    ["Once upon a time", "A little dog"], max_batch_size=2, config=cfg
-                )
-                assert batch["metrics"]["completed_requests"] == 2
-                assert batch["items"][0]["generated_text"] == single["generated_text"]
+                    # Genuine continuous batched inference
+                    batch = model.generate_batch(
+                        ["Once upon a time", "A little dog"], max_batch_size=2, config=cfg
+                    )
+                    assert batch["metrics"]["completed_requests"] == 2
+                    assert batch["items"][0]["generated_text"] == single["generated_text"]
 
     print(
         "PASS: python_sdk_tests (C ABI v0.2.0, vec_add + vec_mul + relu + dot + matmul + AI SDK verified)"

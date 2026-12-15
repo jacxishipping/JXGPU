@@ -1318,4 +1318,366 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_f32_avx2(
 #endif
 }
 
+#if JXVGPU_HAS_X86_AVX2_TU
+namespace {
+#pragma pack(push, 1)
+struct RawBlockQ4_K {
+    uint16_t d_f16;
+    uint16_t dmin_f16;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+
+struct RawBlockQ5_0 {
+    uint16_t d_f16;
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
+#pragma pack(pop)
+static_assert(sizeof(RawBlockQ4_K) == 144, "RawBlockQ4_K must be 144 bytes");
+static_assert(sizeof(RawBlockQ5_0) == 22, "RawBlockQ5_0 must be 22 bytes");
+
+inline void get_scale_min_k4_avx2(size_t j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+inline __m256 unpack_q5_8_avx2(__m128i lo8_u8, uint32_t qh_byte, __m256 vd) noexcept {
+    const __m256i bit_masks = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i hi_flag = _mm256_cmpeq_epi32(
+        _mm256_and_si256(_mm256_set1_epi32(static_cast<int>(qh_byte & 0xFFu)), bit_masks),
+        bit_masks);
+    const __m256i q = _mm256_sub_epi32(
+        _mm256_or_si256(_mm256_cvtepu8_epi32(lo8_u8), _mm256_and_si256(hi_flag, _mm256_set1_epi32(16))),
+        _mm256_set1_epi32(16));
+    return _mm256_mul_ps(_mm256_cvtepi32_ps(q), vd);
+}
+} // namespace
+#endif
+
+/* 2-row unrolled AVX2+FMA+F16C Q4_K GEMV (ABI 0.8.0). */
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_f32_avx2(
+    const void* w_q4k,
+    const float* x,
+    float* out,
+    size_t out_rows,
+    size_t blocks_per_row
+) {
+#if JXVGPU_HAS_X86_AVX2_TU
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_q4k, x, out, out_rows, blocks_per_row, sizeof(RawBlockQ4_K), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) {
+        return chk;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ4_K*>(w_q4k);
+        const __m128i mask_lo = _mm_set1_epi8(0x0F);
+
+        auto accum_block = [&](const RawBlockQ4_K& blk, const float* xb, __m256& acc) {
+            const float d = f16_to_f32_f16c(blk.d_f16);
+            const float dmin = f16_to_f32_f16c(blk.dmin_f16);
+            for (size_t c = 0; c < 4; ++c) {
+                uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+                get_scale_min_k4_avx2(2 * c + 0, blk.scales, sc1, m1);
+                get_scale_min_k4_avx2(2 * c + 1, blk.scales, sc2, m2);
+                const __m256 vd1 = _mm256_set1_ps(d * static_cast<float>(sc1));
+                const __m256 vm1 = _mm256_set1_ps(dmin * static_cast<float>(m1));
+                const __m256 vd2 = _mm256_set1_ps(d * static_cast<float>(sc2));
+                const __m256 vm2 = _mm256_set1_ps(dmin * static_cast<float>(m2));
+                const uint8_t* qp = blk.qs + c * 32;
+                const float* xc = xb + c * 64;
+
+                const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
+                const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp + 16));
+                const __m128i lo0 = _mm_and_si128(p0, mask_lo);
+                const __m128i lo1 = _mm_and_si128(p1, mask_lo);
+                const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(p0, 4), mask_lo);
+                const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(p1, 4), mask_lo);
+
+                const __m256 x0 = _mm256_loadu_ps(xc);
+                const __m256 x1 = _mm256_loadu_ps(xc + 8);
+                const __m256 x2 = _mm256_loadu_ps(xc + 16);
+                const __m256 x3 = _mm256_loadu_ps(xc + 24);
+                const __m256 xs_lo = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
+                __m256 t_lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo0)), x0);
+                t_lo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo0, 8))), x1, t_lo);
+                t_lo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo1)), x2, t_lo);
+                t_lo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo1, 8))), x3, t_lo);
+                acc = _mm256_fmadd_ps(t_lo, vd1, _mm256_fnmadd_ps(xs_lo, vm1, acc));
+
+                const __m256 x4 = _mm256_loadu_ps(xc + 32);
+                const __m256 x5 = _mm256_loadu_ps(xc + 40);
+                const __m256 x6 = _mm256_loadu_ps(xc + 48);
+                const __m256 x7 = _mm256_loadu_ps(xc + 56);
+                const __m256 xs_hi = _mm256_add_ps(_mm256_add_ps(x4, x5), _mm256_add_ps(x6, x7));
+                __m256 t_hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi0)), x4);
+                t_hi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi0, 8))), x5, t_hi);
+                t_hi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi1)), x6, t_hi);
+                t_hi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi1, 8))), x7, t_hi);
+                acc = _mm256_fmadd_ps(t_hi, vd2, _mm256_fnmadd_ps(xs_hi, vm2, acc));
+            }
+        };
+
+        size_t r = 0;
+        for (; r + 2 <= out_rows; r += 2) {
+            const RawBlockQ4_K* r0 = base + (r + 0) * blocks_per_row;
+            const RawBlockQ4_K* r1 = base + (r + 1) * blocks_per_row;
+            __m256 acc0 = _mm256_setzero_ps();
+            __m256 acc1 = _mm256_setzero_ps();
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+                if (b + 1 < blocks_per_row) {
+                    _mm_prefetch(reinterpret_cast<const char*>(r0 + b + 1), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(r1 + b + 1), _MM_HINT_T0);
+                }
+                const float* xb = x + b * 256;
+                accum_block(r0[b], xb, acc0);
+                accum_block(r1[b], xb, acc1);
+            }
+            out[r + 0] = hsum256_ps(acc0);
+            out[r + 1] = hsum256_ps(acc1);
+        }
+        for (; r < out_rows; ++r) {
+            const RawBlockQ4_K* r0 = base + r * blocks_per_row;
+            __m256 acc0 = _mm256_setzero_ps();
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+                accum_block(r0[b], x + b * 256, acc0);
+            }
+            out[r] = hsum256_ps(acc0);
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q4k; (void)x; (void)out; (void)out_rows; (void)blocks_per_row;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+/* Genuine batched AVX2+FMA+F16C Q4_K GEMM (ABI 0.8.0). */
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_f32_avx2(
+    const void* w_q4k,
+    const float* x,
+    float* out,
+    size_t seq_len,
+    size_t out_rows,
+    size_t blocks_per_row,
+    size_t out_stride
+) {
+#if JXVGPU_HAS_X86_AVX2_TU
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ4_K)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row * 256, sizeof(float)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q4k == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ4_K*>(w_q4k);
+        const size_t in_cols = blocks_per_row * 256;
+        const __m128i mask_lo = _mm_set1_epi8(0x0F);
+
+        for (size_t s = 0; s < seq_len; s += 4) {
+            const size_t bs = std::min<size_t>(4, seq_len - s);
+            const float* xs[4];
+            for (size_t j = 0; j < 4; ++j) xs[j] = (j < bs) ? (x + (s + j) * in_cols) : (x + s * in_cols);
+
+            for (size_t r = 0; r < out_rows; ++r) {
+                const RawBlockQ4_K* row = base + r * blocks_per_row;
+                __m256 acc[4];
+                for (size_t j = 0; j < bs; ++j) acc[j] = _mm256_setzero_ps();
+
+                for (size_t b = 0; b < blocks_per_row; ++b) {
+                    if (b + 1 < blocks_per_row) {
+                        _mm_prefetch(reinterpret_cast<const char*>(row + b + 1), _MM_HINT_T0);
+                    }
+                    const RawBlockQ4_K& blk = row[b];
+                    const float d = f16_to_f32_f16c(blk.d_f16);
+                    const float dmin = f16_to_f32_f16c(blk.dmin_f16);
+                    for (size_t c = 0; c < 4; ++c) {
+                        uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+                        get_scale_min_k4_avx2(2 * c + 0, blk.scales, sc1, m1);
+                        get_scale_min_k4_avx2(2 * c + 1, blk.scales, sc2, m2);
+                        const __m256 vd1 = _mm256_set1_ps(d * static_cast<float>(sc1));
+                        const __m256 vm1 = _mm256_set1_ps(dmin * static_cast<float>(m1));
+                        const __m256 vd2 = _mm256_set1_ps(d * static_cast<float>(sc2));
+                        const __m256 vm2 = _mm256_set1_ps(dmin * static_cast<float>(m2));
+                        const uint8_t* qp = blk.qs + c * 32;
+                        const size_t off = b * 256 + c * 64;
+
+                        const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
+                        const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp + 16));
+                        const __m128i lo0 = _mm_and_si128(p0, mask_lo);
+                        const __m128i lo1 = _mm_and_si128(p1, mask_lo);
+                        const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(p0, 4), mask_lo);
+                        const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(p1, 4), mask_lo);
+
+                        const __m256 w0 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo0)), vd1, vm1);
+                        const __m256 w1 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo0, 8))), vd1, vm1);
+                        const __m256 w2 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo1)), vd1, vm1);
+                        const __m256 w3 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo1, 8))), vd1, vm1);
+                        const __m256 w4 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi0)), vd2, vm2);
+                        const __m256 w5 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi0, 8))), vd2, vm2);
+                        const __m256 w6 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi1)), vd2, vm2);
+                        const __m256 w7 = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi1, 8))), vd2, vm2);
+
+                        for (size_t j = 0; j < bs; ++j) {
+                            const float* xp = xs[j] + off;
+                            acc[j] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp + 0), acc[j]);
+                            acc[j] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp + 8), acc[j]);
+                            acc[j] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xp + 16), acc[j]);
+                            acc[j] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xp + 24), acc[j]);
+                            acc[j] = _mm256_fmadd_ps(w4, _mm256_loadu_ps(xp + 32), acc[j]);
+                            acc[j] = _mm256_fmadd_ps(w5, _mm256_loadu_ps(xp + 40), acc[j]);
+                            acc[j] = _mm256_fmadd_ps(w6, _mm256_loadu_ps(xp + 48), acc[j]);
+                            acc[j] = _mm256_fmadd_ps(w7, _mm256_loadu_ps(xp + 56), acc[j]);
+                        }
+                    }
+                }
+                for (size_t j = 0; j < bs; ++j) {
+                    out[(s + j) * out_stride + r] = hsum256_ps(acc[j]);
+                }
+            }
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q4k; (void)x; (void)out; (void)seq_len; (void)out_rows; (void)blocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+/* 2-row unrolled AVX2+FMA+F16C Q5_0 GEMV (ABI 0.8.0). */
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_f32_avx2(
+    const void* w_q5_0,
+    const float* x,
+    float* out,
+    size_t out_rows,
+    size_t blocks_per_row
+) {
+#if JXVGPU_HAS_X86_AVX2_TU
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_q5_0, x, out, out_rows, blocks_per_row, sizeof(RawBlockQ5_0), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) {
+        return chk;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ5_0*>(w_q5_0);
+        const __m128i mask_lo = _mm_set1_epi8(0x0F);
+
+        for (size_t r = 0; r < out_rows; ++r) {
+            const RawBlockQ5_0* row = base + r * blocks_per_row;
+            __m256 acc = _mm256_setzero_ps();
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+                if (b + 4 < blocks_per_row) {
+                    _mm_prefetch(reinterpret_cast<const char*>(row + b + 4), _MM_HINT_T0);
+                }
+                const __m256 vd = _mm256_set1_ps(f16_to_f32_f16c(row[b].d_f16));
+                uint32_t qh = 0;
+                std::memcpy(&qh, row[b].qh, sizeof(uint32_t));
+                const __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+                const __m128i lo = _mm_and_si128(p, mask_lo);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(p, 4), mask_lo);
+                const float* xb = x + b * 32;
+                acc = _mm256_fmadd_ps(unpack_q5_8_avx2(lo, qh, vd), _mm256_loadu_ps(xb), acc);
+                acc = _mm256_fmadd_ps(unpack_q5_8_avx2(_mm_srli_si128(lo, 8), qh >> 8, vd), _mm256_loadu_ps(xb + 8), acc);
+                acc = _mm256_fmadd_ps(unpack_q5_8_avx2(hi, qh >> 16, vd), _mm256_loadu_ps(xb + 16), acc);
+                acc = _mm256_fmadd_ps(unpack_q5_8_avx2(_mm_srli_si128(hi, 8), qh >> 24, vd), _mm256_loadu_ps(xb + 24), acc);
+            }
+            out[r] = hsum256_ps(acc);
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q5_0; (void)x; (void)out; (void)out_rows; (void)blocks_per_row;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+/* Genuine batched AVX2+FMA+F16C Q5_0 GEMM (ABI 0.8.0). */
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_f32_avx2(
+    const void* w_q5_0,
+    const float* x,
+    float* out,
+    size_t seq_len,
+    size_t out_rows,
+    size_t blocks_per_row,
+    size_t out_stride
+) {
+#if JXVGPU_HAS_X86_AVX2_TU
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ5_0)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row * 32, sizeof(float)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q5_0 == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ5_0*>(w_q5_0);
+        const size_t in_cols = blocks_per_row * 32;
+        const __m128i mask_lo = _mm_set1_epi8(0x0F);
+
+        for (size_t s = 0; s < seq_len; s += 4) {
+            const size_t bs = std::min<size_t>(4, seq_len - s);
+            const float* xs[4];
+            for (size_t j = 0; j < 4; ++j) xs[j] = (j < bs) ? (x + (s + j) * in_cols) : (x + s * in_cols);
+
+            for (size_t r = 0; r < out_rows; ++r) {
+                const RawBlockQ5_0* row = base + r * blocks_per_row;
+                __m256 acc[4];
+                for (size_t j = 0; j < bs; ++j) acc[j] = _mm256_setzero_ps();
+
+                for (size_t b = 0; b < blocks_per_row; ++b) {
+                    if (b + 4 < blocks_per_row) {
+                        _mm_prefetch(reinterpret_cast<const char*>(row + b + 4), _MM_HINT_T0);
+                    }
+                    const __m256 vd = _mm256_set1_ps(f16_to_f32_f16c(row[b].d_f16));
+                    uint32_t qh = 0;
+                    std::memcpy(&qh, row[b].qh, sizeof(uint32_t));
+                    const __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+                    const __m128i lo = _mm_and_si128(p, mask_lo);
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(p, 4), mask_lo);
+                    const __m256 w0 = unpack_q5_8_avx2(lo, qh, vd);
+                    const __m256 w1 = unpack_q5_8_avx2(_mm_srli_si128(lo, 8), qh >> 8, vd);
+                    const __m256 w2 = unpack_q5_8_avx2(hi, qh >> 16, vd);
+                    const __m256 w3 = unpack_q5_8_avx2(_mm_srli_si128(hi, 8), qh >> 24, vd);
+                    const size_t off = b * 32;
+                    for (size_t j = 0; j < bs; ++j) {
+                        const float* xp = xs[j] + off;
+                        acc[j] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp), acc[j]);
+                        acc[j] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp + 8), acc[j]);
+                        acc[j] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xp + 16), acc[j]);
+                        acc[j] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xp + 24), acc[j]);
+                    }
+                }
+                for (size_t j = 0; j < bs; ++j) {
+                    out[(s + j) * out_stride + r] = hsum256_ps(acc[j]);
+                }
+            }
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q5_0; (void)x; (void)out; (void)seq_len; (void)out_rows; (void)blocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
 } // extern "C"

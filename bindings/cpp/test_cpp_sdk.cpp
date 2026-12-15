@@ -130,7 +130,9 @@ int main() {
     const std::string model_path = has_model ? std::string(model_env) : std::string();
 #endif
     if (has_model) {
-        auto model = device.load_gguf_model(model_path, 128);
+        // Use a dedicated device with default host RAM budget so large 0.5B-3B GGUF models fit cleanly.
+        auto ai_device = jxvgpu::Device::create_cpu(2, 0);
+        auto model = ai_device.load_gguf_model(model_path, 128);
         const std::string minfo = model.info_json();
         if (minfo.find("\"has_tokenizer\":true") == std::string::npos) {
             std::fprintf(stderr, "FAIL: model info missing tokenizer flag\n");
