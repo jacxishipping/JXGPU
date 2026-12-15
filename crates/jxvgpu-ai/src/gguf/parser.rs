@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -75,7 +75,11 @@ impl GgufFile {
         for _ in 0..kv_count {
             let key = cursor.read_string()?;
             let val = cursor.read_metadata_value(0)?;
-            metadata.insert(key, val);
+            if metadata.insert(key.clone(), val).is_some() {
+                return Err(JxError::InvalidArgument(format!(
+                    "duplicate GGUF metadata key '{key}'"
+                )));
+            }
         }
 
         let alignment = metadata
@@ -93,6 +97,11 @@ impl GgufFile {
         let mut tensors = BTreeMap::new();
         for _ in 0..tensor_count {
             let name = cursor.read_string()?;
+            if tensors.contains_key(&name) {
+                return Err(JxError::InvalidArgument(format!(
+                    "duplicate GGUF tensor name '{name}'"
+                )));
+            }
             let n_dims = cursor.read_u32()? as usize;
             if n_dims == 0 || n_dims > 8 {
                 return Err(JxError::InvalidArgument(format!(
@@ -133,10 +142,17 @@ impl GgufFile {
         }
 
         let data_section_offset = align_up_checked(cursor.pos, alignment)?;
+        let mut ranges: Vec<(usize, usize, &str)> = Vec::with_capacity(tensors.len());
         for info in tensors.values() {
             let rel_off = usize::try_from(info.offset).map_err(|_| {
                 JxError::InvalidArgument(format!("GGUF tensor '{}' offset overflow", info.name))
             })?;
+            if !rel_off.is_multiple_of(alignment) {
+                return Err(JxError::InvalidArgument(format!(
+                    "GGUF tensor '{}' offset ({rel_off}) is not aligned to general.alignment ({alignment})",
+                    info.name
+                )));
+            }
             let start = data_section_offset
                 .checked_add(rel_off)
                 .ok_or_else(|| JxError::InvalidArgument("GGUF tensor offset overflow".into()))?;
@@ -148,6 +164,19 @@ impl GgufFile {
                     "GGUF tensor '{}' data ({start}..{end}) exceeds file size ({})",
                     info.name,
                     raw_bytes.len()
+                )));
+            }
+            ranges.push((start, end, info.name.as_str()));
+        }
+
+        // Verify no two tensor payloads overlap in the data section (R6.3).
+        ranges.sort_by_key(|&(start, end, _)| (start, end));
+        for pair in ranges.windows(2) {
+            let (s0, e0, n0) = pair[0];
+            let (s1, e1, n1) = pair[1];
+            if s1 < e0 {
+                return Err(JxError::InvalidArgument(format!(
+                    "GGUF tensors '{n0}' ({s0}..{e0}) and '{n1}' ({s1}..{e1}) overlap"
                 )));
             }
         }
@@ -257,6 +286,22 @@ impl GgufFile {
             .and_then(GgufMetadataValue::as_f32)
             .unwrap_or(10_000.0);
 
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(JxError::InvalidArgument(format!(
+                "invalid GGUF rms_norm_eps ({rms_norm_eps}): must be finite and > 0.0"
+            )));
+        }
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(JxError::InvalidArgument(format!(
+                "invalid GGUF rope_theta ({rope_theta}): must be finite and > 0.0"
+            )));
+        }
+        if max_seq_len == 0 {
+            return Err(JxError::InvalidArgument(
+                "invalid GGUF context_length (0): must be > 0".into(),
+            ));
+        }
+
         if num_q_heads == 0
             || num_kv_heads == 0
             || hidden_dim == 0
@@ -343,7 +388,7 @@ impl GgufFile {
         let inter = spec.intermediate_dim as u64;
         let vocab = spec.vocab_size as u64;
 
-        let check_tensor = |name: &str, expected_dims: &[u64]| -> JxResult<()> {
+        let check_norm_tensor = |name: &str, expected_dims: &[u64]| -> JxResult<()> {
             let info = self.tensors.get(name).ok_or_else(|| {
                 JxError::InvalidArgument(format!("missing required GGUF tensor '{name}'"))
             })?;
@@ -353,28 +398,86 @@ impl GgufFile {
                     info.dimensions, expected_dims
                 )));
             }
+            if !matches!(info.ggml_type, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+                return Err(JxError::Unsupported(format!(
+                    "GGUF norm tensor '{name}' has unsupported quantized type {:?} (expected F32/F16/BF16)",
+                    info.ggml_type
+                )));
+            }
             Ok(())
         };
 
-        check_tensor("token_embd.weight", &[h, vocab])?;
-        check_tensor("output_norm.weight", &[h])?;
+        let check_mat_tensor = |name: &str, expected_dims: &[u64]| -> JxResult<()> {
+            let info = self.tensors.get(name).ok_or_else(|| {
+                JxError::InvalidArgument(format!("missing required GGUF tensor '{name}'"))
+            })?;
+            if info.dimensions.as_slice() != expected_dims {
+                return Err(JxError::InvalidArgument(format!(
+                    "GGUF tensor '{name}' shape {:?} != expected {:?}",
+                    info.dimensions, expected_dims
+                )));
+            }
+            let inner = expected_dims[0] as usize;
+            let blk = info.ggml_type.block_elements();
+            if !inner.is_multiple_of(blk) {
+                return Err(JxError::InvalidArgument(format!(
+                    "GGUF tensor '{name}' inner dimension ({inner}) is not divisible by {:?} block size ({blk})",
+                    info.ggml_type
+                )));
+            }
+            Ok(())
+        };
+
+        check_mat_tensor("token_embd.weight", &[h, vocab])?;
+        check_norm_tensor("output_norm.weight", &[h])?;
         if !spec.tied_embeddings {
-            check_tensor("output.weight", &[h, vocab])?;
+            check_mat_tensor("output.weight", &[h, vocab])?;
         }
 
         for l in 0..spec.num_layers {
-            check_tensor(&format!("blk.{l}.attn_norm.weight"), &[h])?;
-            check_tensor(&format!("blk.{l}.attn_q.weight"), &[h, h])?;
-            check_tensor(&format!("blk.{l}.attn_k.weight"), &[h, kv])?;
-            check_tensor(&format!("blk.{l}.attn_v.weight"), &[h, kv])?;
-            check_tensor(&format!("blk.{l}.attn_output.weight"), &[h, h])?;
-            check_tensor(&format!("blk.{l}.ffn_norm.weight"), &[h])?;
-            check_tensor(&format!("blk.{l}.ffn_gate.weight"), &[h, inter])?;
-            check_tensor(&format!("blk.{l}.ffn_up.weight"), &[h, inter])?;
-            check_tensor(&format!("blk.{l}.ffn_down.weight"), &[inter, h])?;
+            check_norm_tensor(&format!("blk.{l}.attn_norm.weight"), &[h])?;
+            check_mat_tensor(&format!("blk.{l}.attn_q.weight"), &[h, h])?;
+            check_mat_tensor(&format!("blk.{l}.attn_k.weight"), &[h, kv])?;
+            check_mat_tensor(&format!("blk.{l}.attn_v.weight"), &[h, kv])?;
+            check_mat_tensor(&format!("blk.{l}.attn_output.weight"), &[h, h])?;
+            check_norm_tensor(&format!("blk.{l}.ffn_norm.weight"), &[h])?;
+            check_mat_tensor(&format!("blk.{l}.ffn_gate.weight"), &[h, inter])?;
+            check_mat_tensor(&format!("blk.{l}.ffn_up.weight"), &[h, inter])?;
+            check_mat_tensor(&format!("blk.{l}.ffn_down.weight"), &[inter, h])?;
         }
 
         Ok(())
+    }
+
+    /// Returns any tensor names present in the GGUF file that are not part of the standard
+    /// validated transformer weight schema (useful for diagnostics and strict auditing).
+    pub fn unexpected_transformer_tensors(&self, spec: &ValidatedModelSpec) -> Vec<String> {
+        let mut expected: HashSet<String> = HashSet::new();
+        expected.insert("token_embd.weight".to_string());
+        expected.insert("output_norm.weight".to_string());
+        if !spec.tied_embeddings {
+            expected.insert("output.weight".to_string());
+        }
+        for l in 0..spec.num_layers {
+            for suffix in [
+                "attn_norm.weight",
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "ffn_norm.weight",
+                "ffn_gate.weight",
+                "ffn_up.weight",
+                "ffn_down.weight",
+            ] {
+                expected.insert(format!("blk.{l}.{suffix}"));
+            }
+        }
+        self.tensors
+            .keys()
+            .filter(|k| !expected.contains(k.as_str()))
+            .cloned()
+            .collect()
     }
 }
 
@@ -707,5 +810,148 @@ mod tests {
         assert!(spec.tied_embeddings);
         drop(parsed);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn r6_3_rejects_corrupt_offsets_alignment_overlaps_duplicates_and_releases_resources() {
+        // 1. Truncated file (cut mid-header and mid-payload)
+        let valid_raw = build_synthetic_gguf_v3(
+            &[("general.architecture", GgufMetadataValue::String("llama".into()))],
+            &[("w", vec![8], GgmlType::F32, vec![0u8; 32])],
+        );
+        assert!(GgufFile::from_bytes(valid_raw[..12].to_vec()).is_err());
+        assert!(GgufFile::from_bytes(valid_raw[..valid_raw.len() - 4].to_vec()).is_err());
+
+        // 2. Duplicate metadata key rejected
+        let dup_kv = build_synthetic_gguf_v3(
+            &[
+                ("k", GgufMetadataValue::UInt32(1)),
+                ("k", GgufMetadataValue::UInt32(2)),
+            ],
+            &[],
+        );
+        assert!(GgufFile::from_bytes(dup_kv).is_err());
+
+        // 3. Duplicate tensor name rejected
+        let dup_tensor = build_synthetic_gguf_v3(
+            &[],
+            &[
+                ("dup", vec![4], GgmlType::F32, vec![0u8; 16]),
+                ("dup", vec![4], GgmlType::F32, vec![0u8; 16]),
+            ],
+        );
+        assert!(GgufFile::from_bytes(dup_tensor).is_err());
+
+        // 4. Non-power-of-two general.alignment rejected
+        let bad_align = build_synthetic_gguf_v3(
+            &[("general.alignment", GgufMetadataValue::UInt32(24))],
+            &[],
+        );
+        assert!(GgufFile::from_bytes(bad_align).is_err());
+
+        // 5. Unsupported quantization type id (999) rejected
+        let mut bad_qtype = Vec::new();
+        bad_qtype.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_qtype.extend_from_slice(&3u32.to_le_bytes());
+        bad_qtype.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        bad_qtype.extend_from_slice(&0u64.to_le_bytes()); // 0 kv
+        write_gguf_string(&mut bad_qtype, "bad_q");
+        bad_qtype.extend_from_slice(&1u32.to_le_bytes()); // rank 1
+        bad_qtype.extend_from_slice(&32u64.to_le_bytes()); // dim 32
+        bad_qtype.extend_from_slice(&999u32.to_le_bytes()); // unsupported type
+        bad_qtype.extend_from_slice(&0u64.to_le_bytes());
+        assert!(matches!(
+            GgufFile::from_bytes(bad_qtype),
+            Err(JxError::Unsupported(_))
+        ));
+
+        // 6. Unaligned tensor offset (offset = 4 with alignment = 32) rejected
+        let mut unaligned = Vec::new();
+        unaligned.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        unaligned.extend_from_slice(&3u32.to_le_bytes());
+        unaligned.extend_from_slice(&1u64.to_le_bytes());
+        unaligned.extend_from_slice(&0u64.to_le_bytes());
+        write_gguf_string(&mut unaligned, "t0");
+        unaligned.extend_from_slice(&1u32.to_le_bytes());
+        unaligned.extend_from_slice(&4u64.to_le_bytes());
+        unaligned.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+        unaligned.extend_from_slice(&4u64.to_le_bytes()); // misaligned!
+        unaligned.resize(256, 0);
+        assert!(GgufFile::from_bytes(unaligned).is_err());
+
+        // 7. Overlapping tensor byte ranges (both at offset 0) rejected
+        let mut overlap = Vec::new();
+        overlap.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        overlap.extend_from_slice(&3u32.to_le_bytes());
+        overlap.extend_from_slice(&2u64.to_le_bytes());
+        overlap.extend_from_slice(&0u64.to_le_bytes());
+        for name in ["a", "b"] {
+            write_gguf_string(&mut overlap, name);
+            overlap.extend_from_slice(&1u32.to_le_bytes());
+            overlap.extend_from_slice(&8u64.to_le_bytes());
+            overlap.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+            overlap.extend_from_slice(&0u64.to_le_bytes()); // overlapping offset 0
+        }
+        overlap.resize(256, 0);
+        assert!(GgufFile::from_bytes(overlap).is_err());
+
+        // 8. Non-finite rms_norm_eps rejected in validate_for_inference
+        let bad_eps = build_synthetic_gguf_v3(
+            &[
+                ("general.architecture", GgufMetadataValue::String("llama".into())),
+                ("llama.embedding_length", GgufMetadataValue::UInt32(32)),
+                ("llama.feed_forward_length", GgufMetadataValue::UInt32(64)),
+                ("llama.block_count", GgufMetadataValue::UInt32(1)),
+                ("llama.attention.head_count", GgufMetadataValue::UInt32(4)),
+                ("llama.vocab_size", GgufMetadataValue::UInt32(8)),
+                (
+                    "llama.attention.layer_norm_rms_epsilon",
+                    GgufMetadataValue::Float32(f32::NAN),
+                ),
+            ],
+            &[],
+        );
+        let parsed_bad_eps = GgufFile::from_bytes(bad_eps).expect("header parses");
+        assert!(parsed_bad_eps.validate_for_inference().is_err());
+
+        // 9. Missing transformer tensors rejected and failed load leaves 0 tracked weight bytes
+        let incomplete = build_synthetic_gguf_v3(
+            &[
+                ("general.architecture", GgufMetadataValue::String("llama".into())),
+                ("llama.embedding_length", GgufMetadataValue::UInt32(32)),
+                ("llama.feed_forward_length", GgufMetadataValue::UInt32(64)),
+                ("llama.block_count", GgufMetadataValue::UInt32(1)),
+                ("llama.attention.head_count", GgufMetadataValue::UInt32(4)),
+                ("llama.vocab_size", GgufMetadataValue::UInt32(8)),
+            ],
+            &[
+                ("token_embd.weight", vec![32, 8], GgmlType::F32, vec![0u8; 32 * 8 * 4]),
+                ("unexpected.extra", vec![8], GgmlType::F32, vec![0u8; 32]),
+            ],
+        );
+        let parsed_inc = GgufFile::from_bytes(incomplete).expect("parse");
+        let spec = parsed_inc.validate_for_inference().expect("spec");
+        assert_eq!(
+            parsed_inc.unexpected_transformer_tensors(&spec),
+            vec!["unexpected.extra".to_string()]
+        );
+        assert!(parsed_inc.validate_transformer_tensors(&spec).is_err());
+
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = jxvgpu_kernels::SimdDispatcher::new(&host, Some(jxvgpu_core::SimdTier::Scalar), 1);
+        let exec = Arc::new(jxvgpu_scheduler::ParallelExecutor::new(
+            jxvgpu_scheduler::SchedulerConfig::for_workers(
+                1,
+                jxvgpu_scheduler::SchedulingPolicy::Balanced,
+            ),
+        ));
+        let mem = jxvgpu_memory::VirtualMemoryEngine::new(
+            "R6-3-FAIL",
+            jxvgpu_memory::MemoryPolicy::with_budget(32 * 1024 * 1024),
+        );
+        let mm = Arc::new(crate::ModelMemoryManager::new(mem));
+        assert!(crate::TransformerModel::from_gguf(&parsed_inc, None, Arc::clone(&mm), disp, exec).is_err());
+        assert_eq!(mm.breakdown().weight_bytes, 0);
+        assert_eq!(mm.breakdown().kv_cache_bytes, 0);
     }
 }
