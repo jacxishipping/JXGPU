@@ -30,6 +30,82 @@ pub struct GenerationConfig {
     pub stop_on_eos: bool,
 }
 
+impl GenerationConfig {
+    /// Strictly validates sampling and generation parameters before execution (R6.2).
+    /// Rejects non-finite (`NaN`/`Inf`), out-of-range, and invalid EOS configurations.
+    pub fn validate(&self, vocab_size: Option<usize>) -> JxResult<()> {
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err(JxError::InvalidArgument(format!(
+                "invalid temperature ({}): must be finite and >= 0.0 (0.0 selects greedy decoding)",
+                self.temperature
+            )));
+        }
+        if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
+            return Err(JxError::InvalidArgument(format!(
+                "invalid top_p ({}): must be finite and in (0.0, 1.0]",
+                self.top_p
+            )));
+        }
+        if !self.repetition_penalty.is_finite() || self.repetition_penalty <= 0.0 {
+            return Err(JxError::InvalidArgument(format!(
+                "invalid repetition_penalty ({}): must be finite and > 0.0",
+                self.repetition_penalty
+            )));
+        }
+        if let (Some(eos), Some(vocab)) = (self.eos_token_id, vocab_size) {
+            if (eos as usize) >= vocab {
+                return Err(JxError::InvalidArgument(format!(
+                    "eos_token_id ({eos}) is out of range for vocab_size ({vocab})"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates a model output logit vector prior to sampling (R6.2).
+/// Rejects empty slices, vocabulary size mismatches, `NaN`, `+Inf`, and all-`-Inf` vectors.
+/// Finite logits mixed with `-Inf` (explicit token masking) are accepted.
+pub fn validate_logits(logits: &[f32], expected_vocab_size: Option<usize>) -> JxResult<()> {
+    if logits.is_empty() {
+        return Err(JxError::InvalidArgument(
+            "cannot sample from empty logits slice".into(),
+        ));
+    }
+    if let Some(expected) = expected_vocab_size {
+        if logits.len() != expected {
+            return Err(JxError::InvalidArgument(format!(
+                "logits length ({}) does not match model vocab_size ({expected})",
+                logits.len()
+            )));
+        }
+    }
+
+    let mut has_finite = false;
+    for (idx, &v) in logits.iter().enumerate() {
+        if v.is_nan() {
+            return Err(JxError::InvalidArgument(format!(
+                "logits contain NaN at token index {idx}"
+            )));
+        }
+        if v == f32::INFINITY {
+            return Err(JxError::InvalidArgument(format!(
+                "logits contain +Inf at token index {idx}"
+            )));
+        }
+        if v.is_finite() {
+            has_finite = true;
+        }
+    }
+
+    if !has_finite {
+        return Err(JxError::InvalidArgument(
+            "logits contain no finite values (all -Inf)".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Default for GenerationConfig {
     fn default() -> Self {
         Self {
@@ -101,16 +177,16 @@ impl Sampler {
         history: &[u32],
         cfg: &GenerationConfig,
     ) -> JxResult<u32> {
-        if logits.is_empty() {
-            return Err(JxError::InvalidArgument(
-                "cannot sample from empty logits slice".into(),
-            ));
-        }
+        cfg.validate(Some(logits.len()))?;
+        validate_logits(logits, None)?;
 
         let mut adjusted = logits.to_vec();
 
         // 1. Apply repetition penalty over the last `repetition_last_n` tokens (CTRL / llama.cpp rule).
-        if cfg.repetition_penalty > 1.0 && cfg.repetition_last_n > 0 && !history.is_empty() {
+        if (cfg.repetition_penalty - 1.0).abs() > f32::EPSILON
+            && cfg.repetition_last_n > 0
+            && !history.is_empty()
+        {
             let start = history.len().saturating_sub(cfg.repetition_last_n);
             let penalty = cfg.repetition_penalty;
             // Deduplicate small recent window so a repeated token isn't penalized multiple times per step.
@@ -119,45 +195,59 @@ impl Sampler {
                 if !seen.contains(&tok) {
                     seen.push(tok);
                     if let Some(slot) = adjusted.get_mut(tok as usize) {
-                        if *slot > 0.0 {
-                            *slot /= penalty;
-                        } else {
-                            *slot *= penalty;
+                        if slot.is_finite() {
+                            if *slot > 0.0 {
+                                *slot /= penalty;
+                            } else {
+                                *slot *= penalty;
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 2. Greedy argmax when temperature <= 0.0
-        if cfg.temperature <= 0.0 {
-            let mut best_idx = 0usize;
+        // 2. Greedy argmax when temperature == 0.0 (validated non-negative above)
+        if cfg.temperature == 0.0 {
+            let mut best_idx: Option<usize> = None;
             let mut best_val = f32::NEG_INFINITY;
             for (idx, &v) in adjusted.iter().enumerate() {
-                if v > best_val {
+                if v.is_finite() && (best_idx.is_none() || v > best_val) {
                     best_val = v;
-                    best_idx = idx;
+                    best_idx = Some(idx);
                 }
             }
-            return Ok(best_idx as u32);
+            return best_idx
+                .map(|i| i as u32)
+                .ok_or_else(|| JxError::InvalidArgument("no finite logit available".into()));
         }
 
-        // 3. Temperature scaling + candidate list
+        // 3. Temperature scaling + candidate list (exclude masked `-Inf` tokens from probability mass)
         let inv_temp = 1.0f32 / cfg.temperature;
         let mut candidates: Vec<(usize, f32)> = adjusted
             .iter()
             .enumerate()
-            .map(|(i, &v)| {
-                (
-                    i,
-                    if v.is_finite() {
-                        v * inv_temp
+            .filter_map(|(i, &v)| {
+                if v.is_finite() {
+                    let scaled = v * inv_temp;
+                    if scaled.is_finite() {
+                        Some((i, scaled))
+                    } else if scaled.is_sign_positive() {
+                        Some((i, f32::MAX))
                     } else {
-                        f32::NEG_INFINITY
-                    },
-                )
+                        None
+                    }
+                } else {
+                    None
+                }
             })
             .collect();
+
+        if candidates.is_empty() {
+            return Err(JxError::InvalidArgument(
+                "no finite candidates remaining after temperature scaling".into(),
+            ));
+        }
 
         // Sort descending by scaled logit (deterministic tie-break by lower token ID)
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -169,23 +259,27 @@ impl Sampler {
 
         // 5. Numerically stable softmax over remaining candidates
         let max_logit = candidates[0].1;
-        if !max_logit.is_finite() {
-            return Ok(candidates[0].0 as u32);
-        }
         let mut probs: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
         let mut sum = 0.0f64;
         for (idx, logit) in candidates {
             let p = (logit - max_logit).exp();
-            probs.push((idx, p));
-            sum += p as f64;
+            if p.is_finite() {
+                probs.push((idx, p));
+                sum += p as f64;
+            }
         }
-        let inv_sum = if sum > 0.0 { (1.0 / sum) as f32 } else { 1.0 };
+        if !sum.is_finite() || sum <= 0.0 || probs.is_empty() {
+            return Err(JxError::InvalidArgument(
+                "softmax produced a non-finite or zero probability distribution".into(),
+            ));
+        }
+        let inv_sum = (1.0 / sum) as f32;
         for (_, p) in &mut probs {
             *p *= inv_sum;
         }
 
         // 6. Top-p (nucleus) truncation — always keep at least 1 token
-        if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
+        if cfg.top_p < 1.0 {
             let mut cum = 0.0f32;
             let mut keep = 0usize;
             for &(_, p) in &probs {
@@ -196,11 +290,15 @@ impl Sampler {
                 }
             }
             probs.truncate(keep.max(1));
-            let renorm: f32 = probs.iter().map(|(_, p)| *p).sum();
-            if renorm > 0.0 {
-                for (_, p) in &mut probs {
-                    *p /= renorm;
-                }
+            let renorm: f64 = probs.iter().map(|(_, p)| *p as f64).sum();
+            if !renorm.is_finite() || renorm <= 0.0 {
+                return Err(JxError::InvalidArgument(
+                    "top-p renormalization produced invalid distribution".into(),
+                ));
+            }
+            let inv_renorm = (1.0 / renorm) as f32;
+            for (_, p) in &mut probs {
+                *p *= inv_renorm;
             }
         }
 
@@ -238,6 +336,11 @@ impl InferenceEngine {
         prompt: &str,
         gen_cfg: &GenerationConfig,
     ) -> JxResult<TextGenerationResult> {
+        if prompt.is_empty() {
+            return Err(JxError::InvalidArgument(
+                "text prompt cannot be empty".into(),
+            ));
+        }
         let tokenizer = self.model.tokenizer().ok_or_else(|| {
             JxError::Unsupported(
                 "model has no embedded GGUF tokenizer; use generate() with token IDs or load a real GGUF model"
@@ -245,6 +348,11 @@ impl InferenceEngine {
             )
         })?;
         let prompt_tokens = tokenizer.encode(prompt, None);
+        if prompt_tokens.is_empty() {
+            return Err(JxError::InvalidArgument(
+                "prompt tokenized to zero tokens".into(),
+            ));
+        }
         let mut effective_cfg = gen_cfg.clone();
         if effective_cfg.eos_token_id.is_none() {
             effective_cfg.eos_token_id = tokenizer.eos_token_id();
@@ -264,12 +372,22 @@ impl InferenceEngine {
         prompt_tokens: &[u32],
         gen_cfg: &GenerationConfig,
     ) -> JxResult<GenerationResult> {
+        let vocab_size = self.model.config().vocab_size;
+        let max_ctx = self.model.config().max_seq_len;
+        gen_cfg.validate(Some(vocab_size))?;
+
         if prompt_tokens.is_empty() {
             return Err(JxError::InvalidArgument(
                 "prompt_tokens cannot be empty".into(),
             ));
         }
-        let max_ctx = self.model.config().max_seq_len;
+        for (pos, &tok) in prompt_tokens.iter().enumerate() {
+            if (tok as usize) >= vocab_size {
+                return Err(JxError::InvalidArgument(format!(
+                    "prompt token[{pos}] ({tok}) is out of range for vocab_size ({vocab_size})"
+                )));
+            }
+        }
         if prompt_tokens.len() > max_ctx {
             return Err(JxError::ResourceLimitExceeded(format!(
                 "prompt length ({}) exceeds model context length ({max_ctx})",
@@ -291,6 +409,7 @@ impl InferenceEngine {
             &mut scratch,
         )?;
         let prefill_us = t_prefill.elapsed().as_secs_f64() * 1e6;
+        validate_logits(&logits, Some(vocab_size))?;
 
         let mut generated = Vec::with_capacity(gen_cfg.max_new_tokens);
         let mut stopped_on_eos = false;
@@ -402,14 +521,61 @@ impl ContinuousBatchScheduler {
         }
     }
 
+    /// Validated constructor rejecting `max_batch_size == 0` with a structured error (R6.2).
+    pub fn try_new(model: Arc<TransformerModel>, max_batch_size: usize) -> JxResult<Self> {
+        if max_batch_size == 0 {
+            return Err(JxError::InvalidArgument(
+                "ContinuousBatchScheduler max_batch_size must be >= 1".into(),
+            ));
+        }
+        Ok(Self::new(model, max_batch_size))
+    }
+
     pub fn enqueue(&mut self, request: InferenceRequest) {
         self.waiting.push_back(request);
+    }
+
+    /// Validates `request` against model vocab, context limits, and `GenerationConfig` before
+    /// queueing it into the batch scheduler (R6.2).
+    pub fn try_enqueue(&mut self, request: InferenceRequest) -> JxResult<()> {
+        let vocab_size = self.model.config().vocab_size;
+        let max_ctx = self.model.config().max_seq_len;
+        if request.prompt_tokens.is_empty() {
+            return Err(JxError::InvalidArgument(format!(
+                "request {} has empty prompt_tokens",
+                request.request_id
+            )));
+        }
+        if request.prompt_tokens.len() > max_ctx {
+            return Err(JxError::ResourceLimitExceeded(format!(
+                "request {} prompt length ({}) exceeds max_seq_len ({max_ctx})",
+                request.request_id,
+                request.prompt_tokens.len()
+            )));
+        }
+        for (pos, &tok) in request.prompt_tokens.iter().enumerate() {
+            if (tok as usize) >= vocab_size {
+                return Err(JxError::InvalidArgument(format!(
+                    "request {} prompt token[{pos}] ({tok}) out of range for vocab_size ({vocab_size})",
+                    request.request_id
+                )));
+            }
+        }
+        let mut cfg = request.generation_config.clone().unwrap_or_default();
+        cfg.max_new_tokens = request.max_new_tokens;
+        if request.eos_token_id.is_some() {
+            cfg.eos_token_id = request.eos_token_id;
+        }
+        cfg.validate(Some(vocab_size))?;
+        self.waiting.push_back(request);
+        Ok(())
     }
 
     /// Runs all queued and active sequences to completion via continuous slot refilling.
     pub fn run_until_empty(&mut self) -> JxResult<Vec<(u64, Vec<u32>)>> {
         let mut completed = Vec::new();
         let max_ctx = self.model.config().max_seq_len;
+        let vocab_size = self.model.config().vocab_size;
 
         while !self.waiting.is_empty() || !self.active.is_empty() {
             // Admit waiting sequences into free batch slots (Prefill)
@@ -430,12 +596,21 @@ impl ContinuousBatchScheduler {
                         req.prompt_tokens.len()
                     )));
                 }
+                for (pos, &tok) in req.prompt_tokens.iter().enumerate() {
+                    if (tok as usize) >= vocab_size {
+                        return Err(JxError::InvalidArgument(format!(
+                            "request {} prompt token[{pos}] ({tok}) out of range for vocab_size ({vocab_size})",
+                            req.request_id
+                        )));
+                    }
+                }
 
                 let mut cfg = req.generation_config.unwrap_or_default();
                 cfg.max_new_tokens = req.max_new_tokens;
                 if req.eos_token_id.is_some() {
                     cfg.eos_token_id = req.eos_token_id;
                 }
+                cfg.validate(Some(vocab_size))?;
 
                 if cfg.max_new_tokens == 0 {
                     completed.push((req.request_id, Vec::new()));
@@ -877,5 +1052,201 @@ mod tests {
             assert_eq!(outputs.len(), 3);
             assert_eq!(outputs[1].1, res.generated_tokens);
         }
+    }
+
+    #[test]
+    fn r6_2_rejects_invalid_generation_configs_and_non_finite_logits() {
+        let valid_logits = vec![0.1f32, 1.5, -0.3, 2.2];
+
+        // Invalid temperatures
+        for bad_temp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01] {
+            let cfg = GenerationConfig {
+                temperature: bad_temp,
+                ..GenerationConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate(Some(4)), Err(JxError::InvalidArgument(_))),
+                "temperature {bad_temp} must be rejected"
+            );
+            assert!(matches!(
+                Sampler::new(1).sample(&valid_logits, &[], &cfg),
+                Err(JxError::InvalidArgument(_))
+            ));
+        }
+
+        // Invalid top_p
+        for bad_top_p in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5, 0.0, 1.01] {
+            let cfg = GenerationConfig {
+                top_p: bad_top_p,
+                ..GenerationConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate(Some(4)), Err(JxError::InvalidArgument(_))),
+                "top_p {bad_top_p} must be rejected"
+            );
+        }
+
+        // Invalid repetition_penalty
+        for bad_rep in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            let cfg = GenerationConfig {
+                repetition_penalty: bad_rep,
+                ..GenerationConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate(Some(4)), Err(JxError::InvalidArgument(_))),
+                "repetition_penalty {bad_rep} must be rejected"
+            );
+        }
+
+        // Out-of-range EOS token ID
+        let bad_eos = GenerationConfig {
+            eos_token_id: Some(4),
+            ..GenerationConfig::default()
+        };
+        assert!(matches!(
+            bad_eos.validate(Some(4)),
+            Err(JxError::InvalidArgument(_))
+        ));
+
+        // Logit numerical edge cases (empty, NaN, +Inf, all -Inf, mismatched vocab)
+        let greedy = GenerationConfig {
+            temperature: 0.0,
+            ..GenerationConfig::default()
+        };
+        let stochastic = GenerationConfig {
+            temperature: 0.7,
+            top_k: 4,
+            top_p: 0.9,
+            ..GenerationConfig::default()
+        };
+        let bad_logit_cases: &[Vec<f32>] = &[
+            vec![],
+            vec![0.1, f32::NAN, 0.5],
+            vec![0.1, f32::INFINITY, 0.5],
+            vec![f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
+        ];
+        for bad in bad_logit_cases {
+            assert!(matches!(
+                Sampler::new(7).sample(bad, &[], &greedy),
+                Err(JxError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                Sampler::new(7).sample(bad, &[], &stochastic),
+                Err(JxError::InvalidArgument(_))
+            ));
+        }
+        assert!(matches!(
+            validate_logits(&valid_logits, Some(8)),
+            Err(JxError::InvalidArgument(_))
+        ));
+
+        // Mixed finite + `-Inf` logit masking MUST be valid and never pick masked tokens
+        let masked = vec![f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY, 1.5];
+        let mut s = Sampler::new(42);
+        assert_eq!(s.sample(&masked, &[], &greedy).unwrap(), 3);
+        for _ in 0..32 {
+            let tok = s.sample(&masked, &[], &stochastic).unwrap();
+            assert!(tok == 1 || tok == 3, "masked -Inf token {tok} was sampled");
+        }
+    }
+
+    #[test]
+    fn r6_2_handles_zero_max_tokens_empty_prompts_and_invalid_batch_size() {
+        let host = detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, Some(jxvgpu_core::SimdTier::Scalar), 1);
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            1,
+            SchedulingPolicy::Balanced,
+        )));
+        let cfg = TransformerConfig {
+            vocab_size: 16,
+            hidden_dim: 32,
+            intermediate_dim: 64,
+            num_layers: 1,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            max_seq_len: 16,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+        };
+        let mem = VirtualMemoryEngine::new("R6-2-DEV", MemoryPolicy::with_budget(32 * 1024 * 1024));
+        let mm = Arc::new(ModelMemoryManager::new(mem));
+        let model = Arc::new(
+            TransformerModel::new_deterministic(cfg, WeightFormat::F32, mm, disp, exec)
+                .expect("model"),
+        );
+        let engine = InferenceEngine::new(Arc::clone(&model));
+
+        // Empty prompt tokens rejected
+        assert!(matches!(
+            engine.generate(&[], &GenerationConfig::default()),
+            Err(JxError::InvalidArgument(_))
+        ));
+        // Empty text prompt rejected
+        assert!(matches!(
+            engine.generate_text("", &GenerationConfig::default()),
+            Err(JxError::InvalidArgument(_))
+        ));
+        // Out-of-range prompt token rejected
+        assert!(matches!(
+            engine.generate(&[16], &GenerationConfig::default()),
+            Err(JxError::InvalidArgument(_))
+        ));
+        // Zero max_new_tokens produces 0 tokens without error
+        let zero_res = engine
+            .generate(
+                &[1, 2, 3],
+                &GenerationConfig {
+                    max_new_tokens: 0,
+                    ..GenerationConfig::default()
+                },
+            )
+            .expect("max_new_tokens=0 must succeed");
+        assert!(zero_res.generated_tokens.is_empty());
+        assert!(!zero_res.stopped_on_eos);
+
+        // ContinuousBatchScheduler::try_new rejects 0 batch size
+        assert!(matches!(
+            ContinuousBatchScheduler::try_new(Arc::clone(&model), 0),
+            Err(JxError::InvalidArgument(_))
+        ));
+
+        let mut sched = ContinuousBatchScheduler::try_new(model, 2).expect("batch=2");
+        // try_enqueue rejects invalid config and invalid prompt token ID
+        assert!(matches!(
+            sched.try_enqueue(InferenceRequest {
+                request_id: 1,
+                prompt_tokens: vec![1, 2],
+                max_new_tokens: 2,
+                eos_token_id: None,
+                generation_config: Some(GenerationConfig {
+                    temperature: f32::NAN,
+                    ..GenerationConfig::default()
+                }),
+            }),
+            Err(JxError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sched.try_enqueue(InferenceRequest {
+                request_id: 2,
+                prompt_tokens: vec![99],
+                max_new_tokens: 2,
+                eos_token_id: None,
+                generation_config: None,
+            }),
+            Err(JxError::InvalidArgument(_))
+        ));
+        // Valid max_new_tokens == 0 request yields 0 tokens
+        sched
+            .try_enqueue(InferenceRequest {
+                request_id: 3,
+                prompt_tokens: vec![1, 2],
+                max_new_tokens: 0,
+                eos_token_id: None,
+                generation_config: None,
+            })
+            .expect("enqueue zero-token request");
+        let out = sched.run_until_empty().expect("run");
+        assert_eq!(out, vec![(3, vec![])]);
     }
 }

@@ -12,7 +12,7 @@ pub use gguf::{
     MmapFile, SharedByteRegion, ValidatedModelSpec,
 };
 pub use inference::{
-    ContinuousBatchScheduler, GenerationConfig, GenerationResult, InferenceEngine,
+    validate_logits, ContinuousBatchScheduler, GenerationConfig, GenerationResult, InferenceEngine,
     InferenceRequest, JxAiBackendAdapter, Sampler, TextGenerationResult,
 };
 pub use model_memory::{
