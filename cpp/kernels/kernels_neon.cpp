@@ -559,4 +559,142 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_f32_neon(
 #endif
 }
 
+#if JXVGPU_HAS_ARM_NEON_TU
+namespace {
+#pragma pack(push, 1)
+struct RawBlockQ4_1 {
+    uint16_t d_f16;
+    uint16_t m_f16;
+    uint8_t qs[16];
+};
+#pragma pack(pop)
+static_assert(sizeof(RawBlockQ4_1) == 20, "RawBlockQ4_1 must be 20 bytes");
+} // namespace
+#endif
+
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_1_f32_neon(
+    const void* w_q4_1,
+    const float* x,
+    float* out,
+    size_t out_rows,
+    size_t blocks_per_row
+) {
+#if JXVGPU_HAS_ARM_NEON_TU
+    const jxvgpu_status_t chk =
+        jxvgpu_abi::validate_matvec(w_q4_1, x, out, out_rows, blocks_per_row, sizeof(RawBlockQ4_1), 1);
+    if (chk != JXVGPU_STATUS_OK || out_rows == 0) {
+        return chk;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ4_1*>(w_q4_1);
+        const uint8x16_t mask_lo = vdupq_n_u8(0x0f);
+        auto dot16_u8 = [](uint8x16_t q16, const float* xp) -> float32x4_t {
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(q16));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(q16));
+            float32x4_t a = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), vld1q_f32(xp));
+            a = vfmaq_f32(a, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), vld1q_f32(xp + 4));
+            a = vfmaq_f32(a, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), vld1q_f32(xp + 8));
+            return vfmaq_f32(a, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), vld1q_f32(xp + 12));
+        };
+        for (size_t r = 0; r < out_rows; ++r) {
+            const RawBlockQ4_1* row = base + r * blocks_per_row;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+                const float* xb = x + b * 32;
+                float32x4_t xs = vaddq_f32(vaddq_f32(vld1q_f32(xb), vld1q_f32(xb + 4)),
+                                           vaddq_f32(vld1q_f32(xb + 8), vld1q_f32(xb + 12)));
+                xs = vaddq_f32(xs, vaddq_f32(vaddq_f32(vld1q_f32(xb + 16), vld1q_f32(xb + 20)),
+                                             vaddq_f32(vld1q_f32(xb + 24), vld1q_f32(xb + 28))));
+                const uint8x16_t p = vld1q_u8(row[b].qs);
+                const float32x4_t t = vaddq_f32(dot16_u8(vandq_u8(p, mask_lo), xb),
+                                                dot16_u8(vshrq_n_u8(p, 4), xb + 16));
+                acc = vfmaq_f32(acc, xs, vdupq_n_f32(f16_bits_to_f32_neon(row[b].m_f16)));
+                acc = vfmaq_f32(acc, t, vdupq_n_f32(f16_bits_to_f32_neon(row[b].d_f16)));
+            }
+            out[r] = vaddvq_f32(acc);
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q4_1; (void)x; (void)out; (void)out_rows; (void)blocks_per_row;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q8_0_f32_neon(
+    const void* w_q8,
+    const float* x,
+    float* out,
+    size_t seq_len,
+    size_t out_rows,
+    size_t blocks_per_row,
+    size_t out_stride
+) {
+#if JXVGPU_HAS_ARM_NEON_TU
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ8_0)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row * 32, sizeof(float)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q8 == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const size_t in_cols = blocks_per_row * 32;
+        for (size_t s = 0; s < seq_len; ++s) {
+            const jxvgpu_status_t st = jxvgpu_kernel_matvec_q8_0_f32_neon(
+                w_q8, x + s * in_cols, out + s * out_stride, out_rows, blocks_per_row);
+            if (st != JXVGPU_STATUS_OK) return st;
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q8; (void)x; (void)out; (void)seq_len; (void)out_rows; (void)blocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_f32_neon(
+    const void* w_q6k,
+    const float* x,
+    float* out,
+    size_t seq_len,
+    size_t out_rows,
+    size_t blocks_per_row,
+    size_t out_stride
+) {
+#if JXVGPU_HAS_ARM_NEON_TU
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ6_K)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row * 256, sizeof(float)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q6k == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const size_t in_cols = blocks_per_row * 256;
+        for (size_t s = 0; s < seq_len; ++s) {
+            const jxvgpu_status_t st = jxvgpu_kernel_matvec_q6_k_f32_neon(
+                w_q6k, x + s * in_cols, out + s * out_stride, out_rows, blocks_per_row);
+            if (st != JXVGPU_STATUS_OK) return st;
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q6k; (void)x; (void)out; (void)seq_len; (void)out_rows; (void)blocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
 } // extern "C"

@@ -366,6 +366,98 @@ impl SimdDispatcher {
             ),
         }
     }
+
+    /// Dispatches multi-row GGML `Q4_1` matrix-vector multiply (20 bytes / 32 weights per block, ABI 0.7.0).
+    pub fn dispatch_matvec_q4_1_f32(
+        &self,
+        w_q4_1_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => {
+                CppKernelBridge::matvec_q4_1_f32_avx512(w_q4_1_bytes, x, out)
+            }
+            (SimdTier::Avx2Fma, true) => {
+                CppKernelBridge::matvec_q4_1_f32_avx2(w_q4_1_bytes, x, out)
+            }
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_q4_1_f32_neon(w_q4_1_bytes, x, out),
+            _ => CppKernelBridge::matvec_q4_1_f32_scalar(w_q4_1_bytes, x, out),
+        }
+    }
+
+    /// Dispatches genuine batched GGML `Q8_0` GEMM (`out[seq_len, out_rows] = X * W^T`, ABI 0.7.0).
+    pub fn dispatch_matmul_q8_0_f32(
+        &self,
+        w_q8_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matmul_q8_0_f32_avx512(
+                w_q8_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matmul_q8_0_f32_avx2(
+                w_q8_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+            (SimdTier::Neon, _) => CppKernelBridge::matmul_q8_0_f32_neon(
+                w_q8_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+            _ => CppKernelBridge::matmul_q8_0_f32_scalar(
+                w_q8_bytes, x, out, seq_len, out_rows, in_cols,
+            ),
+        }
+    }
+
+    /// Dispatches genuine batched GGML `Q6_K` GEMM (`out[seq_len, out_rows] = X * W^T`, ABI 0.7.0),
+    /// unpacking each 256-weight superblock once and reusing it across multiple sequence/batch vectors.
+    pub fn dispatch_matmul_q6_k_f32(
+        &self,
+        w_q6k_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matmul_q6_k_f32_avx512(
+                w_q6k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matmul_q6_k_f32_avx2(
+                w_q6k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+            (SimdTier::Neon, _) => CppKernelBridge::matmul_q6_k_f32_neon(
+                w_q6k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+            _ => CppKernelBridge::matmul_q6_k_f32_scalar(
+                w_q6k_bytes,
+                x,
+                out,
+                seq_len,
+                out_rows,
+                in_cols,
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
