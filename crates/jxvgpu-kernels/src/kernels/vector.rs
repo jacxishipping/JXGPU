@@ -5,33 +5,7 @@ use jxvgpu_memory::DeviceBuffer;
 use jxvgpu_scheduler::ParallelExecutor;
 
 use crate::simd::dispatcher::{DispatchMode, DispatchReceipt, SimdDispatcher};
-
-#[derive(Clone, Copy)]
-struct SendMutPtr(*mut f32);
-// SAFETY: Used only to partition disjoint non-overlapping sub-slices `[start..end)` across worker threads.
-unsafe impl Send for SendMutPtr {}
-unsafe impl Sync for SendMutPtr {}
-
-impl SendMutPtr {
-    #[inline]
-    fn get(self) -> *mut f32 {
-        self.0
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SendConstPtr(*const f32);
-// SAFETY: Read-only shared slice valid for the duration of `parallel_for`.
-unsafe impl Send for SendConstPtr {}
-unsafe impl Sync for SendConstPtr {}
-
-impl SendConstPtr {
-    #[inline]
-    fn get(self) -> *const f32 {
-        self.0
-    }
-}
-
+use super::parallel::{SendConstPtr, SendMutPtr};
 /// Kernel 1: Vector addition `out[i] = a[i] + b[i]` with automatic SIMD & parallel dispatch.
 pub fn vector_add_f32(
     dispatcher: &SimdDispatcher,
@@ -54,17 +28,17 @@ pub fn vector_add_f32(
         (executor, receipt.mode)
     {
         let chunk = (a.len() / receipt.worker_threads_used.max(1)).max(16_384);
-        let pa = SendConstPtr(a.as_ptr());
-        let pb = SendConstPtr(b.as_ptr());
-        let pout = SendMutPtr(out.as_mut_ptr());
+        let pa = SendConstPtr::new(a);
+        let pb = SendConstPtr::new(b);
+        let pout = SendMutPtr::new(out);
         let disp = dispatcher.clone();
 
         exec.parallel_for(a.len(), chunk, move |start, end| {
             let len = end - start;
             // SAFETY: Each chunk `[start..end)` is strictly disjoint across worker threads.
-            let sa = unsafe { std::slice::from_raw_parts(pa.get().add(start), len) };
-            let sb = unsafe { std::slice::from_raw_parts(pb.get().add(start), len) };
-            let sout = unsafe { std::slice::from_raw_parts_mut(pout.get().add(start), len) };
+            let sa = unsafe { pa.slice(start, len) };
+            let sb = unsafe { pb.slice(start, len) };
+            let sout = unsafe { pout.slice_mut(start, len) };
             disp.dispatch_vec_add(sa, sb, sout)
         })?;
     } else {
@@ -123,17 +97,17 @@ pub fn vector_mul_f32(
         (executor, receipt.mode)
     {
         let chunk = (a.len() / receipt.worker_threads_used.max(1)).max(16_384);
-        let pa = SendConstPtr(a.as_ptr());
-        let pb = SendConstPtr(b.as_ptr());
-        let pout = SendMutPtr(out.as_mut_ptr());
+        let pa = SendConstPtr::new(a);
+        let pb = SendConstPtr::new(b);
+        let pout = SendMutPtr::new(out);
         let disp = dispatcher.clone();
 
         exec.parallel_for(a.len(), chunk, move |start, end| {
             let len = end - start;
             // SAFETY: Each chunk `[start..end)` is strictly disjoint across worker threads.
-            let sa = unsafe { std::slice::from_raw_parts(pa.get().add(start), len) };
-            let sb = unsafe { std::slice::from_raw_parts(pb.get().add(start), len) };
-            let sout = unsafe { std::slice::from_raw_parts_mut(pout.get().add(start), len) };
+            let sa = unsafe { pa.slice(start, len) };
+            let sb = unsafe { pb.slice(start, len) };
+            let sout = unsafe { pout.slice_mut(start, len) };
             disp.dispatch_vec_mul(sa, sb, sout)
         })?;
     } else {
@@ -163,8 +137,8 @@ pub fn dot_product_f32(
         (executor, receipt.mode)
     {
         let chunk = (a.len() / receipt.worker_threads_used.max(1)).max(16_384);
-        let pa = SendConstPtr(a.as_ptr());
-        let pb = SendConstPtr(b.as_ptr());
+        let pa = SendConstPtr::new(a);
+        let pb = SendConstPtr::new(b);
         let disp = dispatcher.clone();
         let partial_sums = std::sync::Arc::new(Mutex::new(0.0f64));
         let partial_clone = std::sync::Arc::clone(&partial_sums);
@@ -172,8 +146,8 @@ pub fn dot_product_f32(
         exec.parallel_for(a.len(), chunk, move |start, end| {
             let len = end - start;
             // SAFETY: `pa` and `pb` are valid for `[start..end)`.
-            let sa = unsafe { std::slice::from_raw_parts(pa.get().add(start), len) };
-            let sb = unsafe { std::slice::from_raw_parts(pb.get().add(start), len) };
+            let sa = unsafe { pa.slice(start, len) };
+            let sb = unsafe { pb.slice(start, len) };
             let part = disp.dispatch_dot(sa, sb)?;
             if let Ok(mut g) = partial_clone.lock() {
                 *g += part as f64;

@@ -105,4 +105,23 @@ Multithreading adds wakeup and synchronization overhead. Before setting any para
 | `gelu_f32` | Scalar (1T Reference) | 5383.9 | 48.69 | 1.00x | `0.00e0` |
 | `gelu_f32` | AVX-512 (1T SIMD) | 368.4 | 711.48 | **14.61x** | `8.94e-8` |
 
-Parallel (multi-threaded) variants of these four kernels are not yet implemented; the table measures single-threaded SIMD vs Scalar 1T.
+### Parallel Row-Batched Results (`N=1,048,576`, 8 threads)
+
+- **Command:** `cargo run --release -p jxvgpu-cli -- benchmark norm --elements 1048576`
+- **Method:** Row length `1024`; 3 warm-up / 15 measured iterations; 8-thread `ParallelExecutor`; Scalar 1T reference vs AVX-512F 1T vs AVX-512F 8T Parallel Rows.
+- **Threshold:** `ROW_MT_THRESHOLD_ELEMENTS = 1,048,576`. Below it, these kernels stay single-threaded: at `N=262,144` the parallel path measured neutral-to-slower on this host because thread wake-up dominated. At `N=2,097,152` parallel rows measured `17.77x` (LayerNorm), `10.39x` (RMSNorm), `33.56x` (Softmax), and `39.40x` (GELU) vs Scalar 1T.
+
+| Workload | Backend | Mean Latency (us) | Throughput (Melem/s) | Speedup vs Scalar 1T | Speedup vs 1T SIMD | Max Abs Error |
+| --- | --- | --- | --- | --- | --- | --- |
+| `layer_norm_f32` | Scalar (1T Reference) | 3862.5 | 271.47 | 1.00x | — | `0.00e0` |
+| `layer_norm_f32` | AVX-512 (1T SIMD) | 1223.1 | 857.29 | 3.16x | 1.00x | `1.01e-5` |
+| `layer_norm_f32` | AVX-512 (8T Parallel Rows) | 235.0 | 4462.91 | **13.65x** | **5.21x** | `3.58e-7` |
+| `rms_norm_f32` | Scalar (1T Reference) | 2011.1 | 521.39 | 1.00x | — | `0.00e0` |
+| `rms_norm_f32` | AVX-512 (1T SIMD) | 785.3 | 1335.33 | 2.56x | 1.00x | `4.89e-6` |
+| `rms_norm_f32` | AVX-512 (8T Parallel Rows) | 249.1 | 4210.25 | **6.46x** | **3.15x** | `3.58e-7` |
+| `softmax_f32` | Scalar (1T Reference) | 7757.9 | 135.16 | 1.00x | — | `0.00e0` |
+| `softmax_f32` | AVX-512 (1T SIMD) | 835.5 | 1255.07 | 9.29x | 1.00x | `3.93e-11` |
+| `softmax_f32` | AVX-512 (8T Parallel Rows) | 276.2 | 3796.99 | **29.22x** | **3.03x** | `4.66e-10` |
+| `gelu_f32` | Scalar (1T Reference) | 12391.7 | 84.62 | 1.00x | — | `0.00e0` |
+| `gelu_f32` | AVX-512 (1T SIMD) | 887.9 | 1181.01 | 13.96x | 1.00x | `8.94e-8` |
+| `gelu_f32` | AVX-512 (8T Parallel Rows) | 371.6 | 2821.94 | **34.61x** | **2.39x** | `8.94e-8` |

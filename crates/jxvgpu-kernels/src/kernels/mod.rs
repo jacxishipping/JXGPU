@@ -1,6 +1,7 @@
 pub mod activation;
 pub mod matrix;
 pub mod normalization;
+mod parallel;
 pub mod quantization;
 pub mod reduction;
 pub mod softmax;
@@ -36,11 +37,11 @@ pub fn list_registered_kernels(active_isa: SimdTier) -> Vec<KernelDescriptor> {
         (4, "matmul", "matrix", &["f32"][..], true, true),
         (5, "matrix_transpose", "matrix", &["f32"][..], false, false),
         (6, "dot_product", "vector", &["f32"][..], true, true),
-        (7, "softmax", "activation", &["f32"][..], true, false),
+        (7, "softmax", "activation", &["f32"][..], true, true),
         (8, "relu", "activation", &["f32"][..], true, false),
-        (9, "gelu", "activation", &["f32"][..], true, false),
-        (10, "layer_norm", "normalization", &["f32"][..], true, false),
-        (11, "rms_norm", "normalization", &["f32"][..], true, false),
+        (9, "gelu", "activation", &["f32"][..], true, true),
+        (10, "layer_norm", "normalization", &["f32"][..], true, true),
+        (11, "rms_norm", "normalization", &["f32"][..], true, true),
         (12, "quantize_i8", "quantization", &["f32->i8"][..], false, false),
         (13, "dequantize_i8", "quantization", &["i8->f32"][..], false, false),
         (14, "tensor_copy", "memory", &["f32", "u8"][..], false, false),
@@ -133,8 +134,19 @@ impl KernelEngine {
         self.dispatcher.dispatch_softmax(input, out)
     }
 
+    /// Row-batched SIMD + parallel Softmax over `[rows, row_len]`.
+    pub fn softmax_rows_f32(
+        &self,
+        input: &[f32],
+        out: &mut [f32],
+        row_len: usize,
+    ) -> JxResult<()> {
+        softmax::softmax_rows_f32(&self.dispatcher, Some(&self.executor), input, out, row_len)
+    }
+
+    /// Elementwise SIMD + parallel GELU.
     pub fn gelu_f32(&self, input: &[f32], out: &mut [f32]) -> JxResult<()> {
-        self.dispatcher.dispatch_gelu(input, out)
+        activation::gelu_f32_dispatch(&self.dispatcher, Some(&self.executor), input, out)
     }
 
     pub fn layer_norm_f32(
@@ -149,6 +161,29 @@ impl KernelEngine {
             .dispatch_layer_norm(input, weight, bias, out, eps)
     }
 
+    /// Row-batched SIMD + parallel LayerNorm over `[rows, row_len]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_norm_rows_f32(
+        &self,
+        input: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        row_len: usize,
+        eps: f32,
+    ) -> JxResult<()> {
+        normalization::layer_norm_rows_f32(
+            &self.dispatcher,
+            Some(&self.executor),
+            input,
+            weight,
+            bias,
+            out,
+            row_len,
+            eps,
+        )
+    }
+
     pub fn rms_norm_f32(
         &self,
         input: &[f32],
@@ -157,5 +192,115 @@ impl KernelEngine {
         eps: f32,
     ) -> JxResult<()> {
         self.dispatcher.dispatch_rms_norm(input, weight, out, eps)
+    }
+
+    /// Row-batched SIMD + parallel RMSNorm over `[rows, row_len]`.
+    pub fn rms_norm_rows_f32(
+        &self,
+        input: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        row_len: usize,
+        eps: f32,
+    ) -> JxResult<()> {
+        normalization::rms_norm_rows_f32(
+            &self.dispatcher,
+            Some(&self.executor),
+            input,
+            weight,
+            out,
+            row_len,
+            eps,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jxvgpu_core::detect_cpu_capabilities;
+    use jxvgpu_scheduler::{SchedulerConfig, SchedulingPolicy};
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn parallel_row_normalization_matches_scalar_reference() {
+        let host = detect_cpu_capabilities().expect("host detection");
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            4,
+            SchedulingPolicy::Balanced,
+        )));
+        let engine = KernelEngine::new(&host, None, Arc::clone(&exec));
+        let disp_scalar = SimdDispatcher::new(&host, Some(SimdTier::Scalar), 1);
+
+        let row_len = 512;
+        let rows = 2_048; // 1,048,576 elements: at ROW_MT_THRESHOLD_ELEMENTS
+        let n = row_len * rows;
+        let input: Vec<f32> = (0..n).map(|i| ((i % 251) as f32 - 125.0) * 0.01).collect();
+        let weight: Vec<f32> = (0..row_len).map(|i| 1.0 + (i % 7) as f32 * 0.01).collect();
+        let bias: Vec<f32> = (0..row_len).map(|i| ((i % 5) as f32 - 2.0) * 0.01).collect();
+
+        let mut expected = vec![0.0f32; n];
+        let mut actual = vec![0.0f32; n];
+
+        for row in 0..rows {
+            let range = row * row_len..(row + 1) * row_len;
+            disp_scalar
+                .dispatch_layer_norm(
+                    &input[range.clone()],
+                    &weight,
+                    Some(&bias),
+                    &mut expected[range],
+                    1e-5,
+                )
+                .unwrap();
+        }
+        engine
+            .layer_norm_rows_f32(&input, &weight, Some(&bias), &mut actual, row_len, 1e-5)
+            .unwrap();
+        assert!(
+            max_abs_diff(&expected, &actual) < 2e-4,
+            "layer_norm parallel rows mismatch"
+        );
+
+        for row in 0..rows {
+            let range = row * row_len..(row + 1) * row_len;
+            disp_scalar
+                .dispatch_rms_norm(&input[range.clone()], &weight, &mut expected[range], 1e-5)
+                .unwrap();
+        }
+        engine
+            .rms_norm_rows_f32(&input, &weight, &mut actual, row_len, 1e-5)
+            .unwrap();
+        assert!(
+            max_abs_diff(&expected, &actual) < 2e-4,
+            "rms_norm parallel rows mismatch"
+        );
+
+        for row in 0..rows {
+            let range = row * row_len..(row + 1) * row_len;
+            disp_scalar
+                .dispatch_softmax(&input[range.clone()], &mut expected[range])
+                .unwrap();
+        }
+        engine.softmax_rows_f32(&input, &mut actual, row_len).unwrap();
+        assert!(
+            max_abs_diff(&expected, &actual) < 2e-6,
+            "softmax parallel rows mismatch"
+        );
+
+        disp_scalar.dispatch_gelu(&input, &mut expected).unwrap();
+        engine.gelu_f32(&input, &mut actual).unwrap();
+        assert!(
+            max_abs_diff(&expected, &actual) < 2e-5,
+            "gelu parallel mismatch"
+        );
+
+        exec.shutdown();
     }
 }

@@ -19,6 +19,9 @@ cargo run --release -p jxvgpu-cli -- benchmark --json > benchmark_results.json
 # Targeted workloads with custom dimensions
 cargo run --release -p jxvgpu-cli -- benchmark vector --elements 4194304
 cargo run --release -p jxvgpu-cli -- benchmark norm --elements 262144
+# Norm/activation parallel-row cases are included automatically when N >= 1,048,576
+# (ROW_MT_THRESHOLD_ELEMENTS); below that they stay single-threaded by design.
+cargo run --release -p jxvgpu-cli -- benchmark norm --elements 1048576
 cargo run --release -p jxvgpu-cli -- benchmark matmul --dim 512
 cargo run --release -p jxvgpu-cli -- benchmark tensor --batch 2 --seq 128 --hidden 256
 cargo run --release -p jxvgpu-cli -- benchmark ai --layers 2 --hidden 256 --prompt-len 16 --gen-tokens 8

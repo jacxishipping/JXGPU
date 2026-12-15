@@ -8,6 +8,11 @@ use crate::simd::{avx2, avx512, neon, scalar, x86};
 /// Below this threshold, single-threaded SIMD avoids thread-pool wakeup overhead.
 pub const VECTOR_MT_THRESHOLD_ELEMENTS: usize = 65_536;
 
+/// Minimum length for row-batched normalization/activation kernels before engaging
+/// multithreading. These kernels are memory-bandwidth bound and the 8-thread host
+/// measured a crossover near 1M elements; below it, thread wakeup dominates.
+pub const ROW_MT_THRESHOLD_ELEMENTS: usize = 1_048_576;
+
 /// Minimum matrix multiplication FLOP count (`2 * M * K * N`) before engaging multithreading.
 pub const MATMUL_MT_THRESHOLD_FLOPS: u64 = 2 * 64 * 64 * 64;
 
@@ -68,8 +73,13 @@ impl SimdDispatcher {
         self.max_threads
     }
 
-    pub fn plan_vector(&self, kernel_name: &str, elements: usize) -> DispatchReceipt {
-        let use_mt = self.max_threads > 1 && elements >= VECTOR_MT_THRESHOLD_ELEMENTS;
+    fn plan_with_threshold(
+        &self,
+        kernel_name: &str,
+        elements: usize,
+        mt_threshold: usize,
+    ) -> DispatchReceipt {
+        let use_mt = self.max_threads > 1 && elements >= mt_threshold;
         let threads = if use_mt { self.max_threads } else { 1 };
         let mode = match (self.selected_isa, use_mt) {
             (SimdTier::Scalar, false) => DispatchMode::SingleThreadedScalar,
@@ -84,6 +94,16 @@ impl SimdDispatcher {
             worker_threads_used: threads,
             workload_elements: elements,
         }
+    }
+
+    pub fn plan_vector(&self, kernel_name: &str, elements: usize) -> DispatchReceipt {
+        self.plan_with_threshold(kernel_name, elements, VECTOR_MT_THRESHOLD_ELEMENTS)
+    }
+
+    /// Plans row-batched normalization/activation work with the calibrated
+    /// [`ROW_MT_THRESHOLD_ELEMENTS`] crossover.
+    pub fn plan_rows(&self, kernel_name: &str, elements: usize) -> DispatchReceipt {
+        self.plan_with_threshold(kernel_name, elements, ROW_MT_THRESHOLD_ELEMENTS)
     }
 
     pub fn plan_matmul(&self, m: usize, k: usize, n: usize) -> DispatchReceipt {

@@ -1,7 +1,7 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-15  
-**Current Phase:** Production Completion — **Phase R3 (CPU & SIMD Optimization) in progress** (SIMD normalization/activation complete; remaining items tracked in Session 9)
+**Current Phase:** Production Completion — **Phase R3 (CPU & SIMD Optimization) in progress** (SIMD + parallel normalization/activation complete; remaining items tracked in Session 9)
 
 ---
 
@@ -12,16 +12,17 @@
 - **Rust FFI & Dispatch:** Added length-validated `CppKernelBridge` wrappers, `SimdDispatcher::{dispatch_layer_norm, dispatch_softmax, dispatch_gelu}`, and `KernelEngine` methods.
 - **Integration:** Tensor `gelu`, `softmax_last_dim`, `layer_norm`, and `rms_norm` now use the SIMD dispatcher; GQA attention softmax now uses the dispatcher; kernel catalog SIMD flags updated for `softmax`, `gelu`, and `layer_norm`.
 - **Benchmarks:** Added `jxvgpu benchmark norm --elements N`, comparing LayerNorm/RMSNorm/Softmax/GELU Scalar 1T vs best SIMD 1T.
+- **Parallel Row-Batched Variants:** LayerNorm, RMSNorm, Softmax, and GELU now partition disjoint rows/elements across `ParallelExecutor` workers, with shared `SendConstPtr`/`SendMutPtr` helpers and `ROW_MT_THRESHOLD_ELEMENTS = 1,048,576` calibrated so medium workloads stay single-threaded (measured crossover: parallel rows beat 1T SIMD by 2.39x–5.21x at `N=1,048,576`; the 256K path was neutral-to-slower).
 
 ### 2. Validation
 | Suite | Command | Result |
 | --- | --- | --- |
 | Workspace tests | `cargo test --workspace` | PASS (all crates, including SIMD-vs-scalar kernel test) |
 | Strict clippy | `cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) |
-| Release benchmark | `cargo run --release -p jxvgpu-cli -- benchmark norm --elements 262144` | PASS (AVX-512 speedups 3.05x–14.61x; max abs error ≤ 1.91e-6) |
+| Release benchmark (1T) | `cargo run --release -p jxvgpu-cli -- benchmark norm --elements 262144` | PASS (AVX-512 speedups 3.99x–10.40x; max abs error ≤ 1.91e-6) |
+| Release benchmark (8T rows) | `cargo run --release -p jxvgpu-cli -- benchmark norm --elements 1048576` | PASS (parallel rows 6.46x–34.61x vs Scalar 1T; max abs error ≤ 3.58e-7) |
 
 ### 3. Remaining Phase R3 Work
-- Parallel (multi-threaded) variants for LayerNorm/Softmax/GELU (currently single-threaded SIMD).
 - ARM NEON runtime validation on aarch64 hardware (kernels are compile-guarded but unverified on this x86_64 host).
 - Standalone C++20 ABI test execution via CMake/MSVC (CMake and `cl` are not available in this shell; the C++ kernels compile through Cargo's `cc` build).
 - Re-run real GGUF `llama.cpp` parity after the dispatcher wiring, and continue batched prefill GEMM optimization.

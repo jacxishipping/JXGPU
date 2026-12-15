@@ -17,8 +17,9 @@ use jxvgpu_device::{
     DeviceConfig, DeviceHealth, DeviceManager, ResourceUsageSummary, SchedulingHint, VirtualDevice,
 };
 use jxvgpu_kernels::{
-    list_registered_kernels, matmul_f32, vector_add_f32, KernelDescriptor, KernelEngine,
-    SimdDispatcher,
+    gelu_f32_dispatch, layer_norm_rows_f32, list_registered_kernels, matmul_f32,
+    rms_norm_rows_f32, softmax_rows_f32, vector_add_f32, KernelDescriptor, KernelEngine,
+    SimdDispatcher, ROW_MT_THRESHOLD_ELEMENTS,
 };
 use jxvgpu_memory::{MemoryPolicy, MemorySnapshot, VirtualMemoryEngine};
 use jxvgpu_monitor::{
@@ -406,6 +407,87 @@ impl JxVgpuRuntime {
             best_isa,
             |d, out| d.dispatch_gelu(&input, out),
         )?);
+
+        // Parallel row-batched variants above the calibrated crossover.
+        if n >= ROW_MT_THRESHOLD_ELEMENTS {
+            // Parallel row-batched variants (row length chosen to evenly divide `n`).
+            let row_len = [1024usize, 256, 64, 1]
+                .into_iter()
+                .find(|r| n.is_multiple_of(*r))
+                .unwrap_or(1);
+            let weight_rows: Vec<f32> = (0..row_len).map(|i| 1.0 + (i % 7) as f32 * 0.01).collect();
+            let bias_rows: Vec<f32> = (0..row_len)
+                .map(|i| ((i % 5) as f32 - 2.0) * 0.01)
+                .collect();
+            let threads = self.host.logical_cores.max(1);
+            let exec = ParallelExecutor::new(SchedulerConfig::for_workers(
+                threads,
+                SchedulingPolicy::Throughput,
+            ));
+            let disp_mt = SimdDispatcher::new(&self.host, None, threads);
+
+            cases.extend(benchmark_rows_op(
+                "layer_norm_f32",
+                n,
+                warmup,
+                iters,
+                &disp_scalar,
+                &disp_mt,
+                &exec,
+                best_isa,
+                threads,
+                |d, e, out| {
+                    layer_norm_rows_f32(
+                        d,
+                        e,
+                        &input,
+                        &weight_rows,
+                        Some(&bias_rows),
+                        out,
+                        row_len,
+                        1e-5,
+                    )
+                },
+            )?);
+            cases.extend(benchmark_rows_op(
+                "rms_norm_f32",
+                n,
+                warmup,
+                iters,
+                &disp_scalar,
+                &disp_mt,
+                &exec,
+                best_isa,
+                threads,
+                |d, e, out| {
+                    rms_norm_rows_f32(d, e, &input, &weight_rows, out, row_len, 1e-5)
+                },
+            )?);
+            cases.extend(benchmark_rows_op(
+                "softmax_f32",
+                n,
+                warmup,
+                iters,
+                &disp_scalar,
+                &disp_mt,
+                &exec,
+                best_isa,
+                threads,
+                |d, e, out| softmax_rows_f32(d, e, &input, out, row_len),
+            )?);
+            cases.extend(benchmark_rows_op(
+                "gelu_f32",
+                n,
+                warmup,
+                iters,
+                &disp_scalar,
+                &disp_mt,
+                &exec,
+                best_isa,
+                threads,
+                |d, e, out| gelu_f32_dispatch(d, e, &input, out),
+            )?);
+        }
 
         Ok(self.wrap_benchmark_report(cases))
     }
@@ -1213,6 +1295,60 @@ where
             max_abs_error_vs_ref: max_abs_diff(&ref_out, &simd_out),
         },
     ])
+}
+
+/// Benchmarks one row-batched kernel in parallel against its Scalar 1T reference.
+#[allow(clippy::too_many_arguments)]
+fn benchmark_rows_op<F>(
+    workload: &str,
+    n: usize,
+    warmup: usize,
+    iters: usize,
+    disp_scalar: &SimdDispatcher,
+    disp_mt: &SimdDispatcher,
+    exec: &ParallelExecutor,
+    best_isa: SimdTier,
+    threads: usize,
+    mut run: F,
+) -> JxResult<Vec<BenchmarkCaseResult>>
+where
+    F: FnMut(&SimdDispatcher, Option<&ParallelExecutor>, &mut [f32]) -> JxResult<()>,
+{
+    let mut ref_out = vec![0.0f32; n];
+    let mut mt_out = vec![0.0f32; n];
+
+    for _ in 0..warmup {
+        run(disp_scalar, None, &mut ref_out)?;
+    }
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        run(disp_scalar, None, &mut ref_out)?;
+    }
+    let scalar_us = (t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)).max(0.01);
+
+    for _ in 0..warmup {
+        run(disp_mt, Some(exec), &mut mt_out)?;
+    }
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        run(disp_mt, Some(exec), &mut mt_out)?;
+    }
+    let mt_us = (t1.elapsed().as_secs_f64() * 1e6 / (iters as f64)).max(0.01);
+
+    Ok(vec![BenchmarkCaseResult {
+        workload: workload.to_string(),
+        backend_label: format!("{best_isa} ({threads}T Parallel Rows)"),
+        isa: best_isa,
+        threads,
+        dimensions: format!("N={n}"),
+        warmup_iterations: warmup,
+        measured_iterations: iters,
+        mean_latency_us: mt_us,
+        throughput_value: n as f64 / mt_us,
+        throughput_unit: "Melem/s".to_string(),
+        speedup_vs_scalar_1t: scalar_us / mt_us,
+        max_abs_error_vs_ref: max_abs_diff(&ref_out, &mt_out),
+    }])
 }
 
 #[cfg(test)]

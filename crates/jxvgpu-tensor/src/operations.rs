@@ -181,15 +181,9 @@ impl Tensor {
         let last_dim = *self.shape().dims().last().unwrap_or(&1);
         let src = self.to_f32_vec()?;
         let mut out = vec![0.0f32; src.len()];
-        let rows = src.len() / last_dim;
-
-        for r in 0..rows {
-            let start = r * last_dim;
-            let end = start + last_dim;
-            self.backend
-                .kernels()
-                .softmax_f32(&src[start..end], &mut out[start..end])?;
-        }
+        self.backend
+            .kernels()
+            .softmax_rows_f32(&src, &mut out, last_dim)?;
         Tensor::from_f32(&self.backend, self.shape().clone(), &out)
     }
 
@@ -204,19 +198,9 @@ impl Tensor {
 
         let src = self.to_f32_vec()?;
         let mut out = vec![0.0f32; src.len()];
-        let rows = src.len() / last_dim;
-
-        for r in 0..rows {
-            let start = r * last_dim;
-            let end = start + last_dim;
-            self.backend.kernels().layer_norm_f32(
-                &src[start..end],
-                weight,
-                bias,
-                &mut out[start..end],
-                eps,
-            )?;
-        }
+        self.backend
+            .kernels()
+            .layer_norm_rows_f32(&src, weight, bias, &mut out, last_dim, eps)?;
         Tensor::from_f32(&self.backend, self.shape().clone(), &out)
     }
 
@@ -232,18 +216,9 @@ impl Tensor {
 
         let src = self.to_f32_vec()?;
         let mut out = vec![0.0f32; src.len()];
-        let rows = src.len() / last_dim;
-
-        for r in 0..rows {
-            let start = r * last_dim;
-            let end = start + last_dim;
-            self.backend.kernels().rms_norm_f32(
-                &src[start..end],
-                weight,
-                &mut out[start..end],
-                eps,
-            )?;
-        }
+        self.backend
+            .kernels()
+            .rms_norm_rows_f32(&src, weight, &mut out, last_dim, eps)?;
         Tensor::from_f32(&self.backend, self.shape().clone(), &out)
     }
 }
