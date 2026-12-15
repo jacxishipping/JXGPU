@@ -121,3 +121,40 @@ with jxvgpu.Device(max_threads=4) as dev:
 | `jxvgpu server status` | Display distributed coordinator protocol & security status |
 | `jxvgpu worker status` | Display local worker node hardware readiness & quotas |
 | `jxvgpu worker join --coordinator ADDR --worker-id ID --pki-dir DIR` | Connect a remote CPU machine to a Coordinator over mTLS |
+
+---
+
+## 6. AI Model Inference, Streaming & Continuous Batching SDK (ABI `0.2.0`)
+
+Added backward-compatibly in SDK ABI `0.2.0` across Rust, C11, C++20 RAII, and Python 3:
+
+### C11 ABI (`bindings/c/jxvgpu.h`)
+- `jxvgpu_generation_config_default()` — deterministic greedy `JxVgpuGenerationConfigC`.
+- `jxvgpu_model_load_gguf(device, path_utf8, max_context_len, &out_model)` — zero-copy OS `mmap` GGUF model bound to the device's RAM budget, SIMD dispatcher, and parallel worker pool.
+- `jxvgpu_model_destroy(model)` — releases model weights and memory guards (`NULL` is a safe no-op).
+- `jxvgpu_model_info_json(model)` — returns validated spec & memory breakdown JSON (free via `jxvgpu_string_free`).
+- `jxvgpu_model_generate_text_json(model, prompt_utf8, config, &out_json)` — single-request generation.
+- `jxvgpu_model_generate_stream_json(model, prompt_utf8, config, callback, user_data, &out_json)` — token-by-token streaming; returning non-zero from `JxVgpuTokenCallback` stops generation cleanly.
+- `jxvgpu_model_generate_batch_json(model, prompts_utf8, num_prompts, max_batch_size, config, &out_json)` — genuine continuous batched decode via `ContinuousBatchScheduler`.
+
+### C++20 RAII (`bindings/cpp/jxvgpu.hpp`)
+```cpp
+auto device = jxvgpu::Device::create_cpu(4, 2ULL * 1024 * 1024 * 1024);
+auto model = device.load_gguf_model("model.gguf", 512);
+auto cfg = jxvgpu::Model::default_generation_config();
+cfg.max_new_tokens = 64;
+model.generate_stream_json("Once upon a time", [](uint32_t, std::string_view delta, size_t) {
+    std::fwrite(delta.data(), 1, delta.size(), stdout);
+    return true; // return false to stop early
+}, &cfg);
+```
+
+### Python 3 (`bindings/python/jxvgpu.py`)
+```python
+with jxvgpu.Device(max_threads=4) as dev:
+    with dev.load_gguf_model("model.gguf", max_context_len=512) as model:
+        cfg = jxvgpu.GenerationConfig(max_new_tokens=64, temperature=0.0)
+        for tok in model.iter_stream("Once upon a time", config=cfg):
+            print(tok["text_delta"], end="", flush=True)
+        batch = model.generate_batch(["Prompt A", "Prompt B"], max_batch_size=2, config=cfg)
+```

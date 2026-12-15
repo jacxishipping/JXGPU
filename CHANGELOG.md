@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Added & Optimized — C++20 Kernel ABI `0.7.0` & Public SDK ABI `0.2.0`
+- **C++20 Kernel ABI `0.7.0`:**
+  - Added SIMD `jxvgpu_kernel_matvec_q4_1_f32` (`Scalar`, `AVX2+FMA+F16C`, `AVX-512F+F16C`, `ARM NEON`) eliminating the scalar Rust fallback on `Q4_1` tensors.
+  - Added genuine batched `jxvgpu_kernel_matmul_q8_0_f32` and `jxvgpu_kernel_matmul_q6_k_f32` across all four ISA backends, unpacking each weight block / 256-weight `Q6_K` superblock once per batch tile.
+  - Eliminated ZMM accumulator stack spills across all batch sizes `BS = 1..8` via C++20 compile-time `template <size_t BS>` specialization in `cpp/kernels/kernels_avx512.cpp`.
+  - **Measured end-to-end batched decode speedups (4T AVX-512, 100% exact parity):**
+    - `stories15M-q8_0.gguf` (`B=16`): `1.53× → 2.68×` (`823.0 agg tok/s`).
+    - `TinyLlama-1.1B-Chat-v1.0.Q4_0.gguf` (`B=2/4/8`): `17.7 / 25.3 / 28.8 agg tok/s` (`2.47×` at `B=8`).
+    - `Llama-3.2-3B-Instruct-Q4_0.gguf` (`B=1/2/4`): `3.7 / 5.4 / 7.2 agg tok/s` (`2.84×` faster at `B=2`, `2.25×` faster at `B=4`, `1.97×` scaling vs `B=1`).
+- **Public SDK ABI `0.2.0` (Backward-Compatible Extension):**
+  - Added `VirtualDeviceHandle::load_gguf_model()` and `VirtualModelHandle` (`info`, `generate_text`, `generate_text_streaming`, `generate_text_batch`) in `jxvgpu-api`.
+  - Added `jxvgpu_generation_config_default`, `jxvgpu_model_load_gguf`, `jxvgpu_model_destroy`, `jxvgpu_model_info_json`, `jxvgpu_model_generate_text_json`, `jxvgpu_model_generate_stream_json` (with `JxVgpuTokenCallback` early-stop cancellation), and `jxvgpu_model_generate_batch_json` to the stable C11 ABI (`bindings/c/jxvgpu.h`).
+  - Added RAII `jxvgpu::Model` (with exception-safe callback trampoline) in `bindings/cpp/jxvgpu.hpp` and `jxvgpu.Model` (`generate`, `stream`, `iter_stream` early-break cancellation generator, `generate_batch`) in `bindings/python/jxvgpu.py`, verified end-to-end against real pretrained `stories15M-q4_0.gguf`.
+
 ## [0.2.0-rc.3] - 2026-12-15
 
 ### Added & Optimized — C++20 Kernel ABI `0.6.0`, 1B/3B Pretrained GQA & Llama-3.2 BPE Support
