@@ -1353,3 +1353,252 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q5_1_q8_0_scalar(
 }
 
 } // extern "C"
+
+/* --- ABI 0.11.0 Batched ActQ8_0 GEMM (Scalar Reference) --- */
+namespace {
+template <typename RawBlk, size_t ActPerBlk, typename MatvecFn>
+inline jxvgpu_status_t matmul_q8_0_scalar_driver(
+    const void* w,
+    const jxvgpu_act_q8_0_block_t* qx,
+    float* out,
+    size_t seq_len,
+    size_t out_rows,
+    size_t blocks_per_row,
+    size_t out_stride,
+    MatvecFn matvec_fn
+) {
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlk)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row * ActPerBlk, sizeof(jxvgpu_act_q8_0_block_t)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w == nullptr || (blocks_per_row > 0 && qx == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    const size_t act_stride = blocks_per_row * ActPerBlk;
+    for (size_t s = 0; s < seq_len; ++s) {
+        const jxvgpu_status_t st = matvec_fn(w, qx + s * act_stride, out + s * out_stride, out_rows, blocks_per_row);
+        if (st != JXVGPU_STATUS_OK) return st;
+    }
+    return JXVGPU_STATUS_OK;
+}
+} // namespace
+
+extern "C" {
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_scalar(
+    const void* w_q4, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+    return matmul_q8_0_scalar_driver<RawBlockQ4_0, 1>(
+        w_q4, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q4_0_q8_0_scalar);
+}
+jxvgpu_status_t jxvgpu_kernel_matmul_q8_0_q8_0_scalar(
+    const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+    return matmul_q8_0_scalar_driver<RawBlockQ8_0, 1>(
+        w_q8, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q8_0_q8_0_scalar);
+}
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_q8_0_scalar(
+    const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+    return matmul_q8_0_scalar_driver<RawBlockQ5_0, 1>(
+        w_q5, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q5_0_q8_0_scalar);
+}
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_1_q8_0_scalar(
+    const void* w_q5_1, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+    return matmul_q8_0_scalar_driver<RawBlockQ5_1, 1>(
+        w_q5_1, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q5_1_q8_0_scalar);
+}
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_q8_0_scalar(
+    const void* w_q4k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+    return matmul_q8_0_scalar_driver<RawBlockQ4_K, 8>(
+        w_q4k, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q4_k_q8_0_scalar);
+}
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_k_q8_0_scalar(
+    const void* w_q5k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+    return matmul_q8_0_scalar_driver<RawBlockQ5_K, 8>(
+        w_q5k, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q5_k_q8_0_scalar);
+}
+jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_q8_0_scalar(
+    const void* w_q6k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+    return matmul_q8_0_scalar_driver<RawBlockQ6_K, 8>(
+        w_q6k, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q6_k_q8_0_scalar);
+}
+
+} // extern "C"
+
+namespace {
+#pragma pack(push, 1)
+struct RawBlockQ3_K {
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    uint16_t d_f16;
+};
+#pragma pack(pop)
+static_assert(sizeof(RawBlockQ3_K) == 110, "RawBlockQ3_K must be 110 bytes");
+
+inline void unpack_q3_k_scales_scalar(const uint8_t scales[12], int8_t out_sc[16]) noexcept {
+    uint32_t aux[4];
+    std::memcpy(aux, scales, 12);
+    const uint32_t tmp = aux[2];
+    constexpr uint32_t kmask1 = 0x03030303u;
+    constexpr uint32_t kmask2 = 0x0f0f0f0fu;
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    uint8_t raw[16];
+    std::memcpy(raw, aux, 16);
+    for (int i = 0; i < 16; ++i) {
+        out_sc[i] = static_cast<int8_t>(static_cast<int32_t>(raw[i]) - 32);
+    }
+}
+} // namespace
+
+extern "C" {
+
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_f32_scalar(
+    const void* w_q3k, const float* x, float* out, size_t out_rows, size_t blocks_per_row
+) {
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ3_K))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q3k == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ3_K*>(w_q3k);
+        for (size_t r = 0; r < out_rows; ++r) {
+            const RawBlockQ3_K* row = base + r * blocks_per_row;
+            double sum = 0.0;
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+                const RawBlockQ3_K& blk = row[b];
+                const double d_all = static_cast<double>(f16_bits_to_f32(blk.d_f16));
+                int8_t sc[16];
+                unpack_q3_k_scales_scalar(blk.scales, sc);
+                const float* xb = x + b * 256;
+                size_t is = 0;
+                uint8_t m = 1;
+                size_t xi = 0;
+                for (size_t nh = 0; nh < 2; ++nh) {
+                    const uint8_t* q = blk.qs + nh * 32;
+                    for (size_t j = 0; j < 4; ++j) {
+                        const uint32_t shift = static_cast<uint32_t>(j * 2);
+                        const double dl0 = d_all * static_cast<double>(sc[is++]);
+                        double acc0 = 0.0;
+                        for (size_t l = 0; l < 16; ++l) {
+                            const int32_t qv = static_cast<int32_t>((q[l] >> shift) & 3u) - ((blk.hmask[l] & m) ? 0 : 4);
+                            acc0 += static_cast<double>(qv) * static_cast<double>(xb[xi++]);
+                        }
+                        sum += dl0 * acc0;
+                        const double dl1 = d_all * static_cast<double>(sc[is++]);
+                        double acc1 = 0.0;
+                        for (size_t l = 16; l < 32; ++l) {
+                            const int32_t qv = static_cast<int32_t>((q[l] >> shift) & 3u) - ((blk.hmask[l] & m) ? 0 : 4);
+                            acc1 += static_cast<double>(qv) * static_cast<double>(xb[xi++]);
+                        }
+                        sum += dl1 * acc1;
+                        m = static_cast<uint8_t>(m << 1);
+                    }
+                }
+            }
+            out[r] = static_cast<float>(sum);
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_f32_scalar(
+    const void* w_q3k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride
+) {
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ3_K)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row * 256, sizeof(float)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q3k == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    const size_t in_cols = blocks_per_row * 256;
+    for (size_t s = 0; s < seq_len; ++s) {
+        const jxvgpu_status_t st = jxvgpu_kernel_matvec_q3_k_f32_scalar(
+            w_q3k, x + s * in_cols, out + s * out_stride, out_rows, blocks_per_row);
+        if (st != JXVGPU_STATUS_OK) return st;
+    }
+    return JXVGPU_STATUS_OK;
+}
+
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_q8_0_scalar(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row
+) {
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ3_K))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q3k == nullptr || (blocks_per_row > 0 && qx == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ3_K*>(w_q3k);
+        for (size_t r = 0; r < out_rows; ++r) {
+            const RawBlockQ3_K* row = base + r * blocks_per_row;
+            float sum = 0.0f;
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+                const RawBlockQ3_K& blk = row[b];
+                const float d = f16_bits_to_f32(blk.d_f16);
+                int8_t sc[16];
+                unpack_q3_k_scales_scalar(blk.scales, sc);
+                float blk_sum = 0.0f;
+                for (size_t nh = 0; nh < 2; ++nh) {
+                    const uint8_t* q = blk.qs + nh * 32;
+                    for (size_t j = 0; j < 4; ++j) {
+                        const size_t k = nh * 4 + j;
+                        const uint32_t shift = static_cast<uint32_t>(j * 2);
+                        const uint8_t m = static_cast<uint8_t>(1u << k);
+                        const jxvgpu_act_q8_0_block_t& qb = qx[b * 8 + k];
+                        int32_t s0 = 0, s1 = 0;
+                        for (size_t l = 0; l < 16; ++l) {
+                            const int32_t qv = static_cast<int32_t>((q[l] >> shift) & 3u) - ((blk.hmask[l] & m) ? 0 : 4);
+                            s0 += qv * static_cast<int32_t>(qb.qs[l]);
+                        }
+                        for (size_t l = 16; l < 32; ++l) {
+                            const int32_t qv = static_cast<int32_t>((q[l] >> shift) & 3u) - ((blk.hmask[l] & m) ? 0 : 4);
+                            s1 += qv * static_cast<int32_t>(qb.qs[l]);
+                        }
+                        blk_sum += qb.d * static_cast<float>(
+                            s0 * static_cast<int32_t>(sc[2 * k + 0]) + s1 * static_cast<int32_t>(sc[2 * k + 1]));
+                    }
+                }
+                sum += d * blk_sum;
+            }
+            out[r] = sum;
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_0_scalar(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride
+) {
+    return matmul_q8_0_scalar_driver<RawBlockQ3_K, 8>(
+        w_q3k, qx, out, seq_len, out_rows, blocks_per_row, out_stride, jxvgpu_kernel_matvec_q3_k_q8_0_scalar);
+}
+
+} // extern "C"

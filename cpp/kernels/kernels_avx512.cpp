@@ -2189,3 +2189,183 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q5_1_f32_avx512(
 }
 
 } // extern "C"
+
+#if JXVGPU_HAS_X86_AVX512_TU
+namespace {
+#pragma pack(push, 1)
+struct RawBlockQ3_K {
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    uint16_t d_f16;
+};
+#pragma pack(pop)
+static_assert(sizeof(RawBlockQ3_K) == 110, "RawBlockQ3_K must be 110 bytes");
+
+inline void unpack_q3_k_scales_512(const uint8_t scales[12], int8_t out_sc[16]) noexcept {
+    uint32_t aux[4];
+    std::memcpy(aux, scales, 12);
+    const uint32_t tmp = aux[2];
+    constexpr uint32_t kmask1 = 0x03030303u;
+    constexpr uint32_t kmask2 = 0x0f0f0f0fu;
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    uint8_t raw[16];
+    std::memcpy(raw, aux, 16);
+    for (int i = 0; i < 16; ++i) {
+        out_sc[i] = static_cast<int8_t>(static_cast<int32_t>(raw[i]) - 32);
+    }
+}
+} // namespace
+#endif
+
+extern "C" {
+
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_f32_avx512(
+    const void* w_q3k, const float* x, float* out, size_t out_rows, size_t blocks_per_row
+) {
+#if JXVGPU_HAS_X86_AVX512_TU
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ3_K))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q3k == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ3_K*>(w_q3k);
+        const __m512i mask3 = _mm512_set1_epi32(3);
+        const __m512i four32 = _mm512_set1_epi32(4);
+        const __m512i zero32 = _mm512_setzero_si512();
+        for (size_t r = 0; r < out_rows; ++r) {
+            const RawBlockQ3_K* row = base + r * blocks_per_row;
+            __m512 acc = _mm512_setzero_ps();
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+                if (b + 2 < blocks_per_row) _mm_prefetch(reinterpret_cast<const char*>(row + b + 2), _MM_HINT_T0);
+                const RawBlockQ3_K& blk = row[b];
+                const float d = f16_to_f32_f16c_512(blk.d_f16);
+                int8_t sc[16];
+                unpack_q3_k_scales_512(blk.scales, sc);
+                const __m512i hm0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.hmask + 0)));
+                const __m512i hm1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.hmask + 16)));
+                const float* xb = x + b * 256;
+                for (size_t nh = 0; nh < 2; ++nh) {
+                    const __m512i qv0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs + nh * 32 + 0)));
+                    const __m512i qv1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs + nh * 32 + 16)));
+                    for (size_t grp = 0; grp < 4; ++grp) {
+                        const size_t k = nh * 4 + grp;
+                        const unsigned int sh = static_cast<unsigned int>(grp * 2);
+                        const __m512i mv = _mm512_set1_epi32(static_cast<int>(1u << k));
+                        const __mmask16 z0 = _mm512_cmpeq_epi32_mask(_mm512_and_si512(hm0, mv), zero32);
+                        const __mmask16 z1 = _mm512_cmpeq_epi32_mask(_mm512_and_si512(hm1, mv), zero32);
+                        const __m512i lo0 = _mm512_and_si512(_mm512_srli_epi32(qv0, sh), mask3);
+                        const __m512i lo1 = _mm512_and_si512(_mm512_srli_epi32(qv1, sh), mask3);
+                        const __m512 q0 = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(lo0, z0, lo0, four32));
+                        const __m512 q1 = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(lo1, z1, lo1, four32));
+                        const __m512 dl0 = _mm512_set1_ps(d * static_cast<float>(sc[2 * k + 0]));
+                        const __m512 dl1 = _mm512_set1_ps(d * static_cast<float>(sc[2 * k + 1]));
+                        acc = _mm512_fmadd_ps(_mm512_mul_ps(q0, dl0), _mm512_loadu_ps(xb + k * 32 + 0), acc);
+                        acc = _mm512_fmadd_ps(_mm512_mul_ps(q1, dl1), _mm512_loadu_ps(xb + k * 32 + 16), acc);
+                    }
+                }
+            }
+            out[r] = _mm512_reduce_add_ps(acc);
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q3k; (void)x; (void)out; (void)out_rows; (void)blocks_per_row;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_f32_avx512(
+    const void* w_q3k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride
+) {
+#if JXVGPU_HAS_X86_AVX512_TU
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, sizeof(RawBlockQ3_K)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row * 256, sizeof(float)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_q3k == nullptr || (blocks_per_row > 0 && x == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    try {
+        const auto* base = static_cast<const RawBlockQ3_K*>(w_q3k);
+        const size_t in_cols = blocks_per_row * 256;
+        const __m512i mask3 = _mm512_set1_epi32(3);
+        const __m512i four32 = _mm512_set1_epi32(4);
+        const __m512i zero32 = _mm512_setzero_si512();
+
+        auto run_q3k_bs = [&]<size_t BS>(size_t s_base) {
+            const float* xs[BS];
+            for (size_t j = 0; j < BS; ++j) xs[j] = x + (s_base + j) * in_cols;
+            for (size_t r = 0; r < out_rows; ++r) {
+                const RawBlockQ3_K* row = base + r * blocks_per_row;
+                __m512 acc[BS];
+                for (size_t j = 0; j < BS; ++j) acc[j] = _mm512_setzero_ps();
+                for (size_t b = 0; b < blocks_per_row; ++b) {
+                    if (b + 2 < blocks_per_row) _mm_prefetch(reinterpret_cast<const char*>(row + b + 2), _MM_HINT_T0);
+                    const RawBlockQ3_K& blk = row[b];
+                    const float d = f16_to_f32_f16c_512(blk.d_f16);
+                    int8_t sc[16];
+                    unpack_q3_k_scales_512(blk.scales, sc);
+                    const __m512i hm0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.hmask + 0)));
+                    const __m512i hm1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.hmask + 16)));
+                    for (size_t nh = 0; nh < 2; ++nh) {
+                        const __m512i qv0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs + nh * 32 + 0)));
+                        const __m512i qv1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs + nh * 32 + 16)));
+                        for (size_t grp = 0; grp < 4; ++grp) {
+                            const size_t k = nh * 4 + grp;
+                            const unsigned int sh = static_cast<unsigned int>(grp * 2);
+                            const __m512i mv = _mm512_set1_epi32(static_cast<int>(1u << k));
+                            const __mmask16 z0 = _mm512_cmpeq_epi32_mask(_mm512_and_si512(hm0, mv), zero32);
+                            const __mmask16 z1 = _mm512_cmpeq_epi32_mask(_mm512_and_si512(hm1, mv), zero32);
+                            const __m512i lo0 = _mm512_and_si512(_mm512_srli_epi32(qv0, sh), mask3);
+                            const __m512i lo1 = _mm512_and_si512(_mm512_srli_epi32(qv1, sh), mask3);
+                            const __m512 w0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_mask_sub_epi32(lo0, z0, lo0, four32)), _mm512_set1_ps(d * static_cast<float>(sc[2 * k + 0])));
+                            const __m512 w1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_mask_sub_epi32(lo1, z1, lo1, four32)), _mm512_set1_ps(d * static_cast<float>(sc[2 * k + 1])));
+                            const size_t off = b * 256 + k * 32;
+                            for (size_t j = 0; j < BS; ++j) {
+                                acc[j] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xs[j] + off + 0), acc[j]);
+                                acc[j] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xs[j] + off + 16), acc[j]);
+                            }
+                        }
+                    }
+                }
+                for (size_t j = 0; j < BS; ++j) out[(s_base + j) * out_stride + r] = _mm512_reduce_add_ps(acc[j]);
+            }
+        };
+
+        for (size_t s = 0; s < seq_len; s += 8) {
+            const size_t bs = std::min<size_t>(8, seq_len - s);
+            switch (bs) {
+                case 1: run_q3k_bs.template operator()<1>(s); break;
+                case 2: run_q3k_bs.template operator()<2>(s); break;
+                case 3: run_q3k_bs.template operator()<3>(s); break;
+                case 4: run_q3k_bs.template operator()<4>(s); break;
+                case 5: run_q3k_bs.template operator()<5>(s); break;
+                case 6: run_q3k_bs.template operator()<6>(s); break;
+                case 7: run_q3k_bs.template operator()<7>(s); break;
+                default: run_q3k_bs.template operator()<8>(s); break;
+            }
+        }
+        return JXVGPU_STATUS_OK;
+    } catch (...) {
+        return JXVGPU_STATUS_INTERNAL_ERROR;
+    }
+#else
+    (void)w_q3k; (void)x; (void)out; (void)seq_len; (void)out_rows; (void)blocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+} // extern "C"

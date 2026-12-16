@@ -802,6 +802,217 @@ impl SimdDispatcher {
             _ => CppKernelBridge::matvec_q6_k_q8_0_scalar(w_q6k_bytes, qx, out),
         }
     }
+
+    // --- Batched ActQ8_0 integer SIMD GEMM dispatchers (ABI 0.11.0) ---
+
+    pub fn dispatch_matmul_q4_0_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q4_0_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q4_0_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q4_0_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    pub fn dispatch_matmul_q8_0_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q8_0_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q8_0_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q8_0_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    pub fn dispatch_matmul_q5_0_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q5_0_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q5_0_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q5_0_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    pub fn dispatch_matmul_q5_1_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q5_1_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q5_1_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q5_1_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    pub fn dispatch_matmul_q4_k_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q4_k_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q4_k_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q4_k_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    pub fn dispatch_matmul_q5_k_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q5_k_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q5_k_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q5_k_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    pub fn dispatch_matmul_q6_k_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q6_k_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q6_k_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q6_k_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    // --- GGML Q3_K (110 B / 256 weights, type 11, ABI 0.11.0) ---
+
+    pub fn dispatch_matvec_q3_k_f32(&self, w: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => CppKernelBridge::matvec_q3_k_f32_avx512(w, x, out),
+            (SimdTier::Avx2Fma, true) => CppKernelBridge::matvec_q3_k_f32_avx2(w, x, out),
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_q3_k_f32_neon(w, x, out),
+            _ => CppKernelBridge::matvec_q3_k_f32_scalar(w, x, out),
+        }
+    }
+
+    pub fn dispatch_matmul_q3_k_f32(
+        &self,
+        w: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q3_k_f32_avx512(w, x, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Avx2Fma, true) => {
+                CppKernelBridge::matmul_q3_k_f32_avx2(w, x, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q3_k_f32_neon(w, x, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q3_k_f32_scalar(w, x, out, seq_len, out_rows, in_cols),
+        }
+    }
+
+    pub fn dispatch_matvec_q3_k_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matvec_q3_k_q8_0_avx2(w, qx, out)
+            }
+            (SimdTier::Neon, _) => CppKernelBridge::matvec_q3_k_q8_0_neon(w, qx, out),
+            _ => CppKernelBridge::matvec_q3_k_q8_0_scalar(w, qx, out),
+        }
+    }
+
+    pub fn dispatch_matmul_q3_k_q8_0(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        match (self.selected_isa, self.has_f16c) {
+            (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
+                CppKernelBridge::matmul_q3_k_q8_0_avx2(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            (SimdTier::Neon, _) => {
+                CppKernelBridge::matmul_q3_k_q8_0_neon(w, qx, out, seq_len, out_rows, in_cols)
+            }
+            _ => CppKernelBridge::matmul_q3_k_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
+        }
+    }
 }
 
 #[cfg(test)]

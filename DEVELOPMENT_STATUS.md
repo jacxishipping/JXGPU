@@ -1,7 +1,30 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-16  
-**Current Phase:** **Phases R6–R10 Hardware-Validated** (`v0.2.0-rc.8`: C++20 Kernel ABI `0.10.0` adding GGML `Q5_K` + `Q5_1` + ARM64 NEON `ActQ8_0` integer SIMD; hardware-validated on real `Qwen2.5-0.5B-Q5_K_M` & `TinyLlama-1.1B-Q5_K_M`)
+**Current Phase:** **Phases R6–R10 Hardware-Validated** (`feat/r7-prefill-batch-int8-and-q3k`: C++20 Kernel ABI `0.11.0` adding batched `ActQ8_0` integer SIMD GEMM (`BS=1..4`) across all 8 quantized formats + GGML `Q3_K`; **7 pretrained models hardware-validated** against `llama.cpp b13269`)
+
+---
+
+## Session 13 Report — C++20 Kernel ABI `0.11.0`: Batched `ActQ8_0` Integer SIMD GEMM (`BS = 1..4`) & GGML `Q3_K` (2026-12-16)
+
+### 1. Completed Milestones (`feat/r7-prefill-batch-int8-and-q3k`)
+- **Released `v0.2.0-rc.8` (`4940b5e` on `main`):** Verified 100% green on GitHub Actions (`JX-VGPU CI` `#49680811430` + `JX-VGPU Release Packaging` `#49680817856`).
+- **Batched `ActQ8_0` Integer SIMD GEMM (`BS = 1..4`, ABI `0.11.0`):**
+  - Implemented `jxvgpu_kernel_matmul_{q4_0,q8_0,q5_0,q5_1,q3_k,q4_k,q5_k,q6_k}_q8_0_{scalar,avx2,neon}` (`cpp/include/jxvgpu_kernels_abi.h`, `cpp/kernels/kernels_{scalar,avx2,neon}.cpp`) with stack-backed `SmallFloatBuf` (zero heap allocations up to 16,384 dims) and 4-block vectorized `vcvtph2ps` + `vpmaddubsw`.
+  - Calibrated hybrid dispatch in `crates/jxvgpu-ai/src/quantized_matmul.rs`: `seq_len <= 3` on AVX-512 hosts (and all `seq_len >= 1` on AVX2-only & ARM64 NEON hosts) routes to `ActQ8_0` (`+17.9%..+20.6%` at `B=2`), while `seq_len >= 4` on AVX-512 hosts retains 32-ZMM 8-seq 1-pass `matmul_*_f32_avx512` (preserving `+10%..+31%` higher `B=4..8` throughput and 4/4 EXACT parity).
+  - Measured 4-model results (`docs/benchmarks/r10_batched_actq8_comparison.{json,md}`, 4T vs `llama.cpp b13269`, 4/4 EXACT tok-ID & greedy parity): `Qwen2.5-0.5B-Q4_K_M` **`37.2 tok/s`** (`0.91×` `llama.cpp`, `B=2: 43.3` [`+20.6%`], `B=8: 79.0`), `TinyLlama-1.1B-Q4_0` **`25.8 tok/s`** (`0.81×`, `B=2: 28.8` [`+19.0%`], `B=8: 46.9`), `Llama-3.2-3B-Q4_0` **`8.8 tok/s`** (`0.84×`, `B=2: 9.9` [`+17.9%`], `B=8: 13.0`, EXACT `B=1..8`).
+- **GGML `Q3_K` (`110 B / 256 weights`, type `11`) End-to-End:**
+  - Implemented `Scalar`, `AVX2+FMA+F16C` (`_mm_sub_epi8` SIMD scale unpack + unrolled 8-group `ActQ8_0` GEMV/GEMM + `f32`), `AVX-512F+F16C` (pure AVX-512F masked high-bit subtract + `BS=1..8` GEMM), and `ARM NEON` (`f32` + `ActQ8_0`), wired through `GgmlType::Q3K`, `WeightFormat::Q3K`, and `dequantize_block_q3_k`.
+  - Hardware-validated `tinyllama-1.1b-chat-v1.0.Q3_K_M.gguf` (`525.3 MiB`, `docs/benchmarks/r10_q3km_comparison.{json,md}`, 4T): **`20.4 tok/s`** (`0.63×` `llama.cpp`), `B=8: 33.7 agg tok/s` (`1.82×`, EXACT `B=4/B=8`), EXACT token-ID parity & first 17 consecutive tokens bit-for-bit identical (`", there was a young woman named Lily. She was a kind-hearted and"`), plus C++20 & Python 3 SDK live inference/streaming/batch tests passing.
+
+### 2. Tests Executed in Session 13
+| Suite | Command | Result |
+| --- | --- | --- |
+| Standalone C++20 ABI `0.11.0` Suite (`/W4 /WX`) | `cmake --build build-cpp && ctest --test-dir build-cpp --output-on-failure` | PASS (1/1, 0 warnings, all 8 formats `matmul_*_q8_0` + `Q3_K` Scalar/AVX2/AVX-512 verified) |
+| Rust Formatting & Strict Clippy | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) |
+| Full Rust Workspace Suite (15 crates, +`Q3_K` test) | `cargo test --workspace` | PASS (20/20 `jxvgpu-ai` + all workspace tests & doctests) |
+| Reproducible R10 Comparisons | `benchmarks/run_r10_comparison.py` vs `llama.cpp b13269` | PASS (`r10_batched_actq8_comparison.{json,md}` & `r10_q3km_comparison.{json,md}`) |
+| C++20 RAII SDK + Python 3 SDK Live `Q3_K_M` | `test_cpp_sdk.exe` & `test_jxvgpu.py` on `tinyllama-1.1b-chat-v1.0.Q3_K_M.gguf` | PASS (2/2, streaming + early-break cancel + `B=2` parity verified) |
 
 ---
 

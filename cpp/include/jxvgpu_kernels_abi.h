@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define JXVGPU_ABI_MAJOR 0u
-#define JXVGPU_ABI_MINOR 10u
+#define JXVGPU_ABI_MINOR 11u
 #define JXVGPU_ABI_PATCH 0u
 
 #define JXVGPU_RECOMMENDED_ALIGNMENT_BYTES 64u
@@ -407,6 +407,124 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q5_1_q8_0_avx2(
 jxvgpu_status_t jxvgpu_kernel_matvec_q5_1_q8_0_neon(
     const void* w_q5_1, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
+
+/* --- Batched Quantized-Activation Integer SIMD GEMM (ActQ8_0, ABI 0.11.0) ---
+ * `qx` holds `seq_len` contiguous quantized activation vectors (`seq_len * act_blocks_per_vec`),
+ * where `act_blocks_per_vec == blocks_per_row` for 32-weight formats (`Q4_0/Q8_0/Q5_0/Q5_1`) and
+ * `blocks_per_row * 8` for 256-weight K-quants (`Q4_K/Q5_K/Q6_K`).
+ * Writes `out[s * out_stride + r]` for `s in 0..seq_len`, `r in 0..out_rows`. */
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_scalar(
+    const void* w_q4, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_avx2(
+    const void* w_q4, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_neon(
+    const void* w_q4, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q8_0_q8_0_scalar(
+    const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q8_0_q8_0_avx2(
+    const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q8_0_q8_0_neon(
+    const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_q8_0_scalar(
+    const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_q8_0_avx2(
+    const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_q8_0_neon(
+    const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_1_q8_0_scalar(
+    const void* w_q5_1, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_1_q8_0_avx2(
+    const void* w_q5_1, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_1_q8_0_neon(
+    const void* w_q5_1, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_q8_0_scalar(
+    const void* w_q4k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_q8_0_avx2(
+    const void* w_q4k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_q8_0_neon(
+    const void* w_q4k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_k_q8_0_scalar(
+    const void* w_q5k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_k_q8_0_avx2(
+    const void* w_q5k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_k_q8_0_neon(
+    const void* w_q5k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_q8_0_scalar(
+    const void* w_q6k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_q8_0_avx2(
+    const void* w_q6k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_q8_0_neon(
+    const void* w_q6k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+/* --- GGML Q3_K (110 bytes / 256 weights, type 11, ABI 0.11.0) --- */
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_f32_scalar(
+    const void* w_q3k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_f32_avx2(
+    const void* w_q3k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_f32_avx512(
+    const void* w_q3k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_f32_neon(
+    const void* w_q3k, const float* x, float* out, size_t out_rows, size_t blocks_per_row);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_f32_scalar(
+    const void* w_q3k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_f32_avx2(
+    const void* w_q3k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_f32_avx512(
+    const void* w_q3k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_f32_neon(
+    const void* w_q3k, const float* x, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_q8_0_scalar(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_q8_0_avx2(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_q8_0_neon(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_0_scalar(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_0_avx2(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_0_neon(
+    const void* w_q3k, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 
 #ifdef __cplusplus
 }
