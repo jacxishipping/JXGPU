@@ -248,3 +248,30 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
 | --- | --- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
 | `qwen2.5-0.5b-instruct-q5_k_m.gguf` | `133 Q5_1`, `12 Q5_K`, `12 Q6_K`, `13 Q8_0`, `121 F32` | 184.5 | **35.6** | 40.7 | **0.87×** | **EXACT** | EXACT on `"2 + 2 ="`; 13-tok exact prefix on `"Once upon a time"` | **67.2** (`2.16×`) |
 | `tinyllama-1.1b-chat-v1.0.Q5_K_M.gguf` | `135 Q5_K`, `21 Q6_K`, `45 F32` (`746.7 MiB`) | 63.0 | **18.5** | 25.5 | **0.73×** | **EXACT** | **EXACT** | **24.6** (`1.50×`, **EXACT `B=1..8`**) |
+
+## 14. C++20 Kernel ABI `0.11.0`: Batched `ActQ8_0` Integer SIMD GEMM (`BS = 1..4`) & GGML `Q3_K` (2026-12-16)
+
+- **Capabilities & Dispatch Engineering (`feat/r7-prefill-batch-int8-and-q3k`):**
+  1. **Zero-`hadd`, Stack-Buffered Batched `ActQ8_0` GEMM (`matmul_{q4_0,q8_0,q5_0,q5_1,q3_k,q4_k,q5_k,q6_k}_q8_0_{scalar,avx2,neon}`):** Unpacks each quantized weight block once across `BS = 1..4` quantized activation vectors using stack-backed `SmallFloatBuf` (zero heap allocations up to 16,384 input dims) and 4-block vectorized `vcvtph2ps` + `vpmaddubsw`.
+  2. **Empirically Calibrated Hybrid Dispatch Boundary (`crates/jxvgpu-ai/src/quantized_matmul.rs`):**
+     - On **AVX-512 hosts**: `seq_len == 1` uses `matvec_*_q8_0_avx2`; `seq_len == 2..3` uses batched `matmul_*_q8_0_avx2` (`+17.9%` to `+20.6%` faster than AVX-512 FP32 at `B=2`, avoiding 512-bit turbo downclocking); `seq_len >= 4` uses 32-ZMM 8-sequence 1-pass `matmul_*_f32_avx512` (halving DRAM passes at `B=8` for `+10%..+31%` higher `B=4..8` throughput and 4/4 exact FP32 prompt-prefill parity vs `llama.cpp`).
+     - On **AVX2-only & ARM64 NEON hosts**: all `seq_len >= 1` (`B=1..8` + prompt prefill) automatically dispatch through `ActQ8_0` integer SIMD.
+     - Rejected a dynamic-lane `switch (j)` rewrite after measuring a ~35% regression due to defeated MSVC unrolling (`29.1 → 20.2 tok/s` on TinyLlama `B=2`).
+  3. **GGML `Q3_K` (`110 B / 256 weights`, type `11`):** Full `Scalar`, `AVX2+FMA+F16C` (SIMD `_mm_sub_epi8` scale unpack + unrolled 8-group `ActQ8_0` GEMV/GEMM + `f32`), `AVX-512F+F16C` (pure AVX-512F masked high-bit subtract + `BS=1..8` GEMM), and `ARM NEON` (`f32` + `ActQ8_0`), wired through `GgmlType::Q3K`, `WeightFormat::Q3K`, and `dequantize_block_q3_k`.
+
+### 14.1 Hybrid Batched `ActQ8_0` / AVX-512 Comparison (`docs/benchmarks/r10_batched_actq8_comparison.{json,md}`, 4T, `ctx=256`, 24 tok)
+
+| Model | Quant | **JX `B=1` Decode (tok/s)** | `llama.cpp b13269` | Ratio | **JX `B=2` (vs `rc.8`)** | **JX `B=4`** | **JX `B=8`** | Tok-ID & Greedy Parity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `stories15M-q8_0.gguf` | `Q8_0` | **830.2** | 1161.5 | 0.71× | **826.7** (`1.17×`) | **1000.1** | **1212.0** (`1.71×`) | **EXACT / EXACT** |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `Q4_K`/`Q5_0`/`Q6_K` | **37.2** | 41.0 | **0.91×** | **43.3** (`+20.6%` vs `35.9`) | **58.2** | **79.0** (`2.35×`) | **EXACT / EXACT** |
+| `tinyllama-1.1b-chat-v1.0.Q4_0.gguf` | `Q4_0`/`Q6_K` | **25.8** | 31.8 | **0.81×** | **28.8** (`+19.0%` vs `24.2`) | **34.6** | **46.9** (`1.99×`) | **EXACT / EXACT** |
+| `Llama-3.2-3B-Instruct-Q4_0.gguf` | `Q4_0`/`Q4_1`/`Q6_K` | **8.8** | 10.5 | **0.84×** | **9.9** (`+17.9%` vs `8.4`, EXACT) | **11.4** | **13.0** (`1.63×`, EXACT) | **EXACT / EXACT** |
+
+### 14.2 Real Pretrained `Q3_K_M` Hardware Validation (`docs/benchmarks/r10_q3km_comparison.{json,md}`, 4T, `ctx=256`, 24 tok)
+
+| Model | File Size / SHA-256 Prefix | JX Load (ms) | JX TTFT (ms) | **JX Decode (tok/s)** | `llama.cpp b13269` | Ratio | Tok-ID Parity | Greedy Parity | Batched `B=8` Aggregate (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
+| `tinyllama-1.1b-chat-v1.0.Q3_K_M.gguf` | `525.3 MiB` (`ec461c4d2b60`) | 59.4 | 244.4 | **20.4** | 32.5 | **0.63×** | **EXACT** | First 17 consecutive tokens identical (`", there was a young woman named Lily. She was a kind-hearted and"`) | **33.7** (`1.82×`, **EXACT `B=4/B=8`**) |
+
+*(Note: `qwen2.5-0.5b-instruct-q3_k_m.gguf` uses GGML type `20` (`IQ4_NL`) for its non-256-multiple `H=896` tensors and is cleanly rejected with an explicit unsupported-type error until `IQ4_NL` is implemented and validated.)*

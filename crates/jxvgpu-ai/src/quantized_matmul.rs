@@ -24,6 +24,7 @@ pub enum WeightFormat {
     Q4_1,
     Q5_0,
     Q5_1,
+    Q3K,
     Q4K,
     Q5K,
     Q6K,
@@ -40,6 +41,7 @@ impl WeightFormat {
             GgmlType::Q4_1 => WeightFormat::Q4_1,
             GgmlType::Q5_0 => WeightFormat::Q5_0,
             GgmlType::Q5_1 => WeightFormat::Q5_1,
+            GgmlType::Q3K => WeightFormat::Q3K,
             GgmlType::Q4K => WeightFormat::Q4K,
             GgmlType::Q5K => WeightFormat::Q5K,
             GgmlType::Q6K => WeightFormat::Q6K,
@@ -54,7 +56,7 @@ impl WeightFormat {
             | WeightFormat::Q4_1
             | WeightFormat::Q5_0
             | WeightFormat::Q5_1 => 32,
-            WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K => QK_K,
+            WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K => QK_K,
         }
     }
 
@@ -67,6 +69,7 @@ impl WeightFormat {
             WeightFormat::Q4_1 => 20,
             WeightFormat::Q5_0 => 22,
             WeightFormat::Q5_1 => 24,
+            WeightFormat::Q3K => 110,
             WeightFormat::Q4K => 144,
             WeightFormat::Q5K => 176,
             WeightFormat::Q6K => 210,
@@ -85,6 +88,7 @@ impl std::fmt::Display for WeightFormat {
             WeightFormat::Q4_1 => f.write_str("Q4_1"),
             WeightFormat::Q5_0 => f.write_str("Q5_0"),
             WeightFormat::Q5_1 => f.write_str("Q5_1"),
+            WeightFormat::Q3K => f.write_str("Q3_K"),
             WeightFormat::Q4K => f.write_str("Q4_K"),
             WeightFormat::Q5K => f.write_str("Q5_K"),
             WeightFormat::Q6K => f.write_str("Q6_K"),
@@ -381,6 +385,7 @@ impl QuantizedWeightMatrix {
             WeightFormat::Q4_1
             | WeightFormat::Q5_0
             | WeightFormat::Q5_1
+            | WeightFormat::Q3K
             | WeightFormat::Q4K
             | WeightFormat::Q5K
             | WeightFormat::Q6K => {
@@ -467,29 +472,67 @@ impl QuantizedWeightMatrix {
             out_f.max(1)
         };
 
-        // ABI 0.9.0 fast path: for single-vector decode (`seq_len == 1`), quantize the activation
-        // ONCE into ActQ8_0 blocks and execute strictly-linear 256-bit AVX2 integer `maddubs_epi16`
-        // GEMV (keeping full-turbo 256-bit clocks; batched `seq_len > 1` continues using zero-spill
-        // 8-sequence AVX-512 GEMM which measured ~1.5x faster at B=4..8).
-        if seq_len == 1
-            && dispatcher.supports_int8_avx2_gemv()
+        if seq_len == 0 || out_f == 0 {
+            return Ok(());
+        }
+
+        // ABI 0.9.0 / 0.11.0 fast path: quantize input activations ONCE into ActQ8_0 blocks and
+        // execute strictly-linear 256-bit AVX2 / ARM64 NEON integer `maddubs_epi16` / `vdotq_s32`
+        // GEMV (`seq_len == 1`) or BS=1..4 tiled GEMM (`seq_len > 1`).
+        // Empirically gated on AVX-512 hosts:
+        // - `seq_len == 1`: ActQ8_0 AVX2 avoids 512-bit turbo downclocking and maximizes DRAM BW.
+        // - `seq_len == 2..3`: ActQ8_0 AVX2 beats AVX-512 FP32 by +12%..+22% with zero downclocking.
+        // - `seq_len >= 4` on AVX-512 hosts: 32-ZMM 8-sequence 1-pass AVX-512 FP32 GEMM beats
+        //   256-bit BS=4 tiling by +10%..+31% (halving DRAM passes at B=8) and preserves exact
+        //   FP32 prompt-prefill parity vs `llama.cpp`.
+        // - On AVX2-only and ARM64 NEON hosts, ALL `seq_len >= 1` use ActQ8_0 integer SIMD.
+        let use_act_q8_0 = dispatcher.supports_int8_avx2_gemv()
             && Self::is_act_q8_0_format(fmt)
             && in_f.is_multiple_of(32)
-        {
-            let num_blocks = in_f / 32;
-            const STACK_CAP: usize = 512; // zero heap allocation up to 16,384 input dims
+            && (seq_len <= 3 || dispatcher.selected_isa() != jxvgpu_core::SimdTier::Avx512);
+        if use_act_q8_0 {
+            let blocks_per_vec = in_f / 32;
+            let total_blocks = seq_len * blocks_per_vec;
+            const STACK_CAP: usize = 512; // zero heap allocation up to 16,384 dims (e.g. 1x16K or 4x4K)
             let mut stack_buf = [ActQ8_0Block::default(); STACK_CAP];
             let mut heap_buf = Vec::new();
-            let qx: &mut [ActQ8_0Block] = if num_blocks <= STACK_CAP {
-                &mut stack_buf[..num_blocks]
+            let qx: &mut [ActQ8_0Block] = if total_blocks <= STACK_CAP {
+                &mut stack_buf[..total_blocks]
             } else {
-                heap_buf.resize(num_blocks, ActQ8_0Block::default());
+                heap_buf.resize(total_blocks, ActQ8_0Block::default());
                 &mut heap_buf[..]
             };
             dispatcher.dispatch_quantize_act_q8_0_f32(input, qx)?;
             let qx_slice: &[ActQ8_0Block] = qx;
 
-            if let (true, Some(exec)) = (use_parallel, executor) {
+            if seq_len == 1 {
+                if let (true, Some(exec)) = (use_parallel, executor) {
+                    let chunk = out_f.div_ceil(exec.num_workers()).max(32);
+                    let pqx = SendConstPtr(qx_slice.as_ptr());
+                    let pb = SendConstPtr(all_bytes.as_ptr());
+                    let pout = SendMutPtr(out.as_mut_ptr());
+                    let disp = dispatcher.clone();
+
+                    return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                        let rows = o_end - o_start;
+                        // SAFETY: `all_bytes`, `qx_slice`, and `out` outlive `parallel_for` (which joins all chunks).
+                        let w_chunk = unsafe {
+                            std::slice::from_raw_parts(
+                                pb.get().add(o_start * row_bytes),
+                                rows * row_bytes,
+                            )
+                        };
+                        let qx_ref =
+                            unsafe { std::slice::from_raw_parts(pqx.get(), blocks_per_vec) };
+                        let out_chunk = unsafe {
+                            std::slice::from_raw_parts_mut(pout.get().add(o_start), rows)
+                        };
+                        matvec_weight_chunk_q8_0(fmt, w_chunk, qx_ref, out_chunk, &disp)
+                    });
+                } else {
+                    return matvec_weight_chunk_q8_0(fmt, all_bytes, qx_slice, out, dispatcher);
+                }
+            } else if let (true, Some(exec)) = (use_parallel, executor) {
                 let chunk = out_f.div_ceil(exec.num_workers()).max(32);
                 let pqx = SendConstPtr(qx_slice.as_ptr());
                 let pb = SendConstPtr(all_bytes.as_ptr());
@@ -498,20 +541,40 @@ impl QuantizedWeightMatrix {
 
                 return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
                     let rows = o_end - o_start;
-                    // SAFETY: `all_bytes`, `qx_slice`, and `out` outlive `parallel_for` (which joins all chunks).
+                    // SAFETY: `all_bytes` and `qx_slice` outlive `parallel_for`; output column slices `[o_start..o_end)` are disjoint.
                     let w_chunk = unsafe {
                         std::slice::from_raw_parts(
                             pb.get().add(o_start * row_bytes),
                             rows * row_bytes,
                         )
                     };
-                    let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
-                    let out_chunk =
-                        unsafe { std::slice::from_raw_parts_mut(pout.get().add(o_start), rows) };
-                    matvec_weight_chunk_q8_0(fmt, w_chunk, qx_ref, out_chunk, &disp)
+                    let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), total_blocks) };
+                    let mut local_out = vec![0.0f32; seq_len * rows];
+                    matmul_weight_chunk_q8_0(
+                        fmt,
+                        w_chunk,
+                        qx_ref,
+                        &mut local_out,
+                        seq_len,
+                        rows,
+                        in_f,
+                        &disp,
+                    )?;
+                    for s in 0..seq_len {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                pout.get().add(s * out_f + o_start),
+                                rows,
+                            )
+                        };
+                        dst.copy_from_slice(&local_out[s * rows..(s + 1) * rows]);
+                    }
+                    Ok(())
                 });
             } else {
-                return matvec_weight_chunk_q8_0(fmt, all_bytes, qx_slice, out, dispatcher);
+                return matmul_weight_chunk_q8_0(
+                    fmt, all_bytes, qx_slice, out, seq_len, out_f, in_f, dispatcher,
+                );
             }
         }
 
@@ -539,6 +602,7 @@ impl QuantizedWeightMatrix {
                         | WeightFormat::Q5_0
                         | WeightFormat::Q5_1
                         | WeightFormat::Q8_0
+                        | WeightFormat::Q3K
                         | WeightFormat::Q4K
                         | WeightFormat::Q5K
                         | WeightFormat::Q6K
@@ -572,6 +636,14 @@ impl QuantizedWeightMatrix {
                             in_f,
                         )?,
                         WeightFormat::Q8_0 => disp.dispatch_matmul_q8_0_f32(
+                            w_chunk,
+                            x_all,
+                            &mut local_out,
+                            seq_len,
+                            rows,
+                            in_f,
+                        )?,
+                        WeightFormat::Q3K => disp.dispatch_matmul_q3_k_f32(
                             w_chunk,
                             x_all,
                             &mut local_out,
@@ -648,6 +720,8 @@ impl QuantizedWeightMatrix {
             dispatcher.dispatch_matmul_q5_1_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else if fmt == WeightFormat::Q8_0 {
             dispatcher.dispatch_matmul_q8_0_f32(all_bytes, input, out, seq_len, out_f, in_f)
+        } else if fmt == WeightFormat::Q3K {
+            dispatcher.dispatch_matmul_q3_k_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else if fmt == WeightFormat::Q4K {
             dispatcher.dispatch_matmul_q4_k_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else if fmt == WeightFormat::Q5K {
@@ -897,6 +971,7 @@ impl QuantizedWeightMatrix {
                 | WeightFormat::Q8_0
                 | WeightFormat::Q5_0
                 | WeightFormat::Q5_1
+                | WeightFormat::Q3K
                 | WeightFormat::Q4K
                 | WeightFormat::Q5K
                 | WeightFormat::Q6K
@@ -917,11 +992,55 @@ fn matvec_weight_chunk_q8_0(
         WeightFormat::Q8_0 => dispatcher.dispatch_matvec_q8_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q5_0 => dispatcher.dispatch_matvec_q5_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q5_1 => dispatcher.dispatch_matvec_q5_1_q8_0(w_chunk, qx, out),
+        WeightFormat::Q3K => dispatcher.dispatch_matvec_q3_k_q8_0(w_chunk, qx, out),
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_q8_0(w_chunk, qx, out),
         WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_q8_0(w_chunk, qx, out),
         WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_q8_0(w_chunk, qx, out),
         other => Err(JxError::Unsupported(format!(
             "ActQ8_0 integer GEMV is not defined for weight format {other}"
+        ))),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn matmul_weight_chunk_q8_0(
+    fmt: WeightFormat,
+    w_chunk: &[u8],
+    qx: &[ActQ8_0Block],
+    out: &mut [f32],
+    seq_len: usize,
+    out_rows: usize,
+    in_cols: usize,
+    dispatcher: &SimdDispatcher,
+) -> JxResult<()> {
+    match fmt {
+        WeightFormat::Q4_0 => {
+            dispatcher.dispatch_matmul_q4_0_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q8_0 => {
+            dispatcher.dispatch_matmul_q8_0_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q5_0 => {
+            dispatcher.dispatch_matmul_q5_0_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q5_1 => {
+            dispatcher.dispatch_matmul_q5_1_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q3K => {
+            dispatcher.dispatch_matmul_q3_k_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q4K => {
+            dispatcher.dispatch_matmul_q4_k_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q5K => {
+            dispatcher.dispatch_matmul_q5_k_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q6K => {
+            dispatcher.dispatch_matmul_q6_k_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        other => Err(JxError::Unsupported(format!(
+            "ActQ8_0 batched integer GEMM is not defined for weight format {other}"
         ))),
     }
 }
@@ -967,6 +1086,7 @@ fn matvec_weight_chunk(
         WeightFormat::Q4_1 => dispatcher.dispatch_matvec_q4_1_f32(w_chunk, x, out),
         WeightFormat::Q5_0 => dispatcher.dispatch_matvec_q5_0_f32(w_chunk, x, out),
         WeightFormat::Q5_1 => dispatcher.dispatch_matvec_q5_1_f32(w_chunk, x, out),
+        WeightFormat::Q3K => dispatcher.dispatch_matvec_q3_k_f32(w_chunk, x, out),
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_f32(w_chunk, x, out),
         WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_f32(w_chunk, x, out),
         WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_f32(w_chunk, x, out),
@@ -1030,6 +1150,11 @@ fn dot_weight_row(
         WeightFormat::Q5_1 => {
             let mut single = [0.0f32; 1];
             dispatcher.dispatch_matvec_q5_1_f32(w_row, x, &mut single)?;
+            Ok(single[0])
+        }
+        WeightFormat::Q3K => {
+            let mut single = [0.0f32; 1];
+            dispatcher.dispatch_matvec_q3_k_f32(w_row, x, &mut single)?;
             Ok(single[0])
         }
         WeightFormat::Q4K => {
@@ -1131,6 +1256,11 @@ pub(crate) fn dequantize_row_bytes(fmt: WeightFormat, row: &[u8], dst: &mut [f32
                 }
             }
         }
+        WeightFormat::Q3K => {
+            for (b, blk) in row.chunks_exact(110).enumerate() {
+                dequantize_block_q3_k(blk, &mut dst[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
         WeightFormat::Q4K => {
             for (b, blk) in row.chunks_exact(144).enumerate() {
                 dequantize_block_q4_k(blk, &mut dst[b * QK_K..(b + 1) * QK_K]);
@@ -1145,6 +1275,61 @@ pub(crate) fn dequantize_row_bytes(fmt: WeightFormat, row: &[u8], dst: &mut [f32
             for (b, blk) in row.chunks_exact(210).enumerate() {
                 dequantize_block_q6_k(blk, &mut dst[b * QK_K..(b + 1) * QK_K]);
             }
+        }
+    }
+}
+
+/// Standard GGML `block_q3_K` (110 bytes -> 256 weights) dequantization matching `llama.cpp`.
+fn dequantize_block_q3_k(blk: &[u8], dst: &mut [f32]) {
+    let hmask = &blk[0..32];
+    let qs = &blk[32..96];
+    let scales = &blk[96..108];
+    let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+
+    let mut aux = [
+        u32::from_le_bytes([scales[0], scales[1], scales[2], scales[3]]),
+        u32::from_le_bytes([scales[4], scales[5], scales[6], scales[7]]),
+        u32::from_le_bytes([scales[8], scales[9], scales[10], scales[11]]),
+        0u32,
+    ];
+    let tmp = aux[2];
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+
+    let mut sc = [0i8; 16];
+    for i in 0..4 {
+        let bytes = aux[i].to_le_bytes();
+        for j in 0..4 {
+            sc[i * 4 + j] = (bytes[j] as i32 - 32) as i8;
+        }
+    }
+
+    let mut is = 0usize;
+    let mut m = 1u8;
+    let mut y_idx = 0usize;
+    for nh in 0..2 {
+        let q = &qs[nh * 32..(nh + 1) * 32];
+        for j in 0..4 {
+            let shift = j * 2;
+            let dl0 = d_all * (sc[is] as f32);
+            is += 1;
+            for l in 0..16 {
+                let qv = (((q[l] >> shift) & 3) as i32) - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                dst[y_idx] = dl0 * (qv as f32);
+                y_idx += 1;
+            }
+            let dl1 = d_all * (sc[is] as f32);
+            is += 1;
+            for l in 16..32 {
+                let qv = (((q[l] >> shift) & 3) as i32) - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                dst[y_idx] = dl1 * (qv as f32);
+                y_idx += 1;
+            }
+            m = m.wrapping_shl(1);
         }
     }
 }
@@ -1505,5 +1690,67 @@ mod tests {
             "Q5_K ActQ8_0 ({}) diverged from FP32 ({expected})",
             out_q8[0]
         );
+    }
+
+    #[test]
+    fn q3_k_dequantize_matches_simd_matvec_matmul_and_act_q8_0() {
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 4);
+
+        let mut blk = vec![0u8; 110];
+        for (h, slot) in blk[..32].iter_mut().enumerate() {
+            *slot = ((h * 37 + 13) & 0xFF) as u8;
+        }
+        for q in 0..64 {
+            blk[32 + q] = ((q * 19 + 7) & 0xFF) as u8;
+        }
+        for s in 0..12 {
+            blk[96 + s] = ((s * 17 + 21) & 0xFF) as u8;
+        }
+        blk[108..110].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+
+        let mut deq = vec![0.0f32; 256];
+        dequantize_row_bytes(WeightFormat::Q3K, &blk, &mut deq);
+        let x: Vec<f32> = (0..256).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+        let expected: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+
+        let mut out_mv = [0.0f32; 1];
+        disp.dispatch_matvec_q3_k_f32(&blk, &x, &mut out_mv)
+            .expect("q3_k matvec");
+        assert!(
+            (expected - out_mv[0]).abs() < 2e-3,
+            "Q3_K matvec ({}) != dequantized ({expected})",
+            out_mv[0]
+        );
+
+        let mut out_mm = [0.0f32; 2];
+        let mut x2 = Vec::with_capacity(512);
+        x2.extend_from_slice(&x);
+        x2.extend_from_slice(&x);
+        disp.dispatch_matmul_q3_k_f32(&blk, &x2, &mut out_mm, 2, 1, 256)
+            .expect("q3_k matmul");
+        assert!((expected - out_mm[0]).abs() < 2e-3);
+        assert!((expected - out_mm[1]).abs() < 2e-3);
+
+        let mut qx = vec![ActQ8_0Block::default(); 8];
+        disp.dispatch_quantize_act_q8_0_f32(&x, &mut qx)
+            .expect("quantize act");
+        let mut out_q8 = [0.0f32; 1];
+        disp.dispatch_matvec_q3_k_q8_0(&blk, &qx, &mut out_q8)
+            .expect("q3_k act_q8_0");
+        assert!(
+            (expected - out_q8[0]).abs() < 0.05 * expected.abs().max(1.0),
+            "Q3_K ActQ8_0 ({}) diverged from FP32 ({expected})",
+            out_q8[0]
+        );
+
+        let mut qx2 = vec![ActQ8_0Block::default(); 16];
+        disp.dispatch_quantize_act_q8_0_f32(&x2, &mut qx2)
+            .expect("quantize act batch");
+        let mut out_mm_q8 = [0.0f32; 2];
+        disp.dispatch_matmul_q3_k_q8_0(&blk, &qx2, &mut out_mm_q8, 2, 1, 256)
+            .expect("q3_k matmul act_q8_0");
+        assert!((out_q8[0] - out_mm_q8[0]).abs() < 2e-3);
+        assert!((out_q8[0] - out_mm_q8[1]).abs() < 2e-3);
     }
 }
