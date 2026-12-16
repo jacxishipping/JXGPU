@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-16
+
+### Added — C++20 Kernel ABI `0.10.0`: GGML `Q5_K`, `Q5_1` & ARM64 NEON `ActQ8_0` Integer SIMD
+- **GGML `Q5_K` (`176 B / 256 weights`, type `13`) & `Q5_1` (`24 B / 32 weights`, type `7`):**
+  - Implemented full `Scalar`, zero-`hadd` 1-row `AVX2+FMA+F16C` `ActQ8_0` GEMV + `f32` GEMV/GEMM, zero-spill compile-time `BS=1..8` `AVX-512F+F16C` batched GEMM, and `ARM NEON` kernels (`cpp/include/jxvgpu_kernels_abi.h`, `cpp/kernels/kernels_{scalar,avx2,avx512,neon}.cpp`).
+  - Wired into GGUF v2/v3 parsing (`GgmlType::{Q5K, Q5_1}`), `WeightFormat::{Q5K, Q5_1}`, `SimdDispatcher`, and fused QKV/SwiGLU projections.
+- **ARM64 NEON `ActQ8_0` Integer SIMD (`cpp/kernels/kernels_neon.cpp`):**
+  - Added `jxvgpu_quantize_act_q8_0_f32_neon` and `matvec_{q4_0,q8_0,q5_0,q5_1,q4_k,q5_k,q6_k}_q8_0_neon` (`vdotq_s32` fast path under `__ARM_FEATURE_DOTPROD` + portable ARMv8.0 `vmull_s8`/`vpadalq_s16` fallback), enabled for `SimdTier::Neon` in `SimdDispatcher`.
+- **Hardware-Validated Real Pretrained `Q5_K_M` Models vs `llama.cpp b13269` (`docs/benchmarks/r10_q5km_comparison.md`, 4T):**
+  - `qwen2.5-0.5b-instruct-q5_k_m.gguf` (`Q5_1`+`Q5_K`+`Q6_K`+`Q8_0`): **`35.6 tok/s`** (**`0.87×` `llama.cpp`**), `B=8: 67.2 agg tok/s`, EXACT tok-ID & 24/24 EXACT on `"2 + 2 ="`, C++20 & Python 3 SDKs passing.
+  - `tinyllama-1.1b-chat-v1.0.Q5_K_M.gguf` (`Q5_K`+`Q6_K`): **`18.5 tok/s`** (**`0.73×` `llama.cpp`**), **EXACT** tok-ID, greedy, & `B=1..8` parity, C++20 & Python 3 SDKs passing.
+
 ## [0.2.0-rc.7] - 2026-12-15
 
 ### Optimized — Zero-`hadd` 1-Row AVX2 `ActQ8_0` Kernels, Fused Single-Barrier QKV/SwiGLU, Zero-Alloc Logits & Parallel GQA

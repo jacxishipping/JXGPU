@@ -235,3 +235,16 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
 | `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `Q4_K`/`Q5_0`/`Q6_K` | 26.7 | **35.1** | **1.31× (+31.5%)** | 40.8 | **0.86×** | **EXACT** | **EXACT** | **72.0** (`2.12×`) |
 | `tinyllama-1.1b-chat-v1.0.Q4_0.gguf` | `Q4_0`/`Q6_K` | 18.4 | **25.4** (`11.19` @ 1T) | **1.38× (+38.0%)** | 32.7 (`12.34` @ 1T) | **0.78×** (`0.91×` @ 1T) | **EXACT** | **EXACT** | **42.0** (`1.82×`) |
 | `Llama-3.2-3B-Instruct-Q4_0.gguf` | `Q4_0`/`Q4_1`/`Q6_K` | 6.0 | **8.7** (`3.48` @ 1T) | **1.45× (+45.0%)** | 9.8 (`3.87` @ 1T) | **0.89×** (`0.90×` @ 1T) | **EXACT** | **EXACT** | **13.0** (`1.63×`, EXACT `B=1..8`) |
+
+## 13. C++20 Kernel ABI `0.10.0`: GGML `Q5_K`, `Q5_1` & ARM64 NEON `ActQ8_0` (2026-12-16)
+
+- **Capabilities Added (`feat/r7-q5k-and-neon-actq8`):**
+  1. **GGML `Q5_K` (`176 B / 256 weights`, type `13`) & `Q5_1` (`24 B / 32 weights`, type `7`):** Full `Scalar`, `AVX2+FMA+F16C` (zero-`hadd` 1-row `ActQ8_0` GEMV + `f32` GEMV/GEMM), `AVX-512F+F16C` (zero-spill `BS=1..8` batched GEMM), and `ARM NEON` implementations, wired end-to-end through GGUF v2/v3 parsing, `WeightFormat::{Q5K, Q5_1}`, and fused QKV/SwiGLU projections.
+  2. **ARM64 NEON `ActQ8_0` Integer SIMD Kernels (`cpp/kernels/kernels_neon.cpp`):** Implemented `jxvgpu_quantize_act_q8_0_f32_neon` and `matvec_{q4_0,q8_0,q5_0,q5_1,q4_k,q5_k,q6_k}_q8_0_neon` with `#if defined(__ARM_FEATURE_DOTPROD)` `vdotq_s32` fast path and portable ARMv8.0 `vmull_s8`/`vpadalq_s16` fallback, wired into `SimdDispatcher` for `SimdTier::Neon`.
+
+### 13.1 Real Pretrained `Q5_K_M` Hardware Validation vs `llama.cpp b13269` (`docs/benchmarks/r10_q5km_comparison.{json,md}`, 4T, `ctx=256`, 24 tok)
+
+| Model | Tensor Mix | JX Load (ms) | **JX Decode (tok/s)** | `llama.cpp b13269` (tok/s) | **Ratio** | Tok-ID Parity | Greedy Parity | Batched `B=8` Aggregate (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
+| `qwen2.5-0.5b-instruct-q5_k_m.gguf` | `133 Q5_1`, `12 Q5_K`, `12 Q6_K`, `13 Q8_0`, `121 F32` | 184.5 | **35.6** | 40.7 | **0.87×** | **EXACT** | EXACT on `"2 + 2 ="`; 13-tok exact prefix on `"Once upon a time"` | **67.2** (`2.16×`) |
+| `tinyllama-1.1b-chat-v1.0.Q5_K_M.gguf` | `135 Q5_K`, `21 Q6_K`, `45 F32` (`746.7 MiB`) | 63.0 | **18.5** | 25.5 | **0.73×** | **EXACT** | **EXACT** | **24.6** (`1.50×`, **EXACT `B=1..8`**) |
