@@ -23,7 +23,9 @@ pub enum WeightFormat {
     Q4_0,
     Q4_1,
     Q5_0,
+    Q5_1,
     Q4K,
+    Q5K,
     Q6K,
 }
 
@@ -37,7 +39,9 @@ impl WeightFormat {
             GgmlType::Q4_0 => WeightFormat::Q4_0,
             GgmlType::Q4_1 => WeightFormat::Q4_1,
             GgmlType::Q5_0 => WeightFormat::Q5_0,
+            GgmlType::Q5_1 => WeightFormat::Q5_1,
             GgmlType::Q4K => WeightFormat::Q4K,
+            GgmlType::Q5K => WeightFormat::Q5K,
             GgmlType::Q6K => WeightFormat::Q6K,
         }
     }
@@ -45,8 +49,12 @@ impl WeightFormat {
     pub fn block_elements(self) -> usize {
         match self {
             WeightFormat::F32 | WeightFormat::F16 | WeightFormat::BF16 => 1,
-            WeightFormat::Q8_0 | WeightFormat::Q4_0 | WeightFormat::Q4_1 | WeightFormat::Q5_0 => 32,
-            WeightFormat::Q4K | WeightFormat::Q6K => QK_K,
+            WeightFormat::Q8_0
+            | WeightFormat::Q4_0
+            | WeightFormat::Q4_1
+            | WeightFormat::Q5_0
+            | WeightFormat::Q5_1 => 32,
+            WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K => QK_K,
         }
     }
 
@@ -58,7 +66,9 @@ impl WeightFormat {
             WeightFormat::Q4_0 => 18,
             WeightFormat::Q4_1 => 20,
             WeightFormat::Q5_0 => 22,
+            WeightFormat::Q5_1 => 24,
             WeightFormat::Q4K => 144,
+            WeightFormat::Q5K => 176,
             WeightFormat::Q6K => 210,
         }
     }
@@ -74,7 +84,9 @@ impl std::fmt::Display for WeightFormat {
             WeightFormat::Q4_0 => f.write_str("Q4_0"),
             WeightFormat::Q4_1 => f.write_str("Q4_1"),
             WeightFormat::Q5_0 => f.write_str("Q5_0"),
+            WeightFormat::Q5_1 => f.write_str("Q5_1"),
             WeightFormat::Q4K => f.write_str("Q4_K"),
+            WeightFormat::Q5K => f.write_str("Q5_K"),
             WeightFormat::Q6K => f.write_str("Q6_K"),
         }
     }
@@ -366,7 +378,12 @@ impl QuantizedWeightMatrix {
                     _mem_guard: None,
                 })
             }
-            WeightFormat::Q4_1 | WeightFormat::Q5_0 | WeightFormat::Q4K | WeightFormat::Q6K => {
+            WeightFormat::Q4_1
+            | WeightFormat::Q5_0
+            | WeightFormat::Q5_1
+            | WeightFormat::Q4K
+            | WeightFormat::Q5K
+            | WeightFormat::Q6K => {
                 Err(JxError::Unsupported(format!(
                     "programmatic {format} quantization is not supported; load {format} tensors directly from GGUF"
                 )))
@@ -456,14 +473,7 @@ impl QuantizedWeightMatrix {
         // 8-sequence AVX-512 GEMM which measured ~1.5x faster at B=4..8).
         if seq_len == 1
             && dispatcher.supports_int8_avx2_gemv()
-            && matches!(
-                fmt,
-                WeightFormat::Q4_0
-                    | WeightFormat::Q8_0
-                    | WeightFormat::Q5_0
-                    | WeightFormat::Q4K
-                    | WeightFormat::Q6K
-            )
+            && Self::is_act_q8_0_format(fmt)
             && in_f.is_multiple_of(32)
         {
             let num_blocks = in_f / 32;
@@ -527,8 +537,10 @@ impl QuantizedWeightMatrix {
                     fmt,
                     WeightFormat::Q4_0
                         | WeightFormat::Q5_0
+                        | WeightFormat::Q5_1
                         | WeightFormat::Q8_0
                         | WeightFormat::Q4K
+                        | WeightFormat::Q5K
                         | WeightFormat::Q6K
                 ) {
                     // Genuine batched quantized GEMM: unpack each weight block once and reuse across up to 8 vectors.
@@ -551,6 +563,14 @@ impl QuantizedWeightMatrix {
                             rows,
                             in_f,
                         )?,
+                        WeightFormat::Q5_1 => disp.dispatch_matmul_q5_1_f32(
+                            w_chunk,
+                            x_all,
+                            &mut local_out,
+                            seq_len,
+                            rows,
+                            in_f,
+                        )?,
                         WeightFormat::Q8_0 => disp.dispatch_matmul_q8_0_f32(
                             w_chunk,
                             x_all,
@@ -560,6 +580,14 @@ impl QuantizedWeightMatrix {
                             in_f,
                         )?,
                         WeightFormat::Q4K => disp.dispatch_matmul_q4_k_f32(
+                            w_chunk,
+                            x_all,
+                            &mut local_out,
+                            seq_len,
+                            rows,
+                            in_f,
+                        )?,
+                        WeightFormat::Q5K => disp.dispatch_matmul_q5_k_f32(
                             w_chunk,
                             x_all,
                             &mut local_out,
@@ -616,10 +644,14 @@ impl QuantizedWeightMatrix {
             dispatcher.dispatch_matmul_q4_0_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else if fmt == WeightFormat::Q5_0 {
             dispatcher.dispatch_matmul_q5_0_f32(all_bytes, input, out, seq_len, out_f, in_f)
+        } else if fmt == WeightFormat::Q5_1 {
+            dispatcher.dispatch_matmul_q5_1_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else if fmt == WeightFormat::Q8_0 {
             dispatcher.dispatch_matmul_q8_0_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else if fmt == WeightFormat::Q4K {
             dispatcher.dispatch_matmul_q4_k_f32(all_bytes, input, out, seq_len, out_f, in_f)
+        } else if fmt == WeightFormat::Q5K {
+            dispatcher.dispatch_matmul_q5_k_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else if fmt == WeightFormat::Q6K {
             dispatcher.dispatch_matmul_q6_k_f32(all_bytes, input, out, seq_len, out_f, in_f)
         } else {
@@ -864,7 +896,9 @@ impl QuantizedWeightMatrix {
             WeightFormat::Q4_0
                 | WeightFormat::Q8_0
                 | WeightFormat::Q5_0
+                | WeightFormat::Q5_1
                 | WeightFormat::Q4K
+                | WeightFormat::Q5K
                 | WeightFormat::Q6K
         )
     }
@@ -882,7 +916,9 @@ fn matvec_weight_chunk_q8_0(
         WeightFormat::Q4_0 => dispatcher.dispatch_matvec_q4_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q8_0 => dispatcher.dispatch_matvec_q8_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q5_0 => dispatcher.dispatch_matvec_q5_0_q8_0(w_chunk, qx, out),
+        WeightFormat::Q5_1 => dispatcher.dispatch_matvec_q5_1_q8_0(w_chunk, qx, out),
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_q8_0(w_chunk, qx, out),
+        WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_q8_0(w_chunk, qx, out),
         WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_q8_0(w_chunk, qx, out),
         other => Err(JxError::Unsupported(format!(
             "ActQ8_0 integer GEMV is not defined for weight format {other}"
@@ -930,7 +966,9 @@ fn matvec_weight_chunk(
         WeightFormat::Q4_0 => dispatcher.dispatch_matvec_q4_0_f32(w_chunk, x, out),
         WeightFormat::Q4_1 => dispatcher.dispatch_matvec_q4_1_f32(w_chunk, x, out),
         WeightFormat::Q5_0 => dispatcher.dispatch_matvec_q5_0_f32(w_chunk, x, out),
+        WeightFormat::Q5_1 => dispatcher.dispatch_matvec_q5_1_f32(w_chunk, x, out),
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_f32(w_chunk, x, out),
+        WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_f32(w_chunk, x, out),
         WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_f32(w_chunk, x, out),
         WeightFormat::BF16 => {
             for (o, dst) in out.iter_mut().enumerate() {
@@ -989,9 +1027,19 @@ fn dot_weight_row(
             dispatcher.dispatch_matvec_q5_0_f32(w_row, x, &mut single)?;
             Ok(single[0])
         }
+        WeightFormat::Q5_1 => {
+            let mut single = [0.0f32; 1];
+            dispatcher.dispatch_matvec_q5_1_f32(w_row, x, &mut single)?;
+            Ok(single[0])
+        }
         WeightFormat::Q4K => {
             let mut single = [0.0f32; 1];
             dispatcher.dispatch_matvec_q4_k_f32(w_row, x, &mut single)?;
+            Ok(single[0])
+        }
+        WeightFormat::Q5K => {
+            let mut single = [0.0f32; 1];
+            dispatcher.dispatch_matvec_q5_k_f32(w_row, x, &mut single)?;
             Ok(single[0])
         }
         WeightFormat::Q6K => Ok(dot_q6_k_f32(w_row, x)),
@@ -1066,9 +1114,31 @@ pub(crate) fn dequantize_row_bytes(fmt: WeightFormat, row: &[u8], dst: &mut [f32
                 }
             }
         }
+        WeightFormat::Q5_1 => {
+            for (b, blk) in row.chunks_exact(24).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for i in 0..16 {
+                    let byte = blk[8 + i];
+                    let xh_0 = ((qh >> i) & 1) << 4;
+                    let xh_1 = ((qh >> (i + 16)) & 1) << 4;
+                    let q0 = (byte & 0x0f) as u32 | xh_0;
+                    let q1 = (byte >> 4) as u32 | xh_1;
+                    out[i] = (q0 as f32) * d + m;
+                    out[i + 16] = (q1 as f32) * d + m;
+                }
+            }
+        }
         WeightFormat::Q4K => {
             for (b, blk) in row.chunks_exact(144).enumerate() {
                 dequantize_block_q4_k(blk, &mut dst[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        WeightFormat::Q5K => {
+            for (b, blk) in row.chunks_exact(176).enumerate() {
+                dequantize_block_q5_k(blk, &mut dst[b * QK_K..(b + 1) * QK_K]);
             }
         }
         WeightFormat::Q6K => {
@@ -1110,6 +1180,47 @@ fn dequantize_block_q4_k(blk: &[u8], dst: &mut [f32]) {
             let byte = qp[l];
             y[l] = d1 * ((byte & 0x0f) as f32) - min1;
             y[l + 32] = d2 * ((byte >> 4) as f32) - min2;
+        }
+    }
+}
+
+/// Standard GGML `block_q5_K` (176 bytes -> 256 weights) dequantization matching `llama.cpp`.
+fn dequantize_block_q5_k(blk: &[u8], dst: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+    let scales = &blk[4..16];
+    let qh = &blk[16..48];
+    let qs = &blk[48..176];
+
+    let get_scale_min = |j: usize| -> (u8, u8) {
+        if j < 4 {
+            (scales[j] & 63, scales[j + 4] & 63)
+        } else {
+            (
+                (scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4),
+                (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+            )
+        }
+    };
+
+    for c in 0..4 {
+        let (sc1, m1) = get_scale_min(2 * c);
+        let (sc2, m2) = get_scale_min(2 * c + 1);
+        let d1 = d * (sc1 as f32);
+        let min1 = dmin * (m1 as f32);
+        let d2 = d * (sc2 as f32);
+        let min2 = dmin * (m2 as f32);
+        let qp = &qs[c * 32..(c + 1) * 32];
+        let y = &mut dst[c * 64..(c + 1) * 64];
+        let u1 = 1u8 << (2 * c);
+        let u2 = 2u8 << (2 * c);
+        for l in 0..32 {
+            let byte = qp[l];
+            let hb = qh[l];
+            let q0 = (byte & 0x0f) + if (hb & u1) != 0 { 16 } else { 0 };
+            let q1 = (byte >> 4) + if (hb & u2) != 0 { 16 } else { 0 };
+            y[l] = d1 * (q0 as f32) - min1;
+            y[l + 32] = d2 * (q1 as f32) - min2;
         }
     }
 }
@@ -1340,5 +1451,59 @@ mod tests {
         )
         .expect("fused swiglu");
         assert_eq!(g_ref, g_fused);
+    }
+
+    #[test]
+    fn q5_k_dequantize_matches_simd_matvec_matmul_and_act_q8_0() {
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 4);
+
+        let mut blk = vec![0u8; 176];
+        blk[0..2].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+        blk[2..4].copy_from_slice(&f32_to_f16(0.03125).to_le_bytes());
+        for s in 0..12 {
+            blk[4 + s] = (((s * 11 + 5) & 0x3F) | (((s + 1) & 3) << 6)) as u8;
+        }
+        for h in 0..32 {
+            blk[16 + h] = ((h * 37 + 13) & 0xFF) as u8;
+        }
+        for q in 0..128 {
+            blk[48 + q] = ((q * 19 + 7) & 0xFF) as u8;
+        }
+
+        let mut deq = vec![0.0f32; 256];
+        dequantize_row_bytes(WeightFormat::Q5K, &blk, &mut deq);
+        let x: Vec<f32> = (0..256).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+        let expected: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+
+        let mut out_mv = [0.0f32; 1];
+        disp.dispatch_matvec_q5_k_f32(&blk, &x, &mut out_mv)
+            .expect("q5_k matvec");
+        assert!(
+            (expected - out_mv[0]).abs() < 2e-3,
+            "Q5_K matvec ({}) != dequantized ({expected})",
+            out_mv[0]
+        );
+
+        let mut out_mm = [0.0f32; 2];
+        let mut x2 = Vec::with_capacity(512);
+        x2.extend_from_slice(&x);
+        x2.extend_from_slice(&x);
+        disp.dispatch_matmul_q5_k_f32(&blk, &x2, &mut out_mm, 2, 1, 256)
+            .expect("q5_k matmul");
+        assert!((expected - out_mm[0]).abs() < 2e-3);
+        assert!((expected - out_mm[1]).abs() < 2e-3);
+
+        let mut qx = vec![ActQ8_0Block::default(); 8];
+        disp.dispatch_quantize_act_q8_0_f32(&x, &mut qx)
+            .expect("quantize act");
+        let mut out_q8 = [0.0f32; 1];
+        disp.dispatch_matvec_q5_k_q8_0(&blk, &qx, &mut out_q8)
+            .expect("q5_k act_q8_0");
+        assert!(
+            (expected - out_q8[0]).abs() < 0.05 * expected.abs().max(1.0),
+            "Q5_K ActQ8_0 ({}) diverged from FP32 ({expected})",
+            out_q8[0]
+        );
     }
 }

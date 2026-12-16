@@ -1,7 +1,31 @@
 # JX-VGPU Development Status
 
-**Last Updated:** 2026-12-15  
-**Current Phase:** **Phases R6–R10 Hardware-Validated** (`v0.2.0-rc.7`: zero-`hadd` 1-row AVX2 `ActQ8_0` kernels + fused single-barrier QKV/SwiGLU + zero-alloc logits + parallel long-context GQA — `0.78×–0.89×` of `llama.cpp b13269` at 4T & `0.90×–0.91×` at 1T with 4/4 EXACT parity)
+**Last Updated:** 2026-12-16  
+**Current Phase:** **Phases R6–R10 Hardware-Validated** (`feat/r7-q5k-and-neon-actq8` ahead of `v0.2.0-rc.7`: C++20 Kernel ABI `0.10.0` adding GGML `Q5_K` + `Q5_1` + ARM64 NEON `ActQ8_0` integer SIMD; hardware-validated on real `Qwen2.5-0.5B-Q5_K_M` & `TinyLlama-1.1B-Q5_K_M`)
+
+---
+
+## Session 12 Report — C++20 Kernel ABI `0.10.0`: GGML `Q5_K`, `Q5_1` & ARM64 NEON `ActQ8_0` (2026-12-16)
+
+### 1. Completed Milestones (`feat/r7-q5k-and-neon-actq8`)
+- **Released `v0.2.0-rc.7` (`5ebcfd3` on `main`):** Verified 100% green on GitHub Actions (`JX-VGPU CI` `#49677483418` + `JX-VGPU Release Packaging` `#49677490473`).
+- **GGML `Q5_K` (`176 B / 256 weights`, type `13`) & `Q5_1` (`24 B / 32 weights`, type `7`) End-to-End:**
+  - Implemented `Scalar`, zero-`hadd` 1-row `AVX2+FMA+F16C` `ActQ8_0` GEMV + `f32` GEMV/GEMM, zero-spill `BS=1..8` `AVX-512F+F16C` batched GEMM, and `ARM NEON` kernels (`cpp/include/jxvgpu_kernels_abi.h`, `cpp/kernels/kernels_{scalar,avx2,avx512,neon}.cpp`).
+  - Wired through `jxvgpu-core::ffi`, `SimdDispatcher`, `GgmlType::{Q5K, Q5_1}`, `WeightFormat::{Q5K, Q5_1}`, `dequantize_row_bytes`, and fused single-barrier QKV/SwiGLU projections.
+- **ARM64 NEON `ActQ8_0` Integer SIMD Pipeline (`cpp/kernels/kernels_neon.cpp`):**
+  - Implemented `jxvgpu_quantize_act_q8_0_f32_neon` and `matvec_{q4_0,q8_0,q5_0,q5_1,q4_k,q5_k,q6_k}_q8_0_neon` (`__ARM_FEATURE_DOTPROD` `vdotq_s32` fast path + portable ARMv8.0 `vmull_s8`/`vpadalq_s16` fallback) and enabled `SimdTier::Neon` routing in `SimdDispatcher::supports_int8_avx2_gemv`.
+- **Hardware-Validated Real Pretrained `Q5_K_M` Models vs `llama.cpp b13269` (`docs/benchmarks/r10_q5km_comparison.{json,md}`, 4T):**
+  - `qwen2.5-0.5b-instruct-q5_k_m.gguf` (`133 Q5_1`, `12 Q5_K`, `12 Q6_K`, `13 Q8_0`): **`35.6 tok/s`** (**`0.87×` `llama.cpp` `40.7 tok/s`**), `B=8: 67.2 agg tok/s` (`2.16×`), EXACT tok-ID parity, 24/24 EXACT on `"2 + 2 ="`.
+  - `tinyllama-1.1b-chat-v1.0.Q5_K_M.gguf` (`135 Q5_K`, `21 Q6_K`, `746.7 MiB`): **`18.5 tok/s`** (**`0.73×` `llama.cpp` `25.5 tok/s`**), **EXACT** tok-ID & greedy parity, **EXACT `B=1..8`** batch parity (`B=8: 24.6 agg tok/s`).
+
+### 2. Tests Executed in Session 12
+| Suite | Command | Result |
+| --- | --- | --- |
+| Standalone C++20 ABI `0.10.0` Suite (`/W4 /WX`) | `cmake --build build-cpp && ctest --test-dir build-cpp --output-on-failure` | PASS (1/1, 0 warnings, `Q5_K` + `Q5_1` Scalar/AVX2/AVX-512/ActQ8_0 verified) |
+| Rust Formatting & Strict Clippy | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) |
+| Full Rust Workspace Suite (15 crates, +`Q5_K` test) | `cargo test --workspace` | PASS (19/19 `jxvgpu-ai` + all workspace tests & doctests) |
+| Reproducible `Q5_K_M` R10 Comparison | `benchmarks/run_r10_comparison.py` vs `llama.cpp b13269` | PASS (`docs/benchmarks/r10_q5km_comparison.{json,md}`) |
+| C++20 RAII SDK + Python 3 SDK Live `Q5_K_M` | `test_cpp_sdk.exe` & `test_jxvgpu.py` on both `Q5_K_M` models | PASS (4/4) |
 
 ---
 

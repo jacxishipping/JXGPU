@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{JxError, JxResult};
 
 pub const EXPECTED_ABI_MAJOR: u32 = 0;
-pub const EXPECTED_ABI_MINOR: u32 = 9;
+pub const EXPECTED_ABI_MINOR: u32 = 10;
 
 /// Quantized-activation Q8_0 block matching `jxvgpu_act_q8_0_block_t` (40 bytes, ABI 0.9.0).
 #[repr(C)]
@@ -752,6 +752,223 @@ extern "C" {
     ) -> i32;
     fn jxvgpu_kernel_matvec_q6_k_q8_0_avx2(
         w_q6k: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+
+    // ABI 0.10.0: Q5_K (176 B / 256 weights) + ARM64 NEON ActQ8_0 integer SIMD kernels
+    fn jxvgpu_kernel_matvec_q5_k_f32_scalar(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_k_f32_avx2(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_k_f32_avx512(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_k_f32_neon(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matmul_q5_k_f32_scalar(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_k_f32_avx2(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_k_f32_avx512(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_k_f32_neon(
+        w_q5k: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matvec_q5_k_q8_0_scalar(
+        w_q5k: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_k_q8_0_avx2(
+        w_q5k: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_k_q8_0_neon(
+        w_q5k: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+
+    fn jxvgpu_quantize_act_q8_0_f32_neon(
+        x: *const f32,
+        out_blocks: *mut ActQ8_0Block,
+        num_blocks: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q4_0_q8_0_neon(
+        w_q4: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q8_0_q8_0_neon(
+        w_q8: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_0_q8_0_neon(
+        w_q5: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q4_k_q8_0_neon(
+        w_q4k: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q6_k_q8_0_neon(
+        w_q6k: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+
+    // Q5_1 (24 B / 32 weights, type 7)
+    fn jxvgpu_kernel_matvec_q5_1_f32_scalar(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_1_f32_avx2(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_1_f32_avx512(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_1_f32_neon(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_1_f32_scalar(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_1_f32_avx2(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_1_f32_avx512(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_1_f32_neon(
+        w_q5_1: *const core::ffi::c_void,
+        x: *const f32,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_1_q8_0_scalar(
+        w_q5_1: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_1_q8_0_avx2(
+        w_q5_1: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_1_q8_0_neon(
+        w_q5_1: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
         out: *mut f32,
         out_rows: usize,
@@ -3142,6 +3359,754 @@ impl CppKernelBridge {
             )
         };
         map_status(st, "jxvgpu_kernel_matvec_q6_k_q8_0_avx2")
+    }
+
+    // --- ABI 0.10.0: Q5_K (176 B / 256 weights) & ARM64 NEON ActQ8_0 ---
+
+    pub fn matvec_q5_k_f32_scalar(w_q5k_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            x.len(),
+            out.len(),
+            176,
+            "matvec_q5_k_f32_scalar",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_k_f32_scalar(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_k_f32_scalar")
+    }
+
+    pub fn matvec_q5_k_f32_avx2(w_q5k_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            x.len(),
+            out.len(),
+            176,
+            "matvec_q5_k_f32_avx2",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_k_f32_avx2(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_k_f32_avx2")
+    }
+
+    pub fn matvec_q5_k_f32_avx512(w_q5k_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            x.len(),
+            out.len(),
+            176,
+            "matvec_q5_k_f32_avx512",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_k_f32_avx512(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_k_f32_avx512")
+    }
+
+    pub fn matvec_q5_k_f32_neon(w_q5k_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            x.len(),
+            out.len(),
+            176,
+            "matvec_q5_k_f32_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_k_f32_neon(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_k_f32_neon")
+    }
+
+    pub fn matmul_q5_k_f32_scalar(
+        w_q5k_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            in_cols,
+            out_rows,
+            176,
+            "matmul_q5_k_f32_scalar",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_k_f32_scalar slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_k_f32_scalar(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_k_f32_scalar")
+    }
+
+    pub fn matmul_q5_k_f32_avx2(
+        w_q5k_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            in_cols,
+            out_rows,
+            176,
+            "matmul_q5_k_f32_avx2",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_k_f32_avx2 slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_k_f32_avx2(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_k_f32_avx2")
+    }
+
+    pub fn matmul_q5_k_f32_avx512(
+        w_q5k_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            in_cols,
+            out_rows,
+            176,
+            "matmul_q5_k_f32_avx512",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_k_f32_avx512 slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_k_f32_avx512(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_k_f32_avx512")
+    }
+
+    pub fn matmul_q5_k_f32_neon(
+        w_q5k_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            in_cols,
+            out_rows,
+            176,
+            "matmul_q5_k_f32_neon",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_k_f32_neon slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_k_f32_neon(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_k_f32_neon")
+    }
+
+    pub fn matvec_q5_k_q8_0_scalar(
+        w_q5k_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            176,
+            "matvec_q5_k_q8_0_scalar",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_k_q8_0_scalar(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_k_q8_0_scalar")
+    }
+
+    pub fn matvec_q5_k_q8_0_avx2(
+        w_q5k_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            176,
+            "matvec_q5_k_q8_0_avx2",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_k_q8_0_avx2(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_k_q8_0_avx2")
+    }
+
+    pub fn quantize_act_q8_0_f32_neon(x: &[f32], out_blocks: &mut [ActQ8_0Block]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        if x.len() != out_blocks.len().saturating_mul(32) {
+            return Err(JxError::InvalidArgument(
+                "quantize_act_q8_0_f32_neon length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_quantize_act_q8_0_f32_neon(x.as_ptr(), out_blocks.as_mut_ptr(), out_blocks.len())
+        };
+        map_status(st, "jxvgpu_quantize_act_q8_0_f32_neon")
+    }
+
+    pub fn matvec_q4_0_q8_0_neon(
+        w_q4_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(
+            w_q4_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            18,
+            "matvec_q4_0_q8_0_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_0_q8_0_neon(
+                w_q4_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_0_q8_0_neon")
+    }
+
+    pub fn matvec_q8_0_q8_0_neon(
+        w_q8_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(
+            w_q8_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            34,
+            "matvec_q8_0_q8_0_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q8_0_q8_0_neon(
+                w_q8_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q8_0_q8_0_neon")
+    }
+
+    pub fn matvec_q5_0_q8_0_neon(
+        w_q5_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            22,
+            "matvec_q5_0_q8_0_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_0_q8_0_neon(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_0_q8_0_neon")
+    }
+
+    pub fn matvec_q4_k_q8_0_neon(
+        w_q4k_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q4k_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            144,
+            "matvec_q4_k_q8_0_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_k_q8_0_neon(
+                w_q4k_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_k_q8_0_neon")
+    }
+
+    pub fn matvec_q5_k_q8_0_neon(
+        w_q5k_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q5k_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            176,
+            "matvec_q5_k_q8_0_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_k_q8_0_neon(
+                w_q5k_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_k_q8_0_neon")
+    }
+
+    pub fn matvec_q6_k_q8_0_neon(
+        w_q6k_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant_k(
+            w_q6k_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            210,
+            "matvec_q6_k_q8_0_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q6_k_q8_0_neon(
+                w_q6k_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q6_k_q8_0_neon")
+    }
+
+    pub fn matvec_q5_1_f32_scalar(w_q5_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            x.len(),
+            out.len(),
+            24,
+            "matvec_q5_1_f32_scalar",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_1_f32_scalar(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_1_f32_scalar")
+    }
+
+    pub fn matvec_q5_1_f32_avx2(w_q5_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            x.len(),
+            out.len(),
+            24,
+            "matvec_q5_1_f32_avx2",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_1_f32_avx2(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_1_f32_avx2")
+    }
+
+    pub fn matvec_q5_1_f32_avx512(w_q5_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            x.len(),
+            out.len(),
+            24,
+            "matvec_q5_1_f32_avx512",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_1_f32_avx512(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_1_f32_avx512")
+    }
+
+    pub fn matvec_q5_1_f32_neon(w_q5_bytes: &[u8], x: &[f32], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            x.len(),
+            out.len(),
+            24,
+            "matvec_q5_1_f32_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_1_f32_neon(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_1_f32_neon")
+    }
+
+    pub fn matmul_q5_1_f32_scalar(
+        w_q5_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            in_cols,
+            out_rows,
+            24,
+            "matmul_q5_1_f32_scalar",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_1_f32_scalar slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_1_f32_scalar(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_1_f32_scalar")
+    }
+
+    pub fn matmul_q5_1_f32_avx2(
+        w_q5_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            in_cols,
+            out_rows,
+            24,
+            "matmul_q5_1_f32_avx2",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_1_f32_avx2 slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_1_f32_avx2(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_1_f32_avx2")
+    }
+
+    pub fn matmul_q5_1_f32_avx512(
+        w_q5_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f_f16c()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            in_cols,
+            out_rows,
+            24,
+            "matmul_q5_1_f32_avx512",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_1_f32_avx512 slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_1_f32_avx512(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_1_f32_avx512")
+    }
+
+    pub fn matmul_q5_1_f32_neon(
+        w_q5_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            in_cols,
+            out_rows,
+            24,
+            "matmul_q5_1_f32_neon",
+        )?;
+        if x.len() != seq_len.saturating_mul(in_cols)
+            || out.len() != seq_len.saturating_mul(out_rows)
+        {
+            return Err(JxError::InvalidArgument(
+                "matmul_q5_1_f32_neon slice length mismatch".into(),
+            ));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q5_1_f32_neon(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q5_1_f32_neon")
+    }
+
+    pub fn matvec_q5_1_q8_0_scalar(
+        w_q5_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            24,
+            "matvec_q5_1_q8_0_scalar",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_1_q8_0_scalar(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_1_q8_0_scalar")
+    }
+
+    pub fn matvec_q5_1_q8_0_avx2(
+        w_q5_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            24,
+            "matvec_q5_1_q8_0_avx2",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_1_q8_0_avx2(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_1_q8_0_avx2")
+    }
+
+    pub fn matvec_q5_1_q8_0_neon(
+        w_q5_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_neon()?;
+        let bpr = Self::check_matvec_quant(
+            w_q5_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            24,
+            "matvec_q5_1_q8_0_neon",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q5_1_q8_0_neon(
+                w_q5_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q5_1_q8_0_neon")
     }
 
     fn check_matvec_dense(
