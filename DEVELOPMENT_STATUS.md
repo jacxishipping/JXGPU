@@ -1,7 +1,7 @@
 # JX-VGPU Development Status
 
 **Last Updated:** 2026-12-16  
-**Current Phase:** **Phases R6–R10 Hardware-Validated** (`feat/r7-q5k-and-neon-actq8` ahead of `v0.2.0-rc.7`: C++20 Kernel ABI `0.10.0` adding GGML `Q5_K` + `Q5_1` + ARM64 NEON `ActQ8_0` integer SIMD; hardware-validated on real `Qwen2.5-0.5B-Q5_K_M` & `TinyLlama-1.1B-Q5_K_M`)
+**Current Phase:** **Phases R6–R10 Hardware-Validated** (`v0.2.0-rc.8`: C++20 Kernel ABI `0.10.0` adding GGML `Q5_K` + `Q5_1` + ARM64 NEON `ActQ8_0` integer SIMD; hardware-validated on real `Qwen2.5-0.5B-Q5_K_M` & `TinyLlama-1.1B-Q5_K_M`)
 
 ---
 

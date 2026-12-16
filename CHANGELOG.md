@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-16
+
 ### Added — C++20 Kernel ABI `0.10.0`: GGML `Q5_K`, `Q5_1` & ARM64 NEON `ActQ8_0` Integer SIMD
 - **GGML `Q5_K` (`176 B / 256 weights`, type `13`) & `Q5_1` (`24 B / 32 weights`, type `7`):**
   - Implemented full `Scalar`, zero-`hadd` 1-row `AVX2+FMA+F16C` `ActQ8_0` GEMV + `f32` GEMV/GEMM, zero-spill compile-time `BS=1..8` `AVX-512F+F16C` batched GEMM, and `ARM NEON` kernels (`cpp/include/jxvgpu_kernels_abi.h`, `cpp/kernels/kernels_{scalar,avx2,avx512,neon}.cpp`).

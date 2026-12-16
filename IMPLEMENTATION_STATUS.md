@@ -1,7 +1,7 @@
 # JX-VGPU — Implementation Status Matrix
 
-**Last Updated:** 2026-12-15  
-**Release Candidate Tag:** `v0.2.0-rc.7` (Zero-`hadd` 1-row AVX2 `ActQ8_0` GEMV for `Q4_0`/`Q8_0`/`Q5_0`/`Q4_K`/`Q6_K`, fused single-barrier QKV/SwiGLU, zero-alloc logits, parallel long-context GQA, zero-alloc static-partition `ForkJoinSlot`, `Qwen2`/`Qwen2.5` + `LLaMA-3.2` + `TinyLlama` + `stories15M` 4/4 EXACT hardware-validated, Public SDK ABI `0.2.0`, RustSec 0 advisories)
+**Last Updated:** 2026-12-16  
+**Release Candidate Tag:** `v0.2.0-rc.8` (C++20 Kernel ABI `0.10.0`: GGML `Q5_K` + `Q5_1` + ARM64 NEON `ActQ8_0` integer SIMD, zero-`hadd` 1-row AVX2 `ActQ8_0` GEMV, fused single-barrier QKV/SwiGLU, zero-alloc logits, parallel long-context GQA, zero-alloc `ForkJoinSlot`, 6 pretrained models hardware-validated, Public SDK ABI `0.2.0`, RustSec 0 advisories)
 
 ## Status Taxonomy (Strictly Non-Interchangeable)
 
