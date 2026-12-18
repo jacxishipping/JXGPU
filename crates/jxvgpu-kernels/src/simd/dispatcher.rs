@@ -692,6 +692,31 @@ impl SimdDispatcher {
         )
     }
 
+    /// Dispatches packed-layout Q5_K x ActQ8_0 GEMV (VNNI `vpdpbusd`).
+    pub fn dispatch_matvec_q5_k_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        CppKernelBridge::matvec_q5_k_q8_0_avx512_vnni_packed(w_packed, qx, out)
+    }
+
+    /// Dispatches packed-layout Q5_K x ActQ8_0 batched GEMM (VNNI `vpdpbusd`).
+    pub fn dispatch_matmul_q5_k_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        CppKernelBridge::matmul_q5_k_q8_0_avx512_vnni_packed(
+            w_packed, qx, out, seq_len, out_rows, in_cols,
+        )
+    }
+
     /// Dispatches packed-layout Q6_K x ActQ8_0 GEMV (VNNI `vpdpbusd`).
     pub fn dispatch_matvec_q6_k_q8_0_vnni_packed(
         &self,
