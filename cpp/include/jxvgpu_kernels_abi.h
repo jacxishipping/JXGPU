@@ -334,6 +334,12 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_q8_0_avx512_vnni_packed(
 jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_q8_0_avx512_vnni_packed(
     const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t seq_len, size_t out_rows, size_t superblocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_k_q8_0_avx512_vnni_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t superblocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_k_q8_0_avx512_vnni_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t superblocks_per_row, size_t out_stride);
 
 /* --- AVX-512 repack kernels: row-major GGML blocks -> rows-in-lanes packed layout --- */
 jxvgpu_status_t jxvgpu_repack_vnni_q4_0(
@@ -349,6 +355,9 @@ jxvgpu_status_t jxvgpu_repack_vnni_q4_k(
     const void* src, void* dst, size_t row_bytes, size_t superblocks_per_row,
     size_t rg_begin, size_t rg_end);
 jxvgpu_status_t jxvgpu_repack_vnni_q6_k(
+    const void* src, void* dst, size_t row_bytes, size_t superblocks_per_row,
+    size_t rg_begin, size_t rg_end);
+jxvgpu_status_t jxvgpu_repack_vnni_q5_k(
     const void* src, void* dst, size_t row_bytes, size_t superblocks_per_row,
     size_t rg_begin, size_t rg_end);
 
