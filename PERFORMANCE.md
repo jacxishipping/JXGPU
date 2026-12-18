@@ -276,36 +276,41 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
 
 *(Note: `qwen2.5-0.5b-instruct-q3_k_m.gguf` uses GGML type `20` (`IQ4_NL`) for its non-256-multiple `H=896` tensors and is cleanly rejected with an explicit unsupported-type error until `IQ4_NL` is implemented and validated.)*
 
-## AVX-512 VNNI rows-in-lanes quick-start (R11)
+## AVX-512 VNNI rows-in-lanes kernels (R11)
 
-Decode and prefill GEMV/GEMM for Q4_0 now run through AVX-512 VNNI (`vpdpbusd`) kernels over a
-repacked weight layout (`QuantizedWeightMatrix::into_vnni_packed`, selected at load when the host
-reports AVX-512F + BW + VNNI + F16C; other hosts keep the previous kernels):
+Q4_0, Q5_0, Q8_0 and Q4_K weights are repacked at model load
+(`QuantizedWeightMatrix::into_vnni_packed`, selected when the host reports AVX-512F + BW + VNNI +
+F16C; other hosts keep the previous kernels) into a rows-in-lanes layout consumed by AVX-512 VNNI
+(`vpdpbusd`) kernels (`cpp/kernels/kernels_avx512_vnni.cpp`):
 
-- **Layout:** each 16-row group of a 32-weight block becomes 288 bytes — eight 32-byte nibble chunks
-  (four consecutive weights per row, one nibble each) followed by the 16 f16 block scales in lane
-  order. Total byte count and row stride are unchanged.
-- **Decode GEMV:** 16 rows share the zmm lanes; a 4-byte activation chunk is broadcast once and
-  consumed by one `vpdpbusd` per 64 weights. Two blocks per iteration with four independent
-  accumulator chains hide `vpdpbusd` latency (standalone: ~43 GB/s on 638 MB weights, near the
-  measured 44 GB/s DRAM ceiling on the test host).
+- **Layouts** (16-row groups; `kLaneRow` maps zmm dword lane -> row; per-row scales in lane order):
+  - `Q4_0` (288 B per 32-weight block, same as GGUF): 8x32 B nibble chunks + 16 f16 scales.
+  - `Q5_0` (352 B, same as GGUF): 8x32 B nibble chunks + 8x8 B high-bit masks + 16 f16 scales.
+  - `Q8_0` (544 B, same as GGUF): 8x64 B sign-flipped byte chunks + 16 f16 scales.
+  - `Q4_K` (2368 B per 256-weight super-block, +2.8%): 8 sub-blocks x 8x32 B nibble chunks
+    + 16 f16 `d`/`dmin` + 8x16 u8 scales + 8x16 u8 mins.
+- **Decode GEMV:** 16 rows share the zmm lanes; one `vpdpbusd` per 64 weights. Two blocks per
+  iteration with independent accumulator chains hide `vpdpbusd` latency.
 - **Prefill GEMM:** one unpacked weight block serves 8 tokens before advancing (BS=8/4/1 split),
   amortising the nibble unpack across tokens.
+- **Repack:** AVX-512 intrinsics with a 16x16 byte transpose + `vpermt2w`/`vpermt2d`, split
+  across host threads for large matrices (cold repack ~6 GB/s warm; load time is now dominated
+  by page faults on the newly allocated packed buffer).
 - **Attention:** AVX2+FMA single-head kernel with vectorised Cephes `exp` for scores, softmax and
   value accumulation, shared by the sequential and parallel paths (bit-identical between them).
   Prefill parallelises over `(query, head)` tasks.
 - **SwiGLU:** AVX2+FMA `silu_mul_inplace` replaces scalar libm `exp` over the FFN intermediate.
 - **Greedy sampling:** skips the full-vocabulary copy when no repetition penalty rewrites logits.
 
-### Benchmark (2 vCPU AMD EPYC 9654, 2 threads, greedy temp=0)
+### Benchmark (2 vCPU AMD EPYC 9654, 2 threads, greedy temp=0, 139-164-token prompt)
 
-TinyLlama-1.1B-Chat Q4_0 (608 MB), 164-token prompt, `llama.cpp b13435` built locally with
-`GGML_NATIVE=ON` on the same host:
+| Model | Metric | JX-VGPU | llama.cpp b13435 | Ratio |
+|---|---|---:|---:|---:|
+| TinyLlama-1.1B-Chat Q4_0 (608 MB) | Prompt prefill | 185–193 tok/s | 131–137 tok/s | **1.4–1.5×** |
+| TinyLlama-1.1B-Chat Q4_0 (608 MB) | Decode | 33 tok/s | 36 tok/s | 0.92× |
+| Qwen2.5-0.5B-Instruct Q5_0/Q8_0/Q4_K (491 MB) | Prompt prefill | 302–305 tok/s | 178–183 tok/s | **1.7×** |
+| Qwen2.5-0.5B-Instruct Q5_0/Q8_0/Q4_K (491 MB) | Decode | 44 tok/s | 42 tok/s | **1.05×** |
 
-| Metric | JX-VGPU | llama.cpp | Ratio |
-|---|---:|---:|---:|
-| Prompt prefill | 195–214 tok/s | 131–137 tok/s | **1.5–1.6×** |
-| Single-stream decode | 36.0–37.0 tok/s | 38.6 tok/s | 0.94× |
-
-Output text remained token-for-token identical to the pre-change build on the parity prompts
-(`The capital of France is …` and the 164-token history prompt).
+Load time: TinyLlama Q4_0 ~490 ms (was ~1.2 s with the scalar repack; the packed layout is an
+owned copy of the weights, so page faults on the new buffer dominate). Greedy output text is
+unchanged from the pre-change build on the prompt-parity checks.

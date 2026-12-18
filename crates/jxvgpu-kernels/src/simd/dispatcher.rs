@@ -634,12 +634,87 @@ impl SimdDispatcher {
             || self.selected_isa == SimdTier::Neon
     }
 
-    /// Host can run the VNNI-packed Q4_0 kernels (repacked weights + `vpdpbusd`).
-    pub fn supports_q4_vnni_packed(&self) -> bool {
+    /// Host can run the VNNI-packed rows-in-lanes kernels (repacked weights + `vpdpbusd`).
+    pub fn supports_vnni_packed(&self) -> bool {
         self.selected_isa == SimdTier::Avx512
             && self.has_f16c
             && self.detected_simd.avx512_vnni
             && self.detected_simd.avx512_bw
+    }
+
+    /// Dispatches packed-layout Q5_0 x ActQ8_0 GEMV (VNNI `vpdpbusd`).
+    pub fn dispatch_matvec_q5_0_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        CppKernelBridge::matvec_q5_0_q8_0_avx512_vnni_packed(w_packed, qx, out)
+    }
+
+    /// Dispatches packed-layout Q5_0 x ActQ8_0 batched GEMM (VNNI `vpdpbusd`).
+    pub fn dispatch_matmul_q5_0_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        CppKernelBridge::matmul_q5_0_q8_0_avx512_vnni_packed(
+            w_packed, qx, out, seq_len, out_rows, in_cols,
+        )
+    }
+
+    /// Dispatches packed-layout Q8_0 x ActQ8_0 GEMV (VNNI `vpdpbusd`).
+    pub fn dispatch_matvec_q8_0_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        CppKernelBridge::matvec_q8_0_q8_0_avx512_vnni_packed(w_packed, qx, out)
+    }
+
+    /// Dispatches packed-layout Q8_0 x ActQ8_0 batched GEMM (VNNI `vpdpbusd`).
+    pub fn dispatch_matmul_q8_0_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        CppKernelBridge::matmul_q8_0_q8_0_avx512_vnni_packed(
+            w_packed, qx, out, seq_len, out_rows, in_cols,
+        )
+    }
+
+    /// Dispatches packed-layout Q4_K x ActQ8_0 GEMV (VNNI `vpdpbusd`).
+    pub fn dispatch_matvec_q4_k_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        CppKernelBridge::matvec_q4_k_q8_0_avx512_vnni_packed(w_packed, qx, out)
+    }
+
+    /// Dispatches packed-layout Q4_K x ActQ8_0 batched GEMM (VNNI `vpdpbusd`).
+    pub fn dispatch_matmul_q4_k_q8_0_vnni_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        CppKernelBridge::matmul_q4_k_q8_0_avx512_vnni_packed(
+            w_packed, qx, out, seq_len, out_rows, in_cols,
+        )
     }
 
     /// Dispatches packed-layout Q4_0 x ActQ8_0 GEMV (VNNI `vpdpbusd`).

@@ -730,6 +730,88 @@ extern "C" {
         out_stride: usize,
     ) -> i32;
 
+    fn jxvgpu_kernel_matvec_q5_0_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_0_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q8_0_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q8_0_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q4_k_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        superblocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_k_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        superblocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
+    fn jxvgpu_repack_vnni_q4_0(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
+    fn jxvgpu_repack_vnni_q5_0(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
+    fn jxvgpu_repack_vnni_q8_0(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
+    fn jxvgpu_repack_vnni_q4_k(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
+
     fn jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
         w_q5: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -3493,30 +3575,172 @@ impl CppKernelBridge {
         map_status(st, "jxvgpu_kernel_matvec_q4_0_q8_0_avx2")
     }
 
+    /// Validates a packed rows-in-lanes matvec and returns its block count (32-weight blocks for
+    /// the 32-weight-block formats, or 256-weight super-blocks for Q4_K).
+    fn check_packed_matvec(
+        w_len: usize,
+        qx_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+        bytes_per_block: usize,
+        superblock: bool,
+        name: &str,
+    ) -> JxResult<usize> {
+        if !out_rows.is_multiple_of(16) {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: out_rows ({out_rows}) must be a multiple of 16 for packed weights"
+            )));
+        }
+        let (blocks, expected_w) = if superblock {
+            if !in_cols.is_multiple_of(256) {
+                return Err(JxError::InvalidArgument(format!(
+                    "{name}: in_cols ({in_cols}) must be a multiple of 256"
+                )));
+            }
+            let blocks = in_cols / 256;
+            let expected = (out_rows / 16)
+                .checked_mul(blocks)
+                .and_then(|v| v.checked_mul(bytes_per_block))
+                .ok_or_else(|| JxError::InvalidArgument(format!("{name}: dimension overflow")))?;
+            (blocks, expected)
+        } else {
+            if !in_cols.is_multiple_of(32) {
+                return Err(JxError::InvalidArgument(format!(
+                    "{name}: in_cols ({in_cols}) must be a multiple of 32"
+                )));
+            }
+            let blocks = in_cols / 32;
+            let expected = out_rows
+                .checked_mul(blocks)
+                .and_then(|v| v.checked_mul(bytes_per_block))
+                .ok_or_else(|| JxError::InvalidArgument(format!("{name}: dimension overflow")))?;
+            (blocks, expected)
+        };
+        if w_len != expected_w {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: packed weight bytes ({w_len}) != expected ({expected_w})"
+            )));
+        }
+        if qx_len != in_cols / 32 {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: qx block count ({qx_len}) != expected ({})",
+                in_cols / 32
+            )));
+        }
+        Ok(blocks)
+    }
+
+    fn run_matvec_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        bytes_per_block: usize,
+        superblock: bool,
+        name: &str,
+        kernel: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_0Block,
+            *mut f32,
+            usize,
+            usize,
+        ) -> i32,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f_vnni()?;
+        let in_cols = qx.len().saturating_mul(32);
+        let blocks = Self::check_packed_matvec(
+            w_packed.len(),
+            qx.len(),
+            out.len(),
+            in_cols,
+            bytes_per_block,
+            superblock,
+            name,
+        )?;
+        let st = unsafe {
+            kernel(
+                w_packed.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                blocks,
+            )
+        };
+        map_status(st, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_matmul_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+        bytes_per_block: usize,
+        superblock: bool,
+        name: &str,
+        kernel: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_0Block,
+            *mut f32,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> i32,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f_vnni()?;
+        let blocks = Self::check_packed_matvec(
+            w_packed.len(),
+            in_cols / 32,
+            out_rows,
+            in_cols,
+            bytes_per_block,
+            superblock,
+            name,
+        )?;
+        let expected_qx = seq_len
+            .checked_mul(in_cols / 32)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: qx size overflow")))?;
+        let expected_out = seq_len
+            .checked_mul(out_rows)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: out size overflow")))?;
+        if qx.len() != expected_qx || out.len() != expected_out {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: slice length mismatch (qx={}/{expected_qx}, out={}/{expected_out})",
+                qx.len(),
+                out.len()
+            )));
+        }
+        let st = unsafe {
+            kernel(
+                w_packed.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                blocks,
+                out_rows,
+            )
+        };
+        map_status(st, name)
+    }
+
     /// `Q4_0 × ActQ8_0` GEMV over VNNI-packed weights (`into_vnni_packed` layout).
     pub fn matvec_q4_0_q8_0_avx512_vnni_packed(
         w_packed: &[u8],
         qx: &[ActQ8_0Block],
         out: &mut [f32],
     ) -> JxResult<()> {
-        Self::ensure_avx512f_vnni()?;
-        let bpr = Self::check_matvec_quant(
-            w_packed.len(),
-            qx.len().saturating_mul(32),
-            out.len(),
+        Self::run_matvec_packed(
+            w_packed,
+            qx,
+            out,
             18,
+            false,
             "matvec_q4_0_q8_0_avx512_vnni_packed",
-        )?;
-        let st = unsafe {
-            jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed(
-                w_packed.as_ptr() as *const core::ffi::c_void,
-                qx.as_ptr(),
-                out.as_mut_ptr(),
-                out.len(),
-                bpr,
-            )
-        };
-        map_status(st, "jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed")
+            jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed,
+        )
     }
 
     /// `Q4_0 × ActQ8_0` batched GEMM over VNNI-packed weights (`seq_len` activation vectors).
@@ -3528,39 +3752,138 @@ impl CppKernelBridge {
         out_rows: usize,
         in_cols: usize,
     ) -> JxResult<()> {
-        Self::ensure_avx512f_vnni()?;
-        let bpr = Self::check_matvec_quant(
-            w_packed.len(),
-            in_cols,
+        Self::run_matmul_packed(
+            w_packed,
+            qx,
+            out,
+            seq_len,
             out_rows,
+            in_cols,
             18,
+            false,
             "matmul_q4_0_q8_0_avx512_vnni_packed",
-        )?;
-        let expected_qx = seq_len.checked_mul(bpr).ok_or_else(|| {
-            JxError::InvalidArgument("matmul vnni packed: qx size overflow".into())
-        })?;
-        let expected_out = seq_len.checked_mul(out_rows).ok_or_else(|| {
-            JxError::InvalidArgument("matmul vnni packed: out size overflow".into())
-        })?;
-        if qx.len() != expected_qx || out.len() != expected_out {
-            return Err(JxError::InvalidArgument(format!(
-                "matmul vnni packed: slice length mismatch (qx={}/{expected_qx}, out={}/{expected_out})",
-                qx.len(),
-                out.len()
-            )));
-        }
-        let st = unsafe {
-            jxvgpu_kernel_matmul_q4_0_q8_0_avx512_vnni_packed(
-                w_packed.as_ptr() as *const core::ffi::c_void,
-                qx.as_ptr(),
-                out.as_mut_ptr(),
-                seq_len,
-                out_rows,
-                bpr,
-                out_rows,
-            )
-        };
-        map_status(st, "jxvgpu_kernel_matmul_q4_0_q8_0_avx512_vnni_packed")
+            jxvgpu_kernel_matmul_q4_0_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q5_0 × ActQ8_0` GEMV over VNNI-packed weights.
+    pub fn matvec_q5_0_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed(
+            w_packed,
+            qx,
+            out,
+            22,
+            false,
+            "matvec_q5_0_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matvec_q5_0_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q5_0 × ActQ8_0` batched GEMM over VNNI-packed weights.
+    pub fn matmul_q5_0_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            22,
+            false,
+            "matmul_q5_0_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matmul_q5_0_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q8_0 × ActQ8_0` GEMV over VNNI-packed weights.
+    pub fn matvec_q8_0_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed(
+            w_packed,
+            qx,
+            out,
+            34,
+            false,
+            "matvec_q8_0_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matvec_q8_0_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q8_0 × ActQ8_0` batched GEMM over VNNI-packed weights.
+    pub fn matmul_q8_0_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            34,
+            false,
+            "matmul_q8_0_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matmul_q8_0_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q4_K × ActQ8_0` GEMV over VNNI-packed weights (256-weight super-blocks).
+    pub fn matvec_q4_k_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed(
+            w_packed,
+            qx,
+            out,
+            2368,
+            true,
+            "matvec_q4_k_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matvec_q4_k_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q4_K × ActQ8_0` batched GEMM over VNNI-packed weights (256-weight super-blocks).
+    pub fn matmul_q4_k_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            2368,
+            true,
+            "matmul_q4_k_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matmul_q4_k_q8_0_avx512_vnni_packed,
+        )
     }
 
     pub fn matvec_q8_0_q8_0_scalar(
@@ -5491,6 +5814,178 @@ impl CppKernelBridge {
         Err(JxError::Unsupported(
             "CPU or OS does not support AVX-512 F + BW + VNNI instructions".into(),
         ))
+    }
+
+    /// Whether the AVX-512 repack kernels can run on this host (F + BW + VNNI).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub fn repack_vnni_available() -> bool {
+        crate::verify_os_xsave_state().avx512_zmm_enabled
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    pub fn repack_vnni_available() -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_repack_vnni(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        blocks_per_row: usize,
+        block_elems: usize,
+        packed_group_bytes: usize,
+        rg_begin: usize,
+        rg_end: usize,
+        name: &str,
+        kernel: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *mut core::ffi::c_void,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> i32,
+    ) -> JxResult<()> {
+        if !Self::repack_vnni_available() {
+            return Err(JxError::Unsupported(format!(
+                "{name}: host lacks AVX-512 repack support"
+            )));
+        }
+        if row_bytes == 0 || blocks_per_row == 0 || block_elems == 0 {
+            return Err(JxError::InvalidArgument(format!("{name}: zero dimension")));
+        }
+        let out_rows = src.len() / row_bytes;
+        if !out_rows.is_multiple_of(16) || rg_end > out_rows / 16 || rg_begin > rg_end {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: invalid row-group range {rg_begin}..{rg_end} for {out_rows} rows"
+            )));
+        }
+        let superblock = block_elems == 256;
+        if superblock && blocks_per_row * 256 != row_bytes / 144 * 256 {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: superblock count {blocks_per_row} does not match row bytes {row_bytes}"
+            )));
+        }
+        let group_bytes = blocks_per_row
+            .checked_mul(packed_group_bytes)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: overflow")))?;
+        let expected_dst = (rg_end - rg_begin)
+            .checked_mul(group_bytes)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: overflow")))?;
+        if dst.len() < expected_dst {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: packed dst too small ({} < {expected_dst})",
+                dst.len()
+            )));
+        }
+        let st = unsafe {
+            kernel(
+                src.as_ptr() as *const core::ffi::c_void,
+                dst.as_mut_ptr() as *mut core::ffi::c_void,
+                row_bytes,
+                blocks_per_row,
+                rg_begin,
+                rg_end,
+            )
+        };
+        map_status(st, name)
+    }
+
+    /// Repacks row groups `rg_begin..rg_end` of a Q4_0 matrix into the VNNI packed layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_vnni_q4_0(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            blocks_per_row,
+            32,
+            288,
+            rg_begin,
+            rg_end,
+            "repack_vnni_q4_0",
+            jxvgpu_repack_vnni_q4_0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_vnni_q5_0(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            blocks_per_row,
+            32,
+            352,
+            rg_begin,
+            rg_end,
+            "repack_vnni_q5_0",
+            jxvgpu_repack_vnni_q5_0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_vnni_q8_0(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            blocks_per_row,
+            32,
+            544,
+            rg_begin,
+            rg_end,
+            "repack_vnni_q8_0",
+            jxvgpu_repack_vnni_q8_0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_vnni_q4_k(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            superblocks_per_row,
+            256,
+            2368,
+            rg_begin,
+            rg_end,
+            "repack_vnni_q4_k",
+            jxvgpu_repack_vnni_q4_k,
+        )
     }
 
     fn ensure_avx512f() -> JxResult<()> {
