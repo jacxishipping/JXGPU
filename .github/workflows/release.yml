@@ -97,13 +97,23 @@ jobs:
           mkdir -p dist/release
           cp dist/linux/*.tar.gz dist/release/
           cp dist/windows/*.zip dist/release/
-          cat dist/linux/SHA256SUMS.txt dist/windows/SHA256SUMS.txt > dist/release/SHA256SUMS.txt
+          {
+            tr -d '\357\273\277' < dist/linux/SHA256SUMS.txt
+            tr -d '\357\273\277' < dist/windows/SHA256SUMS.txt
+          } | tr -d '\r' > dist/release/SHA256SUMS.txt
           PRERELEASE_FLAG=()
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             PRERELEASE_FLAG=(--prerelease)
           fi
-          gh release create "${GITHUB_REF_NAME}" dist/release/* \
-            "${PRERELEASE_FLAG[@]}" \
-            --title "JX-VGPU ${GITHUB_REF_NAME}" \
-            --notes "Portable Windows (x86_64) and Linux (x86_64) release bundles with C11/C++20/Python SDKs, SBOM, SHA-256 checksums, and Sigstore build provenance attestations. See CHANGELOG.md and PRODUCTION_READINESS.md for full details." \
-            --verify-tag
+          TITLE="JX-VGPU ${GITHUB_REF_NAME}"
+          NOTES="Portable Windows (x86_64) and Linux (x86_64) release bundles with C11/C++20/Python SDKs, SBOM, SHA-256 checksums, and Sigstore build provenance attestations. See CHANGELOG.md and PRODUCTION_READINESS.md for full details."
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/release/* --clobber
+            gh release edit "${GITHUB_REF_NAME}" --title "${TITLE}" --notes "${NOTES}" "${PRERELEASE_FLAG[@]}"
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/release/* \
+              "${PRERELEASE_FLAG[@]}" \
+              --title "${TITLE}" \
+              --notes "${NOTES}" \
+              --verify-tag
+          fi
