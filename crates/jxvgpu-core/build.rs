@@ -22,6 +22,10 @@ fn main() {
         .join("cpp")
         .join("kernels")
         .join("kernels_avx512.cpp");
+    let cpp_avx512_vnni_src = repo_root
+        .join("cpp")
+        .join("kernels")
+        .join("kernels_avx512_vnni.cpp");
     let cpp_neon_src = repo_root
         .join("cpp")
         .join("kernels")
@@ -43,6 +47,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", cpp_scalar_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx2_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx512_src.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_avx512_vnni_src.display()
+    );
     println!("cargo:rerun-if-changed={}", cpp_neon_src.display());
 
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -130,4 +138,41 @@ fn main() {
         }
     }
     avx512.compile("jxvgpu_kernels_avx512");
+
+    // 4. Isolated AVX-512 VNNI translation unit (vpdpbusd is not implied by AVX-512F)
+    let mut avx512_vnni = cc::Build::new();
+    avx512_vnni
+        .cpp(true)
+        .include(&cpp_include)
+        .file(&cpp_avx512_vnni_src);
+    if is_release {
+        avx512_vnni.define("NDEBUG", None);
+    }
+    if is_msvc {
+        avx512_vnni
+            .flag("/std:c++20")
+            .flag("/EHsc")
+            .flag("/W4")
+            .flag("/permissive-");
+        if target_arch == "x86_64" {
+            avx512_vnni.flag("/arch:AVX512");
+        }
+    } else {
+        avx512_vnni
+            .flag("-std=c++20")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .flag("-Wpedantic");
+        if target_arch == "x86_64" {
+            avx512_vnni
+                .flag("-mavx512f")
+                .flag("-mavx512bw")
+                .flag("-mavx512dq")
+                .flag("-mavx512vl")
+                .flag("-mavx512vnni")
+                .flag("-mf16c")
+                .flag("-mfma");
+        }
+    }
+    avx512_vnni.compile("jxvgpu_kernels_avx512_vnni");
 }

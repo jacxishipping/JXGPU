@@ -209,6 +209,9 @@ pub struct QuantizedWeightMatrix {
     format: WeightFormat,
     row_bytes: usize,
     bytes: WeightBytes,
+    /// True when a Q4_0 matrix has been converted to the AVX-512 VNNI packed layout
+    /// (`into_vnni_packed`): 4 blocks per 72-byte group, same total byte count and row stride.
+    vnni_packed: bool,
     _mem_guard: Option<Arc<WeightMemoryGuard>>,
 }
 
@@ -268,6 +271,7 @@ impl QuantizedWeightMatrix {
             format,
             row_bytes,
             bytes: WeightBytes::Mapped(region),
+            vnni_packed: false,
             _mem_guard: mem_guard.map(Arc::new),
         })
     }
@@ -302,6 +306,7 @@ impl QuantizedWeightMatrix {
                 format,
                 row_bytes: in_features * 4,
                 bytes: WeightBytes::OwnedF32(Arc::new(weights.to_vec())),
+                vnni_packed: false,
                 _mem_guard: None,
             }),
             WeightFormat::F16 => {
@@ -315,7 +320,8 @@ impl QuantizedWeightMatrix {
                     format,
                     row_bytes: in_features * 2,
                     bytes: WeightBytes::Owned(Arc::new(raw)),
-                    _mem_guard: None,
+                    vnni_packed: false,
+                _mem_guard: None,
                 })
             }
             WeightFormat::BF16 => {
@@ -329,7 +335,8 @@ impl QuantizedWeightMatrix {
                     format,
                     row_bytes: in_features * 2,
                     bytes: WeightBytes::Owned(Arc::new(raw)),
-                    _mem_guard: None,
+                    vnni_packed: false,
+                _mem_guard: None,
                 })
             }
             WeightFormat::Q8_0 => {
@@ -355,7 +362,8 @@ impl QuantizedWeightMatrix {
                     format,
                     row_bytes: (in_features / QK8_0) * 34,
                     bytes: WeightBytes::Owned(Arc::new(raw)),
-                    _mem_guard: None,
+                    vnni_packed: false,
+                _mem_guard: None,
                 })
             }
             WeightFormat::Q4_0 => {
@@ -379,7 +387,8 @@ impl QuantizedWeightMatrix {
                     format,
                     row_bytes: (in_features / QK4_0) * 18,
                     bytes: WeightBytes::Owned(Arc::new(raw)),
-                    _mem_guard: None,
+                    vnni_packed: false,
+                _mem_guard: None,
                 })
             }
             WeightFormat::Q4_1
@@ -432,9 +441,70 @@ impl QuantizedWeightMatrix {
         }
 
         let raw = self.bytes.as_bytes();
-        let row = &raw[row_idx * self.row_bytes..(row_idx + 1) * self.row_bytes];
-        dequantize_row_bytes(self.format, row, dst);
+        if self.vnni_packed {
+            dequantize_row_vnni_packed_q4(
+                raw,
+                row_idx,
+                self.in_features / 32,
+                self.in_features,
+                dst,
+            );
+        } else {
+            let row = &raw[row_idx * self.row_bytes..(row_idx + 1) * self.row_bytes];
+            dequantize_row_bytes(self.format, row, dst);
+        }
         Ok(())
+    }
+
+    /// Repacks a Q4_0 matrix into the AVX-512 VNNI rows-in-lanes layout: groups of 16 output rows
+    /// per 32-weight block, stored as eight 32-byte nibble chunks (four consecutive weights per
+    /// row, one nibble each) followed by the 16 f16 block scales in lane order. Total byte count is
+    /// unchanged (`rows * blocks * 18`), but chunk boundaries must stay 16-row aligned.
+    /// No-op for other formats or when `out_features` is not a multiple of 16.
+    pub fn into_vnni_packed(mut self) -> Self {
+        if self.format != WeightFormat::Q4_0 || self.vnni_packed {
+            return self;
+        }
+        if !self.out_features.is_multiple_of(16) || self.in_features < 32 {
+            return self;
+        }
+        const LANE_ROW: [usize; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
+        let bpr = self.in_features / 32;
+        let row_bytes = self.row_bytes;
+        let src = self.bytes.as_bytes();
+        let mut out = vec![0u8; src.len()];
+        for rg in 0..(self.out_features / 16) {
+            for b in 0..bpr {
+                let dst = &mut out[(rg * bpr + b) * 288..(rg * bpr + b + 1) * 288];
+                for (lane, &r) in LANE_ROW.iter().enumerate() {
+                    let r_off = (rg * 16 + r) * row_bytes + b * 18;
+                    dst[256 + lane * 2] = src[r_off];
+                    dst[256 + lane * 2 + 1] = src[r_off + 1];
+                }
+                for c in 0..8usize {
+                    let chunk = &mut dst[c * 32..(c + 1) * 32];
+                    for r in 0..16usize {
+                        let r_off = (rg * 16 + r) * row_bytes + b * 18 + 2;
+                        let mut w = [0u8; 4];
+                        for (k, slot) in w.iter_mut().enumerate() {
+                            let idx = c * 4 + k;
+                            let byte = src[r_off + (idx & 15)];
+                            *slot = if idx < 16 { byte & 0x0F } else { byte >> 4 };
+                        }
+                        chunk[r * 2] = w[0] | (w[1] << 4);
+                        chunk[r * 2 + 1] = w[2] | (w[3] << 4);
+                    }
+                }
+            }
+        }
+        self.bytes = WeightBytes::Owned(Arc::new(out));
+        self.vnni_packed = true;
+        self
+    }
+
+    /// Whether this matrix is stored in the VNNI packed Q4_0 layout.
+    pub fn is_vnni_packed(&self) -> bool {
+        self.vnni_packed
     }
 
     /// Computes `out[seq_len, out_features] = input[seq_len, in_features] * W^T[in_features, out_features]`.
@@ -486,10 +556,13 @@ impl QuantizedWeightMatrix {
         //   256-bit BS=4 tiling by +10%..+31% (halving DRAM passes at B=8) and preserves exact
         //   FP32 prompt-prefill parity vs `llama.cpp`.
         // - On AVX2-only and ARM64 NEON hosts, ALL `seq_len >= 1` use ActQ8_0 integer SIMD.
+        let vnni_packed = self.vnni_packed;
         let use_act_q8_0 = dispatcher.supports_int8_avx2_gemv()
             && Self::is_act_q8_0_format(fmt)
             && in_f.is_multiple_of(32)
-            && (seq_len <= 3 || dispatcher.selected_isa() != jxvgpu_core::SimdTier::Avx512);
+            && (seq_len <= 3
+                || vnni_packed
+                || dispatcher.selected_isa() != jxvgpu_core::SimdTier::Avx512);
         if use_act_q8_0 {
             let blocks_per_vec = in_f / 32;
             let total_blocks = seq_len * blocks_per_vec;
@@ -507,7 +580,7 @@ impl QuantizedWeightMatrix {
 
             if seq_len == 1 {
                 if let (true, Some(exec)) = (use_parallel, executor) {
-                    let chunk = out_f.div_ceil(exec.num_workers()).max(32);
+                    let chunk = row_chunk(out_f, exec.num_workers(), vnni_packed);
                     let pqx = SendConstPtr(qx_slice.as_ptr());
                     let pb = SendConstPtr(all_bytes.as_ptr());
                     let pout = SendMutPtr(out.as_mut_ptr());
@@ -527,13 +600,13 @@ impl QuantizedWeightMatrix {
                         let out_chunk = unsafe {
                             std::slice::from_raw_parts_mut(pout.get().add(o_start), rows)
                         };
-                        matvec_weight_chunk_q8_0(fmt, w_chunk, qx_ref, out_chunk, &disp)
+                        matvec_weight_chunk_q8_0(fmt, w_chunk, qx_ref, out_chunk, &disp, vnni_packed)
                     });
                 } else {
-                    return matvec_weight_chunk_q8_0(fmt, all_bytes, qx_slice, out, dispatcher);
+                    return matvec_weight_chunk_q8_0(fmt, all_bytes, qx_slice, out, dispatcher, vnni_packed);
                 }
             } else if let (true, Some(exec)) = (use_parallel, executor) {
-                let chunk = out_f.div_ceil(exec.num_workers()).max(32);
+                let chunk = row_chunk(out_f, exec.num_workers(), vnni_packed);
                 let pqx = SendConstPtr(qx_slice.as_ptr());
                 let pb = SendConstPtr(all_bytes.as_ptr());
                 let pout = SendMutPtr(out.as_mut_ptr());
@@ -559,6 +632,7 @@ impl QuantizedWeightMatrix {
                         rows,
                         in_f,
                         &disp,
+                        vnni_packed,
                     )?;
                     for s in 0..seq_len {
                         let dst = unsafe {
@@ -573,13 +647,13 @@ impl QuantizedWeightMatrix {
                 });
             } else {
                 return matmul_weight_chunk_q8_0(
-                    fmt, all_bytes, qx_slice, out, seq_len, out_f, in_f, dispatcher,
+                    fmt, all_bytes, qx_slice, out, seq_len, out_f, in_f, dispatcher, vnni_packed,
                 );
             }
         }
 
         if let (true, Some(exec)) = (use_parallel, executor) {
-            let chunk = out_f.div_ceil(exec.num_workers()).max(32);
+            let chunk = row_chunk(out_f, exec.num_workers(), vnni_packed);
             let pin = SendConstPtr(input.as_ptr());
             let pb = SendConstPtr(all_bytes.as_ptr());
             let pout = SendMutPtr(out.as_mut_ptr());
@@ -770,7 +844,11 @@ impl QuantizedWeightMatrix {
             && out_v.len() == wv.out_features
             && Self::is_act_q8_0_format(wq.format)
             && Self::is_act_q8_0_format(wk.format)
-            && Self::is_act_q8_0_format(wv.format);
+            && Self::is_act_q8_0_format(wv.format)
+            && (!(wq.vnni_packed || wk.vnni_packed || wv.vnni_packed)
+                || (wq.out_features.is_multiple_of(16)
+                    && wk.out_features.is_multiple_of(16)
+                    && wv.out_features.is_multiple_of(16)));
 
         if !can_fuse {
             wq.linear_forward(input, 1, out_q, dispatcher, executor)?;
@@ -790,6 +868,9 @@ impl QuantizedWeightMatrix {
         };
         dispatcher.dispatch_quantize_act_q8_0_f32(input, qx)?;
         let qx_slice: &[ActQ8_0Block] = qx;
+        let pack_q = wq.vnni_packed;
+        let pack_k = wk.vnni_packed;
+        let pack_v = wv.vnni_packed;
 
         let q_rows = wq.out_features;
         let k_rows = wk.out_features;
@@ -799,7 +880,7 @@ impl QuantizedWeightMatrix {
             executor.is_some_and(|e| e.num_workers() > 1) && total_rows * in_f >= 131_072;
 
         if let (true, Some(exec)) = (use_parallel, executor) {
-            let chunk = total_rows.div_ceil(exec.num_workers()).max(32);
+            let chunk = row_chunk(total_rows, exec.num_workers(), pack_q || pack_k || pack_v);
             let pqx = SendConstPtr(qx_slice.as_ptr());
             let pwq = SendConstPtr(wq.bytes.as_bytes().as_ptr());
             let pwk = SendConstPtr(wk.bytes.as_bytes().as_ptr());
@@ -825,7 +906,7 @@ impl QuantizedWeightMatrix {
                     let w_chunk =
                         unsafe { std::slice::from_raw_parts(pwq.get().add(s * rbq), rows * rbq) };
                     let o_chunk = unsafe { std::slice::from_raw_parts_mut(poq.get().add(s), rows) };
-                    matvec_weight_chunk_q8_0(fq, w_chunk, qx_ref, o_chunk, &disp)?;
+                    matvec_weight_chunk_q8_0(fq, w_chunk, qx_ref, o_chunk, &disp, pack_q)?;
                 }
                 let k_off = q_rows;
                 let k_lim = q_rows + k_rows;
@@ -836,7 +917,7 @@ impl QuantizedWeightMatrix {
                     let w_chunk =
                         unsafe { std::slice::from_raw_parts(pwk.get().add(s * rbk), rows * rbk) };
                     let o_chunk = unsafe { std::slice::from_raw_parts_mut(pok.get().add(s), rows) };
-                    matvec_weight_chunk_q8_0(fk, w_chunk, qx_ref, o_chunk, &disp)?;
+                    matvec_weight_chunk_q8_0(fk, w_chunk, qx_ref, o_chunk, &disp, pack_k)?;
                 }
                 if g_end > k_lim {
                     let s = g_start.saturating_sub(k_lim);
@@ -845,14 +926,14 @@ impl QuantizedWeightMatrix {
                     let w_chunk =
                         unsafe { std::slice::from_raw_parts(pwv.get().add(s * rbv), rows * rbv) };
                     let o_chunk = unsafe { std::slice::from_raw_parts_mut(pov.get().add(s), rows) };
-                    matvec_weight_chunk_q8_0(fv, w_chunk, qx_ref, o_chunk, &disp)?;
+                    matvec_weight_chunk_q8_0(fv, w_chunk, qx_ref, o_chunk, &disp, pack_v)?;
                 }
                 Ok(())
             })
         } else {
-            matvec_weight_chunk_q8_0(wq.format, wq.bytes.as_bytes(), qx_slice, out_q, dispatcher)?;
-            matvec_weight_chunk_q8_0(wk.format, wk.bytes.as_bytes(), qx_slice, out_k, dispatcher)?;
-            matvec_weight_chunk_q8_0(wv.format, wv.bytes.as_bytes(), qx_slice, out_v, dispatcher)
+            matvec_weight_chunk_q8_0(wq.format, wq.bytes.as_bytes(), qx_slice, out_q, dispatcher, wq.vnni_packed)?;
+            matvec_weight_chunk_q8_0(wk.format, wk.bytes.as_bytes(), qx_slice, out_k, dispatcher, wk.vnni_packed)?;
+            matvec_weight_chunk_q8_0(wv.format, wv.bytes.as_bytes(), qx_slice, out_v, dispatcher, wv.vnni_packed)
         }
     }
 
@@ -879,15 +960,13 @@ impl QuantizedWeightMatrix {
             && out_gate.len() == out_f
             && up_scratch.len() == out_f
             && Self::is_act_q8_0_format(w_gate.format)
-            && Self::is_act_q8_0_format(w_up.format);
+            && Self::is_act_q8_0_format(w_up.format)
+            && (!(w_gate.vnni_packed || w_up.vnni_packed) || out_f.is_multiple_of(16));
 
         if !can_fuse {
             w_gate.linear_forward(input, 1, out_gate, dispatcher, executor)?;
             w_up.linear_forward(input, 1, up_scratch, dispatcher, executor)?;
-            for i in 0..out_f {
-                let g = out_gate[i];
-                out_gate[i] = (g / (1.0 + (-g).exp())) * up_scratch[i];
-            }
+            crate::silu::silu_mul_inplace(&mut out_gate[..out_f], &up_scratch[..out_f]);
             return Ok(());
         }
 
@@ -903,12 +982,14 @@ impl QuantizedWeightMatrix {
         };
         dispatcher.dispatch_quantize_act_q8_0_f32(input, qx)?;
         let qx_slice: &[ActQ8_0Block] = qx;
+        let pack_g = w_gate.vnni_packed;
+        let pack_u = w_up.vnni_packed;
 
         let use_parallel =
             executor.is_some_and(|e| e.num_workers() > 1) && 2 * out_f * in_f >= 131_072;
 
         if let (true, Some(exec)) = (use_parallel, executor) {
-            let chunk = out_f.div_ceil(exec.num_workers()).max(32);
+            let chunk = row_chunk(out_f, exec.num_workers(), pack_g || pack_u);
             let pqx = SendConstPtr(qx_slice.as_ptr());
             let pwg = SendConstPtr(w_gate.bytes.as_bytes().as_ptr());
             let pwu = SendConstPtr(w_up.bytes.as_bytes().as_ptr());
@@ -932,12 +1013,9 @@ impl QuantizedWeightMatrix {
                     unsafe { std::slice::from_raw_parts_mut(pog.get().add(o_start), rows) };
                 let u_chunk =
                     unsafe { std::slice::from_raw_parts_mut(pou.get().add(o_start), rows) };
-                matvec_weight_chunk_q8_0(fg, wg_chunk, qx_ref, g_chunk, &disp)?;
-                matvec_weight_chunk_q8_0(fu, wu_chunk, qx_ref, u_chunk, &disp)?;
-                for i in 0..rows {
-                    let g = g_chunk[i];
-                    g_chunk[i] = (g / (1.0 + (-g).exp())) * u_chunk[i];
-                }
+                matvec_weight_chunk_q8_0(fg, wg_chunk, qx_ref, g_chunk, &disp, pack_g)?;
+                matvec_weight_chunk_q8_0(fu, wu_chunk, qx_ref, u_chunk, &disp, pack_u)?;
+                crate::silu::silu_mul_inplace(g_chunk, u_chunk);
                 Ok(())
             })
         } else {
@@ -947,6 +1025,7 @@ impl QuantizedWeightMatrix {
                 qx_slice,
                 out_gate,
                 dispatcher,
+                w_gate.vnni_packed,
             )?;
             matvec_weight_chunk_q8_0(
                 w_up.format,
@@ -954,11 +1033,9 @@ impl QuantizedWeightMatrix {
                 qx_slice,
                 up_scratch,
                 dispatcher,
+                w_up.vnni_packed,
             )?;
-            for i in 0..out_f {
-                let g = out_gate[i];
-                out_gate[i] = (g / (1.0 + (-g).exp())) * up_scratch[i];
-            }
+            crate::silu::silu_mul_inplace(&mut out_gate[..out_f], &up_scratch[..out_f]);
             Ok(())
         }
     }
@@ -979,15 +1056,30 @@ impl QuantizedWeightMatrix {
     }
 }
 
+/// Splits `total_rows` across workers; packed rows-in-lanes weights group 16 rows per block, so
+/// packed paths round chunk boundaries up to a multiple of 16.
 #[inline]
+fn row_chunk(total_rows: usize, num_workers: usize, vnni_packed: bool) -> usize {
+    let base = total_rows.div_ceil(num_workers.max(1)).max(32);
+    if vnni_packed {
+        base.next_multiple_of(16)
+    } else {
+        base
+    }
+}
+
 fn matvec_weight_chunk_q8_0(
     fmt: WeightFormat,
     w_chunk: &[u8],
     qx: &[ActQ8_0Block],
     out: &mut [f32],
     dispatcher: &SimdDispatcher,
+    vnni_packed: bool,
 ) -> JxResult<()> {
     match fmt {
+        WeightFormat::Q4_0 if vnni_packed => {
+            dispatcher.dispatch_matvec_q4_0_q8_0_vnni_packed(w_chunk, qx, out)
+        }
         WeightFormat::Q4_0 => dispatcher.dispatch_matvec_q4_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q8_0 => dispatcher.dispatch_matvec_q8_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q5_0 => dispatcher.dispatch_matvec_q5_0_q8_0(w_chunk, qx, out),
@@ -1013,8 +1105,11 @@ fn matmul_weight_chunk_q8_0(
     out_rows: usize,
     in_cols: usize,
     dispatcher: &SimdDispatcher,
+    vnni_packed: bool,
 ) -> JxResult<()> {
     match fmt {
+        WeightFormat::Q4_0 if vnni_packed => dispatcher
+            .dispatch_matmul_q4_0_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q4_0 => {
             dispatcher.dispatch_matmul_q4_0_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
         }
@@ -1172,6 +1267,39 @@ fn dot_weight_row(
 }
 
 /// Dequantizes a single row of raw GGML tensor bytes into `dst`.
+/// Dequantizes one row of VNNI-packed Q4_0 weights (see `into_vnni_packed`) to FP32.
+fn dequantize_row_vnni_packed_q4(
+    raw: &[u8],
+    row_idx: usize,
+    blocks_per_row: usize,
+    in_features: usize,
+    dst: &mut [f32],
+) {
+    const LANE_ROW: [usize; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
+    let rg = row_idx / 16;
+    let r = row_idx % 16;
+    let lane = LANE_ROW
+        .iter()
+        .position(|&x| x == r)
+        .expect("lane order is a permutation");
+    for b in 0..blocks_per_row {
+        let blk = &raw[(rg * blocks_per_row + b) * 288..(rg * blocks_per_row + b + 1) * 288];
+        let d = f16_to_f32(u16::from_le_bytes([blk[256 + lane * 2], blk[256 + lane * 2 + 1]]));
+        for c in 0..8usize {
+            let chunk = &blk[c * 32..(c + 1) * 32];
+            let p0 = chunk[r * 2];
+            let p1 = chunk[r * 2 + 1];
+            let w = [p0 & 0x0F, p0 >> 4, p1 & 0x0F, p1 >> 4];
+            for (k, &v) in w.iter().enumerate() {
+                let idx = b * 32 + c * 4 + k;
+                if idx < in_features {
+                    dst[idx] = (v as f32 - 8.0) * d;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn dequantize_row_bytes(fmt: WeightFormat, row: &[u8], dst: &mut [f32]) {
     match fmt {
         WeightFormat::F32 => {
@@ -1618,10 +1746,7 @@ mod tests {
             .unwrap();
         wu.linear_forward(&x, 1, &mut u_ref, &disp, Some(&exec))
             .unwrap();
-        for i in 0..inter_f {
-            let g = g_ref[i];
-            g_ref[i] = (g / (1.0 + (-g).exp())) * u_ref[i];
-        }
+        crate::silu::silu_mul_inplace(&mut g_ref, &u_ref);
 
         let mut g_fused = vec![0.0f32; inter_f];
         let mut u_scratch = vec![0.0f32; inter_f];
@@ -1752,5 +1877,59 @@ mod tests {
             .expect("q3_k matmul act_q8_0");
         assert!((out_q8[0] - out_mm_q8[0]).abs() < 2e-3);
         assert!((out_q8[0] - out_mm_q8[1]).abs() < 2e-3);
+    }
+
+    #[test]
+    fn vnni_packed_q4_0_matches_plain_layout_and_dequantizes() {
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 2);
+        // 32 output rows (two 16-row groups) x 64 inputs (two 32-weight blocks).
+        let out_f = 32usize;
+        let in_f = 64usize;
+        let w: Vec<f32> = (0..out_f * in_f)
+            .map(|i| (((i * 37 + 11) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let plain = QuantizedWeightMatrix::from_f32(out_f, in_f, &w, WeightFormat::Q4_0)
+            .expect("plain q4_0");
+        let packed = QuantizedWeightMatrix::from_f32(out_f, in_f, &w, WeightFormat::Q4_0)
+            .expect("packed q4_0")
+            .into_vnni_packed();
+        assert!(packed.is_vnni_packed());
+        assert_eq!(packed.storage_bytes(), plain.storage_bytes());
+
+        // Dequantized rows must match the unpacked layout row for row.
+        for r in 0..out_f {
+            let mut a = vec![0.0f32; in_f];
+            let mut b = vec![0.0f32; in_f];
+            plain.dequantize_row_to_f32(r, &mut a).expect("plain row");
+            packed.dequantize_row_to_f32(r, &mut b).expect("packed row");
+            assert_eq!(a, b, "row {r} dequantization mismatch");
+        }
+
+        let executor = ParallelExecutor::new(
+            jxvgpu_scheduler::SchedulerConfig::for_workers(2, jxvgpu_scheduler::SchedulingPolicy::Balanced),
+        );
+        // Decode (seq_len == 1) path.
+        let x: Vec<f32> = (0..in_f).map(|i| ((i * 13 % 97) as f32 - 48.0) * 0.01).collect();
+        let mut out_plain = vec![0.0f32; out_f];
+        let mut out_packed = vec![0.0f32; out_f];
+        plain.linear_forward(&x, 1, &mut out_plain, &disp, Some(&executor)).expect("plain fwd");
+        packed.linear_forward(&x, 1, &mut out_packed, &disp, Some(&executor)).expect("packed fwd");
+        for (p, q) in out_plain.iter().zip(&out_packed) {
+            assert!((p - q).abs() < 5e-3, "decode mismatch: plain={p} packed={q}");
+        }
+
+        // Batched prefill path (seq_len == 5 exercises the BS=4 + BS=1 fallback split).
+        let seq = 5usize;
+        let xb: Vec<f32> = (0..seq * in_f)
+            .map(|i| ((i * 7 % 89) as f32 - 44.0) * 0.01)
+            .collect();
+        let mut ob_plain = vec![0.0f32; seq * out_f];
+        let mut ob_packed = vec![0.0f32; seq * out_f];
+        plain.linear_forward(&xb, seq, &mut ob_plain, &disp, Some(&executor)).expect("plain batch");
+        packed.linear_forward(&xb, seq, &mut ob_packed, &disp, Some(&executor)).expect("packed batch");
+        for (p, q) in ob_plain.iter().zip(&ob_packed) {
+            assert!((p - q).abs() < 5e-2, "batch mismatch: plain={p} packed={q}");
+        }
     }
 }

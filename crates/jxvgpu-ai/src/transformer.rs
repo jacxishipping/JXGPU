@@ -221,12 +221,19 @@ impl TransformerModel {
         }
         memory_mgr.check_budget(estimated_weight_bytes)?;
 
+        let repack_q4_vnni = dispatcher.supports_q4_vnni_packed();
         let load_mat = |name: &str, out_f: usize, in_f: usize| -> JxResult<QuantizedWeightMatrix> {
             let (info, region) = gguf.tensor_region(name)?;
             let fmt = WeightFormat::from_ggml_type(info.ggml_type);
             let fp32_equiv = out_f * in_f * 4;
             let guard = memory_mgr.track_weight_region(region.len(), fp32_equiv)?;
-            QuantizedWeightMatrix::from_gguf_region(out_f, in_f, fmt, region, Some(guard))
+            let matrix =
+                QuantizedWeightMatrix::from_gguf_region(out_f, in_f, fmt, region, Some(guard))?;
+            Ok(if repack_q4_vnni {
+                matrix.into_vnni_packed()
+            } else {
+                matrix
+            })
         };
 
         let load_vec = |name: &str, len: usize| -> JxResult<Vec<f32>> {
@@ -674,11 +681,10 @@ impl TransformerModel {
                     Some(&self.executor),
                 )?;
 
-                for i in 0..(seq_len * inter) {
-                    let g = scratch.gate_buf[i];
-                    let silu = g / (1.0 + (-g).exp());
-                    scratch.gate_buf[i] = silu * scratch.up_buf[i];
-                }
+                crate::silu::silu_mul_inplace(
+                    &mut scratch.gate_buf[..seq_len * inter],
+                    &scratch.up_buf[..seq_len * inter],
+                );
             }
 
             layer.w_down.linear_forward(

@@ -713,6 +713,23 @@ extern "C" {
         blocks_per_row: usize,
     ) -> i32;
 
+    fn jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_0_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
     fn jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
         w_q5: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -3476,6 +3493,76 @@ impl CppKernelBridge {
         map_status(st, "jxvgpu_kernel_matvec_q4_0_q8_0_avx2")
     }
 
+    /// `Q4_0 × ActQ8_0` GEMV over VNNI-packed weights (`into_vnni_packed` layout).
+    pub fn matvec_q4_0_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_avx512f_vnni()?;
+        let bpr = Self::check_matvec_quant(
+            w_packed.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            18,
+            "matvec_q4_0_q8_0_avx512_vnni_packed",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed(
+                w_packed.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed")
+    }
+
+    /// `Q4_0 × ActQ8_0` batched GEMM over VNNI-packed weights (`seq_len` activation vectors).
+    pub fn matmul_q4_0_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx512f_vnni()?;
+        let bpr = Self::check_matvec_quant(
+            w_packed.len(),
+            in_cols,
+            out_rows,
+            18,
+            "matmul_q4_0_q8_0_avx512_vnni_packed",
+        )?;
+        let expected_qx = seq_len
+            .checked_mul(bpr)
+            .ok_or_else(|| JxError::InvalidArgument("matmul vnni packed: qx size overflow".into()))?;
+        let expected_out = seq_len
+            .checked_mul(out_rows)
+            .ok_or_else(|| JxError::InvalidArgument("matmul vnni packed: out size overflow".into()))?;
+        if qx.len() != expected_qx || out.len() != expected_out {
+            return Err(JxError::InvalidArgument(format!(
+                "matmul vnni packed: slice length mismatch (qx={}/{expected_qx}, out={}/{expected_out})",
+                qx.len(),
+                out.len()
+            )));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q4_0_q8_0_avx512_vnni_packed(
+                w_packed.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q4_0_q8_0_avx512_vnni_packed")
+    }
+
     pub fn matvec_q8_0_q8_0_scalar(
         w_q8_bytes: &[u8],
         qx: &[ActQ8_0Block],
@@ -5387,6 +5474,22 @@ impl CppKernelBridge {
         }
         Err(JxError::Unsupported(
             "CPU or OS does not support AVX2 + FMA + F16C instructions".into(),
+        ))
+    }
+
+    fn ensure_avx512f_vnni() -> JxResult<()> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if crate::verify_os_xsave_state().avx512_zmm_enabled
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+            {
+                return Ok(());
+            }
+        }
+        Err(JxError::Unsupported(
+            "CPU or OS does not support AVX-512 F + BW + VNNI instructions".into(),
         ))
     }
 

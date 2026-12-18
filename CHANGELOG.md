@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Performance — AVX-512 VNNI rows-in-lanes Q4_0 kernels, SIMD attention & SwiGLU
+- Added `cpp/kernels/kernels_avx512_vnni.cpp`: 16-rows-in-lanes packed Q4_0 GEMV/GEMM using `vpdpbusd` (runtime-gated on AVX-512F+BW+VNNI+F16C), fed by `QuantizedWeightMatrix::into_vnni_packed` at model load. Standalone GEMV reaches ~43 GB/s on 638 MB of weights (near the host's 44 GB/s DRAM read ceiling); prefill GEMM processes 8 tokens per weight unpack.
+- Rewrote decode/prefill attention around a shared AVX2+FMA single-head kernel with a vectorised Cephes `exp` softmax; prefill attention now parallelises over `(query, head)` tasks.
+- Vectorised SwiGLU via `silu_mul_inplace` (AVX2+FMA), and greedy sampling now avoids the full-vocabulary logits copy when no repetition penalty is active.
+- Measured on a 2-vCPU AMD EPYC 9654 host (TinyLlama-1.1B Q4_0, 2 threads, greedy): prefill **195–214 tok/s vs llama.cpp b13435 131–137 tok/s (1.5–1.6×)**, single-stream decode 36.0–37.0 vs 38.6 tok/s (0.94×), with unchanged output text.
+
 ### Added & Optimized — C++20 Kernel ABI `0.11.0`: Batched `ActQ8_0` Integer SIMD GEMM (`BS=1..4`) & GGML `Q3_K`
 - **Batched `ActQ8_0` Integer SIMD GEMM (`cpp/include/jxvgpu_kernels_abi.h`, `cpp/kernels/kernels_{scalar,avx2,neon}.cpp`):**
   - Added `jxvgpu_kernel_matmul_{q4_0,q8_0,q5_0,q5_1,q3_k,q4_k,q5_k,q6_k}_q8_0_{scalar,avx2,neon}` using stack-backed `SmallFloatBuf` (zero heap allocations up to 16,384 dims) and 4-block vectorized `vcvtph2ps` + `vpmaddubsw` across `BS = 1..4` tiles.

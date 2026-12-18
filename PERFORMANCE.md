@@ -275,3 +275,37 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
 | `tinyllama-1.1b-chat-v1.0.Q3_K_M.gguf` | `525.3 MiB` (`ec461c4d2b60`) | 59.4 | 244.4 | **20.4** | 32.5 | **0.63×** | **EXACT** | First 17 consecutive tokens identical (`", there was a young woman named Lily. She was a kind-hearted and"`) | **33.7** (`1.82×`, **EXACT `B=4/B=8`**) |
 
 *(Note: `qwen2.5-0.5b-instruct-q3_k_m.gguf` uses GGML type `20` (`IQ4_NL`) for its non-256-multiple `H=896` tensors and is cleanly rejected with an explicit unsupported-type error until `IQ4_NL` is implemented and validated.)*
+
+## AVX-512 VNNI rows-in-lanes quick-start (R11)
+
+Decode and prefill GEMV/GEMM for Q4_0 now run through AVX-512 VNNI (`vpdpbusd`) kernels over a
+repacked weight layout (`QuantizedWeightMatrix::into_vnni_packed`, selected at load when the host
+reports AVX-512F + BW + VNNI + F16C; other hosts keep the previous kernels):
+
+- **Layout:** each 16-row group of a 32-weight block becomes 288 bytes — eight 32-byte nibble chunks
+  (four consecutive weights per row, one nibble each) followed by the 16 f16 block scales in lane
+  order. Total byte count and row stride are unchanged.
+- **Decode GEMV:** 16 rows share the zmm lanes; a 4-byte activation chunk is broadcast once and
+  consumed by one `vpdpbusd` per 64 weights. Two blocks per iteration with four independent
+  accumulator chains hide `vpdpbusd` latency (standalone: ~43 GB/s on 638 MB weights, near the
+  measured 44 GB/s DRAM ceiling on the test host).
+- **Prefill GEMM:** one unpacked weight block serves 8 tokens before advancing (BS=8/4/1 split),
+  amortising the nibble unpack across tokens.
+- **Attention:** AVX2+FMA single-head kernel with vectorised Cephes `exp` for scores, softmax and
+  value accumulation, shared by the sequential and parallel paths (bit-identical between them).
+  Prefill parallelises over `(query, head)` tasks.
+- **SwiGLU:** AVX2+FMA `silu_mul_inplace` replaces scalar libm `exp` over the FFN intermediate.
+- **Greedy sampling:** skips the full-vocabulary copy when no repetition penalty rewrites logits.
+
+### Benchmark (2 vCPU AMD EPYC 9654, 2 threads, greedy temp=0)
+
+TinyLlama-1.1B-Chat Q4_0 (608 MB), 164-token prompt, `llama.cpp b13435` built locally with
+`GGML_NATIVE=ON` on the same host:
+
+| Metric | JX-VGPU | llama.cpp | Ratio |
+|---|---:|---:|---:|
+| Prompt prefill | 195–214 tok/s | 131–137 tok/s | **1.5–1.6×** |
+| Single-stream decode | 36.0–37.0 tok/s | 38.6 tok/s | 0.94× |
+
+Output text remained token-for-token identical to the pre-change build on the parity prompts
+(`The capital of France is …` and the 164-token history prompt).

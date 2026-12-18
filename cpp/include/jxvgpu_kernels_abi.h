@@ -302,6 +302,14 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_q8_0_avx2(
     const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
 
+/* --- AVX-512 VNNI (vpdpbusd) packed Q4_0 kernels (require AVX512VNNI) --- */
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_avx512_vnni_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
 jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
     const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);

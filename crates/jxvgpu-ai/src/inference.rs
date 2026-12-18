@@ -157,6 +157,21 @@ pub struct Sampler {
     state: u64,
 }
 
+/// Index of the largest finite logit (deterministic first-wins on ties).
+fn greedy_argmax(logits: &[f32]) -> JxResult<u32> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &v) in logits.iter().enumerate() {
+        if v.is_finite() && (best_idx.is_none() || v > best_val) {
+            best_val = v;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx
+        .map(|i| i as u32)
+        .ok_or_else(|| JxError::InvalidArgument("no finite logit available".into()))
+}
+
 impl Sampler {
     pub fn new(seed: u64) -> Self {
         Self {
@@ -189,13 +204,20 @@ impl Sampler {
         cfg.validate(Some(logits.len()))?;
         validate_logits(logits, None)?;
 
-        let mut adjusted = logits.to_vec();
-
-        // 1. Apply repetition penalty over the last `repetition_last_n` tokens (CTRL / llama.cpp rule).
-        if (cfg.repetition_penalty - 1.0).abs() > f32::EPSILON
+        let use_rep_penalty = (cfg.repetition_penalty - 1.0).abs() > f32::EPSILON
             && cfg.repetition_last_n > 0
-            && !history.is_empty()
-        {
+            && !history.is_empty();
+
+        // Greedy fast path: argmax directly over the logits with no full-vocabulary copy whenever
+        // no repetition penalty has to rewrite entries.
+        if cfg.temperature == 0.0 && !use_rep_penalty {
+            return greedy_argmax(logits);
+        }
+
+        let mut adjusted_storage = Vec::new();
+        if use_rep_penalty {
+            adjusted_storage = logits.to_vec();
+            // 1. Apply repetition penalty over the last `repetition_last_n` tokens (CTRL / llama.cpp rule).
             let start = history.len().saturating_sub(cfg.repetition_last_n);
             let penalty = cfg.repetition_penalty;
             // Deduplicate small recent window so a repeated token isn't penalized multiple times per step.
@@ -203,7 +225,7 @@ impl Sampler {
             for &tok in &history[start..] {
                 if !seen.contains(&tok) {
                     seen.push(tok);
-                    if let Some(slot) = adjusted.get_mut(tok as usize) {
+                    if let Some(slot) = adjusted_storage.get_mut(tok as usize) {
                         if slot.is_finite() {
                             if *slot > 0.0 {
                                 *slot /= penalty;
@@ -215,20 +237,15 @@ impl Sampler {
                 }
             }
         }
+        let adjusted: &[f32] = if use_rep_penalty {
+            &adjusted_storage
+        } else {
+            logits
+        };
 
         // 2. Greedy argmax when temperature == 0.0 (validated non-negative above)
         if cfg.temperature == 0.0 {
-            let mut best_idx: Option<usize> = None;
-            let mut best_val = f32::NEG_INFINITY;
-            for (idx, &v) in adjusted.iter().enumerate() {
-                if v.is_finite() && (best_idx.is_none() || v > best_val) {
-                    best_val = v;
-                    best_idx = Some(idx);
-                }
-            }
-            return best_idx
-                .map(|i| i as u32)
-                .ok_or_else(|| JxError::InvalidArgument("no finite logit available".into()));
+            return greedy_argmax(adjusted);
         }
 
         // 3. Temperature scaling + candidate list (exclude masked `-Inf` tokens from probability mass)
