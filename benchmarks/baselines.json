@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "description": "Baseline thresholds for benchmarks/benchmark_guard.py. The ratio floors are host-independent and tolerate combined +/-40% noise; absolute floors are deliberately lenient fallbacks for recorded-baseline/self-regression checks when llama.cpp is unavailable.",
+  "default_thresholds": {
+    "min_decode_ratio_vs_llamacpp": 0.3,
+    "min_prefill_ratio_vs_llamacpp": 0.15,
+    "min_decode_tokens_per_sec": 6.0,
+    "min_prefill_tokens_per_sec": 8.0,
+    "self_regression_fraction": 0.4
+  },
+  "models": {
+    "tinyllama-q4_0.gguf": {
+      "thresholds": {
+        "min_decode_ratio_vs_llamacpp": 0.3,
+        "min_prefill_ratio_vs_llamacpp": 0.15,
+        "min_decode_tokens_per_sec": 6.0,
+        "min_prefill_tokens_per_sec": 8.0,
+        "self_regression_fraction": 0.4
+      },
+      "sha256": "da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556",
+      "recorded": {
+        "recorded_utc": "2026-12-18T09:53:13Z",
+        "host_profile": {
+          "os": "linux",
+          "architecture": "x86_64",
+          "cpu_model": "AMD EPYC 7V73X 64-Core Processor",
+          "logical_cores": 2,
+          "physical_cores": 2,
+          "best_simd": "Avx2Fma"
+        },
+        "jx_decode_tokens_per_sec": 20.9588,
+        "jx_prefill_tokens_per_sec": 28.5145,
+        "llamacpp_decode_tokens_per_sec": 29.23,
+        "llamacpp_prefill_tokens_per_sec": 51.95,
+        "decode_ratio_vs_llamacpp": 0.7477,
+        "prefill_ratio_vs_llamacpp": 0.5465,
+        "config": {
+          "prompt": "Once upon a time",
+          "max_tokens": 48,
+          "ctx": 256,
+          "threads": 2,
+          "warmup": 1,
+          "runs": 5
+        }
+      }
+    }
+  }
+}

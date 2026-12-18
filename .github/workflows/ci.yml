@@ -146,3 +146,78 @@ jobs:
           .\target\release\jxvgpu.exe cluster status
           .\target\release\jxvgpu.exe benchmark system --json
           .\target\release\jxvgpu.exe server start --bind 127.0.0.1:0 --local-workers 2 --self-test-dim 64
+
+  benchmark-guard:
+    name: Benchmark Regression Guard (Linux)
+    runs-on: runcloud-standard-4
+    env:
+      LLAMA_TAG: b13435
+      LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-ubuntu-x64.tar.gz
+      MODEL_URL: https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_0.gguf
+      MODEL_SHA256: da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build release CLI
+        run: cargo build --release -p jxvgpu-cli
+
+      - name: Download pinned TinyLlama Q4_0 test model
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/models
+          curl -fsSL --retry 3 -o /tmp/models/tinyllama-q4_0.gguf "${MODEL_URL}"
+          echo "${MODEL_SHA256}  /tmp/models/tinyllama-q4_0.gguf" | sha256sum -c -
+
+      - name: Fetch pinned llama.cpp reference (optional)
+        id: llama
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/llama
+          if curl -fsSL --retry 3 -o /tmp/llama/llama.tar.gz "${LLAMA_URL}" \
+             && tar -xzf /tmp/llama/llama.tar.gz -C /tmp/llama; then
+            BIN=$(find /tmp/llama -type f -name llama-completion | head -n 1)
+            if [ -n "${BIN}" ] && "${BIN}" --version >/dev/null 2>&1; then
+              echo "path=${BIN}" >> "$GITHUB_OUTPUT"
+              echo "available=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "available=false" >> "$GITHUB_OUTPUT"
+              echo "::warning::Pinned llama.cpp binary could not be executed; falling back to recorded-baseline self-regression check."
+            fi
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Pinned llama.cpp download failed; falling back to recorded-baseline self-regression check."
+          fi
+
+      - name: Run benchmark regression guard
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.llama.outputs.available }}" = "true" ]; then
+            python3 benchmarks/benchmark_guard.py \
+              --jxvgpu target/release/jxvgpu \
+              --model /tmp/models/tinyllama-q4_0.gguf \
+              --llama-completion "${{ steps.llama.outputs.path }}" \
+              --baseline benchmarks/baselines.json \
+              --out-json benchmark-guard.json \
+              --out-md benchmark-guard.md
+          else
+            python3 benchmarks/benchmark_guard.py \
+              --jxvgpu target/release/jxvgpu \
+              --model /tmp/models/tinyllama-q4_0.gguf \
+              --baseline benchmarks/baselines.json \
+              --out-json benchmark-guard.json \
+              --out-md benchmark-guard.md
+          fi
+
+      - name: Upload benchmark guard report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-guard-report
+          path: |
+            benchmark-guard.json
+            benchmark-guard.md
+          if-no-files-found: ignore
