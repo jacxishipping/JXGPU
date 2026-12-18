@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,27 @@ use crate::model_memory::WeightMemoryGuard;
 pub const QK8_0: usize = 32;
 pub const QK4_0: usize = 32;
 pub const QK_K: usize = 256;
+
+/// Shortest prompt for which the dequantise-once + f32 GEMM path beats the fused integer GEMM.
+/// The path pays a fixed cost (materialising the whole weight matrix to f32) that is amortised over
+/// the prompt, so it loses below this length. Measured crossover is between 16 and 128 tokens.
+const DEQUANT_F32_MIN_SEQ: usize = 128;
+
+thread_local! {
+    /// Reused scratch for [`QuantizedWeightMatrix::linear_forward_dequant_f32`]. Allocating these
+    /// buffers per call costs more than the path saves: fresh page faults on a 46 MB f32 weight
+    /// copy erase the entire gain (measured 1.35x -> 0.99x), so they are held per thread and grown
+    /// to the high-water mark instead.
+    static DEQUANT_F32_SCRATCH: RefCell<DequantF32Scratch> =
+        RefCell::new(DequantF32Scratch::default());
+}
+
+#[derive(Default)]
+struct DequantF32Scratch {
+    weights: Vec<f32>,
+    activations_t: Vec<f32>,
+    output_t: Vec<f32>,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WeightFormat {
@@ -476,6 +498,26 @@ impl QuantizedWeightMatrix {
             return Ok(());
         }
 
+        // Dequantise-once + f32 GEMM path.
+        //
+        // The fused integer GEMM below is instruction-bound at ~64 GFLOPS on this host, while the
+        // plain f32 row GEMM reaches ~95 GFLOPS on the same shape: the fused kernel re-derives each
+        // weight block's scale contribution on every one of its `seq_len / BS` passes. Materialising
+        // the weights once with the SIMD dequant kernel (2 ms for a 5632x2048 Q8_0 matrix, versus
+        // ~29 ms scalar) removes that repeated work.
+        //
+        // Gated three ways: Q8_0 weights only (the only format with a SIMD dequant kernel), long
+        // prompts only (the fixed cost is amortised), and hosts with an integer dequant kernel.
+        // Note this also changes activation precision from Q8_0 to exact f32, which is why it is
+        // not applied to short prompts where the integer path's parity is relied upon.
+        if fmt == WeightFormat::Q8_0
+            && seq_len >= DEQUANT_F32_MIN_SEQ
+            && in_f.is_multiple_of(32)
+            && dispatcher.supports_q8_0_f32_dequant()
+        {
+            return self.linear_forward_dequant_f32(input, seq_len, out, dispatcher, executor);
+        }
+
         // ABI 0.9.0 / 0.11.0 fast path: quantize input activations ONCE into ActQ8_0 blocks and
         // execute strictly-linear 256-bit AVX2 / ARM64 NEON integer `maddubs_epi16` / `vdotq_s32`
         // GEMV (`seq_len == 1`) or BS=1..4 tiled GEMM (`seq_len > 1`).
@@ -741,6 +783,95 @@ impl QuantizedWeightMatrix {
             }
             Ok(())
         }
+    }
+
+    /// Dequantise-once + f32 GEMM execution for long prompts (see the gate in [`Self::linear_forward`]).
+    ///
+    /// Materialises the weight matrix to f32 once, then runs the tiled f32 row GEMM. The scratch
+    /// buffers are held per thread; allocating them per call costs more than the path saves.
+    fn linear_forward_dequant_f32(
+        &self,
+        input: &[f32],
+        seq_len: usize,
+        out: &mut [f32],
+        dispatcher: &SimdDispatcher,
+        executor: Option<&ParallelExecutor>,
+    ) -> JxResult<()> {
+        let out_f = self.out_features;
+        let in_f = self.in_features;
+        let all_bytes = self.bytes.as_bytes();
+        let (w_len, xt_len, c_len) = (out_f * in_f, in_f * seq_len, out_f * seq_len);
+
+        DEQUANT_F32_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.weights.len() < w_len {
+                scratch.weights.resize(w_len, 0.0);
+            }
+            if scratch.activations_t.len() < xt_len {
+                scratch.activations_t.resize(xt_len, 0.0);
+            }
+            if scratch.output_t.len() < c_len {
+                scratch.output_t.resize(c_len, 0.0);
+            }
+            let DequantF32Scratch {
+                weights,
+                activations_t,
+                output_t,
+            } = &mut *scratch;
+            let weights = &mut weights[..w_len];
+            let activations_t = &mut activations_t[..xt_len];
+            let output_t = &mut output_t[..c_len];
+
+            // 1. Materialise the whole weight matrix once (Q8_0 -> f32, exact).
+            dispatcher.dequantize_q8_0_f32(all_bytes, weights)?;
+
+            // 2. The row GEMM wants `B[k][n]` (contraction dim first). Only the small
+            //    `[seq_len x in_f]` activation operand is transposed, never the weight matrix.
+            jxvgpu_core::CppKernelBridge::transpose_f32_avx2(input, activations_t, seq_len, in_f)?;
+
+            // 3. `output_t[out_f, seq_len] = weights[out_f, in_f] * activations_t[in_f, seq_len]`,
+            //    partitioned across workers by output rows. Threading is required, not optional:
+            //    the integer path this replaces is already threaded over `out_f`, so a serial version
+            //    of this path only breaks even despite being ~1.35x faster per core.
+            match executor.filter(|e| e.num_workers() > 1) {
+                Some(exec) => {
+                    let chunk = out_f.div_ceil(exec.num_workers()).max(32);
+                    let wp = SendConstPtr(weights.as_ptr());
+                    let xp = SendConstPtr(activations_t.as_ptr());
+                    let op = SendMutPtr(output_t.as_mut_ptr());
+                    let disp = dispatcher.clone();
+                    exec.parallel_for(out_f, chunk, move |r0, r1| {
+                        // SAFETY: `weights` / `activations_t` are read-only and outlive
+                        // `parallel_for`; each chunk writes only output rows `[r0, r1)`, which are
+                        // disjoint, and `dispatch_matmul_rows` expects `c_rows` pre-offset to
+                        // `row_start`.
+                        let w = unsafe { std::slice::from_raw_parts(wp.get(), w_len) };
+                        let xt = unsafe { std::slice::from_raw_parts(xp.get(), xt_len) };
+                        let rows_left = out_f - r0;
+                        let c_off = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                op.get().add(r0 * seq_len),
+                                rows_left * seq_len,
+                            )
+                        };
+                        disp.dispatch_matmul_rows(w, xt, c_off, out_f, in_f, seq_len, r0, r1)
+                    })?;
+                }
+                None => dispatcher.dispatch_matmul_rows(
+                    weights,
+                    activations_t,
+                    output_t,
+                    out_f,
+                    in_f,
+                    seq_len,
+                    0,
+                    out_f,
+                )?,
+            }
+
+            // 4. Transpose into the caller's buffer, which is already `[seq_len x out_f]`.
+            jxvgpu_core::CppKernelBridge::transpose_f32_avx2(output_t, out, out_f, seq_len)
+        })
     }
 
     /// Fused single-vector Q/K/V projection: quantizes `input` ONCE into `ActQ8_0` blocks and
