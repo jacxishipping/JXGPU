@@ -683,6 +683,18 @@ extern "C" {
         num_blocks: usize,
     ) -> i32;
 
+    fn jxvgpu_kernel_dequantize_q8_0_f32_avx2(
+        w_q8: *const core::ffi::c_void,
+        out: *mut f32,
+        num_blocks: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_dequantize_q8_0_f32_transposed_avx2(
+        w_q8: *const core::ffi::c_void,
+        dst: *mut f32,
+        rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+
     fn jxvgpu_kernel_matvec_q4_0_q8_0_scalar(
         w_q4: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -3542,6 +3554,74 @@ impl CppKernelBridge {
         unsafe { jxvgpu_kernel_avx512_vnni_available() == 1 }
     }
 
+    /// Dequantises `Q8_0` weight blocks (34 B each) into `num_blocks * 32` contiguous f32 values.
+    pub fn dequantize_q8_0_f32_avx2(w_q8_bytes: &[u8], out: &mut [f32]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        if !w_q8_bytes.len().is_multiple_of(34) {
+            return Err(JxError::InvalidArgument(format!(
+                "dequantize_q8_0_f32_avx2: byte length ({}) is not a multiple of the 34-byte block",
+                w_q8_bytes.len()
+            )));
+        }
+        let num_blocks = w_q8_bytes.len() / 34;
+        if out.len() != num_blocks * 32 {
+            return Err(JxError::InvalidArgument(format!(
+                "dequantize_q8_0_f32_avx2: out length ({}) != num_blocks * 32 ({})",
+                out.len(),
+                num_blocks * 32
+            )));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_dequantize_q8_0_f32_avx2(
+                w_q8_bytes.as_ptr() as *const core::ffi::c_void,
+                out.as_mut_ptr(),
+                num_blocks,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_dequantize_q8_0_f32_avx2")
+    }
+
+    /// Dequantises a `rows x (blocks_per_row * 32)` Q8_0 weight matrix straight into the transposed
+    /// `[blocks_per_row * 32 x rows]` layout required as the `B` operand of
+    /// [`Self::matmul_f32_avx512_rows`].
+    pub fn dequantize_q8_0_f32_transposed_avx2(
+        w_q8_bytes: &[u8],
+        dst: &mut [f32],
+        rows: usize,
+        blocks_per_row: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        let expected_w = rows
+            .checked_mul(blocks_per_row)
+            .and_then(|v| v.checked_mul(34))
+            .ok_or_else(|| JxError::InvalidArgument("dequant transpose: dimension overflow".into()))?;
+        let expected_dst = rows
+            .checked_mul(blocks_per_row)
+            .and_then(|v| v.checked_mul(32))
+            .ok_or_else(|| JxError::InvalidArgument("dequant transpose: dimension overflow".into()))?;
+        if w_q8_bytes.len() != expected_w {
+            return Err(JxError::InvalidArgument(format!(
+                "dequantize_q8_0_f32_transposed_avx2: weight bytes ({}) != rows * blocks_per_row * 34 ({expected_w})",
+                w_q8_bytes.len()
+            )));
+        }
+        if dst.len() != expected_dst {
+            return Err(JxError::InvalidArgument(format!(
+                "dequantize_q8_0_f32_transposed_avx2: dst length ({}) != rows * blocks_per_row * 32 ({expected_dst})",
+                dst.len()
+            )));
+        }
+        let st = unsafe {
+            jxvgpu_kernel_dequantize_q8_0_f32_transposed_avx2(
+                w_q8_bytes.as_ptr() as *const core::ffi::c_void,
+                dst.as_mut_ptr(),
+                rows,
+                blocks_per_row,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_dequantize_q8_0_f32_transposed_avx2")
+    }
+
     /// Batched `Q8_0 x ActQ8_0` integer GEMM using 512-bit VNNI with 8-wide sequence blocking.
     /// Bit-identical to [`Self::matmul_q8_0_q8_0_avx2`].
     pub fn matmul_q8_0_q8_0_avx512_vnni(
@@ -5647,6 +5727,142 @@ mod tests {
                     "fixture produced trivial output"
                 );
             }
+        }
+    }
+
+    /// The SIMD Q8_0 -> f32 dequant must match a scalar reference exactly (both paths compute
+    /// `f16_scale * int8` in f32; there is no reassociation to forgive). Also checks the transposed
+    /// variant lands every value at `dst[col * rows + row]`.
+    #[test]
+    fn simd_q8_0_dequant_matches_scalar_reference_both_layouts() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !(std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c"))
+            {
+                eprintln!("skipping: needs AVX2 + FMA + F16C");
+                return;
+            }
+            let (rows, blocks) = (5usize, 3usize);
+            // Varying per-block scales (0.25/0.5/1.0) so a wrong scale or misaligned block read
+            // cannot pass by accident.
+            let scales: [u16; 3] = [0x3400, 0x3800, 0x3C00];
+            let mut w = Vec::new();
+            for r in 0..rows {
+                for b in 0..blocks {
+                    w.extend_from_slice(&scales[b].to_le_bytes());
+                    for i in 0..32 {
+                        let q = ((r * 29 + b * 13 + i * 7) % 200) as i32 - 100;
+                        w.push((q as i8) as u8);
+                    }
+                }
+            }
+            let scale_f32 = |h: u16| match h {
+                0x3400 => 0.25f32,
+                0x3800 => 0.5f32,
+                _ => 1.0f32,
+            };
+
+            // Flat layout.
+            let mut flat = vec![0.0f32; rows * blocks * 32];
+            CppKernelBridge::dequantize_q8_0_f32_avx2(&w, &mut flat).expect("simd dequant");
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let s = scale_f32(u16::from_le_bytes([
+                        w[(r * blocks + b) * 34],
+                        w[(r * blocks + b) * 34 + 1],
+                    ]));
+                    for i in 0..32 {
+                        let q = w[(r * blocks + b) * 34 + 2 + i] as i8;
+                        let expected = s * (q as f32);
+                        let actual = flat[(r * blocks + b) * 32 + i];
+                        assert_eq!(
+                            actual, expected,
+                            "flat dequant mismatch at row {r} block {b} lane {i}"
+                        );
+                    }
+                }
+            }
+
+            // Transposed layout: dst[col * rows + row].
+            let mut tr = vec![0.0f32; rows * blocks * 32];
+            CppKernelBridge::dequantize_q8_0_f32_transposed_avx2(&w, &mut tr, rows, blocks)
+                .expect("simd transposed dequant");
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let s = scale_f32(u16::from_le_bytes([
+                        w[(r * blocks + b) * 34],
+                        w[(r * blocks + b) * 34 + 1],
+                    ]));
+                    for i in 0..32 {
+                        let q = w[(r * blocks + b) * 34 + 2 + i] as i8;
+                        let expected = s * (q as f32);
+                        let col = b * 32 + i;
+                        let actual = tr[col * rows + r];
+                        assert_eq!(
+                            actual, expected,
+                            "transposed dequant mismatch at row {r} col {col}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Measures the SIMD dequant cost that gates the dequant-once prefill path, against the 29 ms
+    /// scalar estimate for a TinyLlama FFN matrix (5632 x 2048 Q8_0 = 12.25 MB).
+    /// Run with: `cargo test --release -p jxvgpu-core --lib -- --ignored --nocapture simd_dequant_microbench`
+    #[test]
+    #[ignore = "timing micro-benchmark"]
+    fn simd_dequant_microbench() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !(std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c"))
+            {
+                eprintln!("skipping: needs AVX2 + FMA + F16C");
+                return;
+            }
+            let (rows, blocks) = (5632usize, 64usize);
+            let mut w = Vec::with_capacity(rows * blocks * 34);
+            for i in 0..rows * blocks {
+                w.extend_from_slice(&0x3800u16.to_le_bytes());
+                for j in 0..32 {
+                    w.push(((((i * 31 + j * 7) % 200) as i32 - 100) as i8) as u8);
+                }
+            }
+            let mb = (w.len() as f64) / (1024.0 * 1024.0);
+            const ITERS: usize = 20;
+
+            let mut flat = vec![0.0f32; rows * blocks * 32];
+            let mut tr = vec![0.0f32; rows * blocks * 32];
+
+            CppKernelBridge::dequantize_q8_0_f32_avx2(&w, &mut flat).expect("warm flat");
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                CppKernelBridge::dequantize_q8_0_f32_avx2(&w, &mut flat).expect("timed flat");
+            }
+            let t_flat = start.elapsed().as_secs_f64() / ITERS as f64;
+
+            CppKernelBridge::dequantize_q8_0_f32_transposed_avx2(&w, &mut tr, rows, blocks)
+                .expect("warm tr");
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                CppKernelBridge::dequantize_q8_0_f32_transposed_avx2(&w, &mut tr, rows, blocks)
+                    .expect("timed tr");
+            }
+            let t_tr = start.elapsed().as_secs_f64() / ITERS as f64;
+
+            eprintln!(
+                "Q8_0 {rows}x{} ({mb:.1} MB): flat dequant {:.2} ms ({:.1} GB/s effective) | transposed {:.2} ms ({:.1} GB/s) | scalar baseline was ~29 ms",
+                blocks * 32,
+                t_flat * 1e3,
+                (w.len() + flat.len() * 4) as f64 / t_flat / 1e9,
+                t_tr * 1e3,
+                (w.len() + tr.len() * 4) as f64 / t_tr / 1e9,
+            );
         }
     }
 
