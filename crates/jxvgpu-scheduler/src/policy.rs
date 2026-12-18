@@ -46,7 +46,7 @@ impl SchedulerConfig {
         match self.policy {
             SchedulingPolicy::Latency => 1024,
             SchedulingPolicy::Balanced => 512,
-            SchedulingPolicy::Throughput => 512,
+            SchedulingPolicy::Throughput => 200_000,
             SchedulingPolicy::EnergyConscious => 0,
         }
     }
