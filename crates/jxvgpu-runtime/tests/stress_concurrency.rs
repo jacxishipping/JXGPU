@@ -5,6 +5,8 @@ use jxvgpu_core::RuntimeConfig;
 use jxvgpu_device::DeviceConfig;
 use jxvgpu_runtime::JxVgpuRuntime;
 
+use jxvgpu_core::detect_cpu_capabilities;
+
 /// Phase 9 Production Hardening Stress Test:
 /// Exercises high-concurrency virtual RAM allocation/pooling/deallocation and parallel SIMD
 /// kernel execution across multiple concurrent client threads, asserting zero memory leaks,
@@ -73,8 +75,16 @@ fn stress_concurrent_memory_pooling_and_parallel_simd_execution() {
 /// Phase 9 Stress Test: rapid virtual device creation, context isolation, and quota reclamation.
 #[test]
 fn stress_multi_device_create_destroy_quota_reclamation() {
+    // Size the two devices from the detected host so the default (non-oversubscribing)
+    // global thread budget can hold both; small 2-core hosts would otherwise reject d1.
+    let host_cores = detect_cpu_capabilities()
+        .expect("host detection")
+        .logical_cores;
+    let per_device_threads = (host_cores / 2).max(1);
+
     let mut rt = JxVgpuRuntime::initialize(RuntimeConfig {
         auto_create_default_device: false,
+        allow_thread_oversubscription: per_device_threads * 2 > host_cores,
         ..RuntimeConfig::default()
     })
     .expect("init");
@@ -84,7 +94,7 @@ fn stress_multi_device_create_destroy_quota_reclamation() {
             .create_device(
                 DeviceConfig::cpu()
                     .with_label(format!("cycle-{cycle}-a"))
-                    .with_max_threads(2)
+                    .with_max_threads(per_device_threads)
                     .with_memory_budget_bytes(64 * 1024 * 1024),
             )
             .expect("create d0");
@@ -92,14 +102,14 @@ fn stress_multi_device_create_destroy_quota_reclamation() {
             .create_device(
                 DeviceConfig::cpu()
                     .with_label(format!("cycle-{cycle}-b"))
-                    .with_max_threads(2)
+                    .with_max_threads(per_device_threads)
                     .with_memory_budget_bytes(64 * 1024 * 1024),
             )
             .expect("create d1");
 
         let usage = rt.device_manager().resource_usage();
         assert_eq!(usage.active_devices, 2);
-        assert_eq!(usage.committed_threads, 4);
+        assert_eq!(usage.committed_threads, per_device_threads * 2);
         assert_eq!(usage.committed_memory_bytes, 128 * 1024 * 1024);
 
         rt.destroy_device(&d0).expect("destroy d0");
