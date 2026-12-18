@@ -36,6 +36,7 @@ pub struct SimdDispatcher {
     detected_simd: SimdCapabilities,
     selected_isa: SimdTier,
     has_f16c: bool,
+    has_vnni_int8: bool,
     max_threads: usize,
 }
 
@@ -60,6 +61,12 @@ impl SimdDispatcher {
             detected_simd: host.simd.clone(),
             selected_isa,
             has_f16c: host.simd.f16c,
+            // VNNI kernels are only honoured at the full AVX-512 tier so an explicit ISA
+            // downgrade (e.g. `--simd avx2`) cannot be silently upgraded to VNNI.
+            has_vnni_int8: selected_isa == SimdTier::Avx512
+                && host.simd.f16c
+                && host.simd.avx512_vnni
+                && CppKernelBridge::avx512_vnni_kernels_available(),
             max_threads: max_threads.max(1),
         }
     }
@@ -657,6 +664,9 @@ impl SimdDispatcher {
         qx: &[jxvgpu_core::ActQ8_0Block],
         out: &mut [f32],
     ) -> JxResult<()> {
+        if self.has_vnni_int8 {
+            return CppKernelBridge::matvec_q4_0_q8_0_avx512_vnni(w_q4_bytes, qx, out);
+        }
         match (self.selected_isa, self.has_f16c) {
             (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
                 CppKernelBridge::matvec_q4_0_q8_0_avx2(w_q4_bytes, qx, out)
@@ -673,6 +683,9 @@ impl SimdDispatcher {
         qx: &[jxvgpu_core::ActQ8_0Block],
         out: &mut [f32],
     ) -> JxResult<()> {
+        if self.has_vnni_int8 {
+            return CppKernelBridge::matvec_q8_0_q8_0_avx512_vnni(w_q8_bytes, qx, out);
+        }
         match (self.selected_isa, self.has_f16c) {
             (SimdTier::Avx2Fma | SimdTier::Avx512, true) => {
                 CppKernelBridge::matvec_q8_0_q8_0_avx2(w_q8_bytes, qx, out)

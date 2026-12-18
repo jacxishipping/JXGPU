@@ -713,6 +713,22 @@ extern "C" {
         blocks_per_row: usize,
     ) -> i32;
 
+    fn jxvgpu_kernel_avx512_vnni_available() -> i32;
+    fn jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni(
+        w_q4: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q8_0_q8_0_avx512_vnni(
+        w_q8: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+
     fn jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
         w_q5: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -3525,6 +3541,62 @@ impl CppKernelBridge {
         map_status(st, "jxvgpu_kernel_matvec_q8_0_q8_0_avx2")
     }
 
+    /// Returns true only when this build compiled the AVX-512 VNNI kernels. Callers must still
+    /// confirm the runtime CPU reports `avx512vnni` before dispatching to them.
+    pub fn avx512_vnni_kernels_available() -> bool {
+        unsafe { jxvgpu_kernel_avx512_vnni_available() == 1 }
+    }
+
+    pub fn matvec_q4_0_q8_0_avx512_vnni(
+        w_q4_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_avx512_vnni()?;
+        let bpr = Self::check_matvec_quant(
+            w_q4_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            18,
+            "matvec_q4_0_q8_0_avx512_vnni",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni(
+                w_q4_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni")
+    }
+
+    pub fn matvec_q8_0_q8_0_avx512_vnni(
+        w_q8_bytes: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_avx512_vnni()?;
+        let bpr = Self::check_matvec_quant(
+            w_q8_bytes.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            34,
+            "matvec_q8_0_q8_0_avx512_vnni",
+        )?;
+        let st = unsafe {
+            jxvgpu_kernel_matvec_q8_0_q8_0_avx512_vnni(
+                w_q8_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matvec_q8_0_q8_0_avx512_vnni")
+    }
+
     pub fn matvec_q5_0_q8_0_scalar(
         w_q5_bytes: &[u8],
         qx: &[ActQ8_0Block],
@@ -5416,6 +5488,24 @@ impl CppKernelBridge {
         }
         Err(JxError::Unsupported(
             "CPU or OS does not support AVX-512F + F16C instructions".into(),
+        ))
+    }
+
+    /// AVX-512 VNNI integer kernels are emitted on 256-bit vectors, so `avx512vl` is required in
+    /// addition to `avx512vnni`.
+    fn ensure_avx512_vnni() -> JxResult<()> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if crate::verify_os_xsave_state().avx512_zmm_enabled
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+            {
+                return Ok(());
+            }
+        }
+        Err(JxError::Unsupported(
+            "CPU or OS does not support AVX-512 VNNI (+AVX-512VL) instructions".into(),
         ))
     }
 

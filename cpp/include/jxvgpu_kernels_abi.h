@@ -302,6 +302,18 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_q8_0_avx2(
     const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
 
+/* --- AVX-512 VNNI integer GEMV (ABI 0.12.0) ---
+ * Optional 256-bit VNNI fast paths. `jxvgpu_kernel_avx512_vnni_available()` returns 1 only when
+ * this build actually compiled the VNNI kernels; callers must also verify the runtime CPU reports
+ * `avx512vnni` before dispatch. The kernels are bit-identical to their `_avx2` counterparts. */
+int32_t jxvgpu_kernel_avx512_vnni_available(void);
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni(
+    const void* w_q4, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_q8_0_avx512_vnni(
+    const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+
 jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
     const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
