@@ -2530,6 +2530,9 @@ mod tests {
     fn vnni_packed_q5_0_q8_0_q4_k_q6_k_match_plain_layout_and_dequantize() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
+        if !disp.supports_vnni_packed() {
+            return;
+        }
         let executor = ParallelExecutor::new(jxvgpu_scheduler::SchedulerConfig::for_workers(
             2,
             jxvgpu_scheduler::SchedulingPolicy::Balanced,
@@ -2686,6 +2689,9 @@ mod tests {
     fn vnni_packed_q4_0_matches_plain_layout_and_dequantizes() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
+        if !disp.supports_vnni_packed() {
+            return;
+        }
         // 32 output rows (two 16-row groups) x 64 inputs (two 32-weight blocks).
         let out_f = 32usize;
         let in_f = 64usize;
