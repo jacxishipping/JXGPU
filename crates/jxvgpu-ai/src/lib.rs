@@ -4,6 +4,7 @@ pub mod inference;
 pub mod model_memory;
 pub mod quantized_matmul;
 pub mod silu;
+pub mod speculative;
 pub mod tokenizer;
 pub mod transformer;
 
