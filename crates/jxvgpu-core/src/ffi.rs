@@ -5650,7 +5650,129 @@ mod tests {
         }
     }
 
-    /// Measures the AVX2 (BS=4) versus VNNI (BS=8, 512-bit) batched GEMM at a prefill shape.
+    /// Dequantise-once versus fused-dequant comparison at prefill shapes.
+    ///
+    /// `linear_forward` currently fuses weight dequantisation into every block iteration, so the
+    /// dequant work repeats `seq_len / BS` times per prefill. This measures the alternative:
+    /// dequantise the whole weight matrix to f32 ONCE, then run the project's fast f32 tiled GEMM,
+    /// against the fused int8 GEMM. The fixture uses a constant block scale (0x3800 == 0.5), so the
+    /// dequantise step here is cheaper than a real varying-scale dequant.
+    /// Run with: `cargo test --release -p jxvgpu-core --lib -- --ignored --nocapture dequant_once`
+    #[test]
+    #[ignore = "timing micro-benchmark"]
+    fn dequant_once_then_f32_matmul_microbench() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !(std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c"))
+            {
+                eprintln!("skipping: needs AVX-512F + AVX2 + FMA + F16C");
+                return;
+            }
+            // TinyLlama FFN projection.
+            let (out_rows, blocks) = (5632usize, 64usize);
+            let in_cols = blocks * 32;
+
+            for seq_len in [16usize, 128, 256] {
+                let iters = if seq_len <= 16 { 40 } else { 10 };
+                let (qx, w, _) = gemm_fixture(seq_len, out_rows, blocks);
+                let flops = 2.0 * (seq_len * out_rows * in_cols) as f64;
+
+                // Fused int8 path (what the runtime does today).
+                let mut out_i8 = vec![0.0f32; seq_len * out_rows];
+                CppKernelBridge::matmul_q8_0_q8_0_avx2(
+                    &w,
+                    &qx,
+                    &mut out_i8,
+                    seq_len,
+                    out_rows,
+                    in_cols,
+                )
+                .expect("warmup int8");
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    CppKernelBridge::matmul_q8_0_q8_0_avx2(
+                        &w,
+                        &qx,
+                        &mut out_i8,
+                        seq_len,
+                        out_rows,
+                        in_cols,
+                    )
+                    .expect("timed int8");
+                }
+                let t_i8 = start.elapsed().as_secs_f64() / iters as f64;
+
+                // Dequantise once into f32 (scale 0.5 for every block in this fixture).
+                let start = std::time::Instant::now();
+                let mut w_f32 = vec![0.0f32; out_rows * in_cols];
+                for r in 0..out_rows {
+                    for b in 0..blocks {
+                        let src = &w[(r * blocks + b) * 34 + 2..(r * blocks + b) * 34 + 34];
+                        for i in 0..32 {
+                            w_f32[r * in_cols + b * 32 + i] = 0.5 * (src[i] as i8) as f32;
+                        }
+                    }
+                }
+                let t_dequant = start.elapsed().as_secs_f64();
+
+                // Activations as f32, transposed to [in_cols x seq_len] for `matmul_rows`.
+                let x: Vec<f32> = (0..seq_len * in_cols)
+                    .map(|i| ((((i * 11) % 71) as f32) - 35.0) * 0.05)
+                    .collect();
+                let mut xt = vec![0.0f32; in_cols * seq_len];
+                for s in 0..seq_len {
+                    for k in 0..in_cols {
+                        xt[k * seq_len + s] = x[s * in_cols + k];
+                    }
+                }
+                let mut out_f32 = vec![0.0f32; seq_len * out_rows];
+                let mut c_col = vec![0.0f32; out_rows * seq_len];
+                CppKernelBridge::matmul_f32_avx512_rows(
+                    &w_f32, &xt, &mut c_col, out_rows, in_cols, seq_len, 0, out_rows,
+                )
+                .expect("warmup f32");
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    CppKernelBridge::matmul_f32_avx512_rows(
+                        &w_f32, &xt, &mut c_col, out_rows, in_cols, seq_len, 0, out_rows,
+                    )
+                    .expect("timed f32");
+                }
+                let t_f32 = start.elapsed().as_secs_f64() / iters as f64;
+
+                // Results must agree, otherwise the comparison is meaningless.
+                for r in 0..out_rows {
+                    for s in 0..seq_len {
+                        out_f32[s * out_rows + r] = c_col[r * seq_len + s];
+                    }
+                }
+                let max_rel = out_i8
+                    .iter()
+                    .zip(out_f32.iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+
+                eprintln!(
+                    "seq_len {seq_len:>3}: int8 fused {:>7.2} ms ({:>5.1} GFLOPS) | f32 matmul {:>7.2} ms ({:>5.1} GFLOPS) + dequant {:.2} ms once | total {:.2} ms -> {:.2}x | max_rel_diff {:.1e}",
+                    t_i8 * 1e3,
+                    flops / t_i8 / 1e9,
+                    t_f32 * 1e3,
+                    flops / t_f32 / 1e9,
+                    t_dequant * 1e3,
+                    (t_f32 + t_dequant) * 1e3,
+                    t_i8 / (t_f32 + t_dequant),
+                    max_rel,
+                );
+            }
+        }
+    }
+
+    /// Measures the AVX2 (BS=4) versus VNNI (BS=8, 512-bit) batched GEMM at prefill shapes, for an
+    /// L3/DRAM-resident FFN shape and an L2-resident shape. Both give the same GFLOPS, which shows
+    /// the quantized GEMM is instruction-bound rather than memory-bound.
     /// Run with: `cargo test --release -p jxvgpu-core --lib -- --ignored --nocapture vnni_batched_gemm`
     #[test]
     #[ignore = "timing micro-benchmark"]
@@ -5661,25 +5783,23 @@ mod tests {
                 eprintln!("skipping: host lacks AVX-512 VNNI or the kernels were not built");
                 return;
             }
-            // TinyLlama FFN projection: 5632 outputs x 2048 inputs (64 blocks).
-            let (out_rows, blocks) = (5632usize, 64usize);
-            for seq_len in [16usize, 64, 256] {
-                let iters = if seq_len <= 64 { 40 } else { 12 };
-                let (qx, w, out) = gemm_fixture(seq_len, out_rows, blocks);
-                let flops = 2.0 * (seq_len * out_rows * blocks * 32) as f64;
-                let mut buf = out.clone();
+            // Two working-set sizes. The FFN shape spills to L3/DRAM; the small shape is
+            // L2-resident (~1.4 MB) and isolates the kernel from memory traffic.
+            for (label, out_rows, blocks, seq_lens) in [
+                ("FFN 5632x2048", 5632usize, 64usize, [16usize, 256]),
+                ("L2-resident  256x256", 256, 8, [16, 256]),
+            ] {
+                for seq_len in seq_lens {
+                    let iters = match (out_rows, seq_len) {
+                        (_, s) if s <= 16 => 200,
+                        (o, _) if o <= 256 => 400,
+                        (_, s) if s <= 64 => 40,
+                        _ => 12,
+                    };
+                    let (qx, w, out) = gemm_fixture(seq_len, out_rows, blocks);
+                    let flops = 2.0 * (seq_len * out_rows * blocks * 32) as f64;
+                    let mut buf = out.clone();
 
-                CppKernelBridge::matmul_q8_0_q8_0_avx2(
-                    &w,
-                    &qx,
-                    &mut buf,
-                    seq_len,
-                    out_rows,
-                    blocks * 32,
-                )
-                .expect("warmup avx2");
-                let start = std::time::Instant::now();
-                for _ in 0..iters {
                     CppKernelBridge::matmul_q8_0_q8_0_avx2(
                         &w,
                         &qx,
@@ -5688,21 +5808,21 @@ mod tests {
                         out_rows,
                         blocks * 32,
                     )
-                    .expect("timed avx2");
-                }
-                let t_avx2 = start.elapsed().as_secs_f64() / iters as f64;
+                    .expect("warmup avx2");
+                    let start = std::time::Instant::now();
+                    for _ in 0..iters {
+                        CppKernelBridge::matmul_q8_0_q8_0_avx2(
+                            &w,
+                            &qx,
+                            &mut buf,
+                            seq_len,
+                            out_rows,
+                            blocks * 32,
+                        )
+                        .expect("timed avx2");
+                    }
+                    let t_avx2 = start.elapsed().as_secs_f64() / iters as f64;
 
-                CppKernelBridge::matmul_q8_0_q8_0_avx512_vnni(
-                    &w,
-                    &qx,
-                    &mut buf,
-                    seq_len,
-                    out_rows,
-                    blocks * 32,
-                )
-                .expect("warmup vnni");
-                let start = std::time::Instant::now();
-                for _ in 0..iters {
                     CppKernelBridge::matmul_q8_0_q8_0_avx512_vnni(
                         &w,
                         &qx,
@@ -5711,17 +5831,29 @@ mod tests {
                         out_rows,
                         blocks * 32,
                     )
-                    .expect("timed vnni");
-                }
-                let t_vnni = start.elapsed().as_secs_f64() / iters as f64;
-                eprintln!(
-                    "seq_len {seq_len:>3}: AVX2 BS=4 {:>8.3} ms ({:>6.1} GFLOPS) | VNNI BS=8 {:>8.3} ms ({:>6.1} GFLOPS) | speedup {:.2}x",
+                    .expect("warmup vnni");
+                    let start = std::time::Instant::now();
+                    for _ in 0..iters {
+                        CppKernelBridge::matmul_q8_0_q8_0_avx512_vnni(
+                            &w,
+                            &qx,
+                            &mut buf,
+                            seq_len,
+                            out_rows,
+                            blocks * 32,
+                        )
+                        .expect("timed vnni");
+                    }
+                    let t_vnni = start.elapsed().as_secs_f64() / iters as f64;
+                    eprintln!(
+                    "{label} seq_len {seq_len:>3}: AVX2 BS=4 {:>8.3} ms ({:>6.1} GFLOPS) | VNNI tiled {:>8.3} ms ({:>6.1} GFLOPS) | speedup {:.2}x",
                     t_avx2 * 1e3,
                     flops / t_avx2 / 1e9,
                     t_vnni * 1e3,
                     flops / t_vnni / 1e9,
                     t_avx2 / t_vnni,
                 );
+                }
             }
         }
     }
