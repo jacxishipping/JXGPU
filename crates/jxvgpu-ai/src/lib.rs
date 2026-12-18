@@ -2,6 +2,7 @@ pub mod attention;
 pub mod gguf;
 pub mod inference;
 pub mod model_memory;
+mod packed_cache;
 pub mod quantized_matmul;
 pub mod silu;
 pub mod speculative;

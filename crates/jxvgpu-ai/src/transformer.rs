@@ -10,6 +10,7 @@ use jxvgpu_scheduler::ParallelExecutor;
 use crate::attention::{KvCache, KvCacheFormat, RopeTable};
 use crate::gguf::{GgufFile, ValidatedModelSpec};
 use crate::model_memory::{ModelMemoryManager, WeightMemoryGuard};
+use crate::packed_cache::PackedCache;
 use crate::quantized_matmul::{dequantize_row_bytes, QuantizedWeightMatrix, WeightFormat};
 use crate::tokenizer::GgufTokenizer;
 
@@ -150,13 +151,20 @@ impl TransformerModel {
         dispatcher: SimdDispatcher,
         executor: Arc<ParallelExecutor>,
     ) -> JxResult<Self> {
+        let path = path.as_ref();
         let gguf = GgufFile::open(path)?;
-        Self::from_gguf(
+        let mut cache = if dispatcher.supports_vnni_packed() {
+            PackedCache::open(path)
+        } else {
+            None
+        };
+        Self::from_gguf_impl(
             &gguf,
             max_seq_len_override,
             memory_mgr,
             dispatcher,
             executor,
+            cache.as_mut(),
         )
     }
 
@@ -168,6 +176,24 @@ impl TransformerModel {
         memory_mgr: Arc<ModelMemoryManager>,
         dispatcher: SimdDispatcher,
         executor: Arc<ParallelExecutor>,
+    ) -> JxResult<Self> {
+        Self::from_gguf_impl(
+            gguf,
+            max_seq_len_override,
+            memory_mgr,
+            dispatcher,
+            executor,
+            None,
+        )
+    }
+
+    fn from_gguf_impl(
+        gguf: &GgufFile,
+        max_seq_len_override: Option<usize>,
+        memory_mgr: Arc<ModelMemoryManager>,
+        dispatcher: SimdDispatcher,
+        executor: Arc<ParallelExecutor>,
+        mut packed_cache: Option<&mut PackedCache>,
     ) -> JxResult<Self> {
         let spec = gguf.validate_for_inference()?;
         gguf.validate_transformer_tensors(&spec)?;
@@ -232,13 +258,43 @@ impl TransformerModel {
         };
         // Packed layouts are only faster when a matrix participates in matmuls; dequantize-only
         // embedding tables stay in their original layout unless they are also the LM head.
-        let pack_mat = |m: QuantizedWeightMatrix| -> QuantizedWeightMatrix {
-            if repack_vnni {
-                m.into_vnni_packed()
-            } else {
-                m
-            }
-        };
+        // Matrices served from the on-disk packed cache are mapped directly and skip both the
+        // repack and the fresh-buffer page-fault cost; exceptions result in a normal load.
+        let mut load_packed =
+            |name: &str, out_f: usize, in_f: usize| -> JxResult<QuantizedWeightMatrix> {
+                let (info, region) = gguf.tensor_region(name)?;
+                let fmt = WeightFormat::from_ggml_type(info.ggml_type);
+                let fp32_equiv = out_f * in_f * 4;
+                if repack_vnni {
+                    if let Some(cache) = packed_cache.as_deref() {
+                        if let Some(mapped) = cache.lookup(name, out_f, in_f, fmt) {
+                            let guard = memory_mgr.track_weight_region(mapped.len(), fp32_equiv)?;
+                            return QuantizedWeightMatrix::from_vnni_packed_region(
+                                out_f,
+                                in_f,
+                                fmt,
+                                mapped,
+                                Some(guard),
+                            );
+                        }
+                    }
+                }
+                let guard = memory_mgr.track_weight_region(region.len(), fp32_equiv)?;
+                let matrix =
+                    QuantizedWeightMatrix::from_gguf_region(out_f, in_f, fmt, region, Some(guard))?;
+                if !repack_vnni {
+                    return Ok(matrix);
+                }
+                let packed = matrix.into_vnni_packed();
+                if packed.is_vnni_packed() {
+                    if let (Some(cache), Some(bytes)) =
+                        (packed_cache.as_deref_mut(), packed.packed_bytes())
+                    {
+                        cache.record(name, out_f, in_f, fmt, bytes);
+                    }
+                }
+                Ok(packed)
+            };
 
         let load_vec = |name: &str, len: usize| -> JxResult<Vec<f32>> {
             let (info, raw) = gguf.tensor_bytes(name)?;
@@ -258,11 +314,10 @@ impl TransformerModel {
 
         let tied = spec.tied_embeddings;
         let token_embeddings = {
-            let m = load_mat("token_embd.weight", vocab, h)?;
             if tied {
-                pack_mat(m)
+                load_packed("token_embd.weight", vocab, h)?
             } else {
-                m
+                load_mat("token_embd.weight", vocab, h)?
             }
         };
 
@@ -270,22 +325,22 @@ impl TransformerModel {
         let mut primary_weight_format = token_embeddings.format();
         let mut extra_bias_bytes = 0usize;
         for l in 0..config.num_layers {
-            let wq = pack_mat(load_mat(&format!("blk.{l}.attn_q.weight"), h, h)?);
+            let wq = load_packed(&format!("blk.{l}.attn_q.weight"), h, h)?;
             if l == 0 {
                 primary_weight_format = wq.format();
             }
-            let wk = pack_mat(load_mat(&format!("blk.{l}.attn_k.weight"), kv, h)?);
-            let wv = pack_mat(load_mat(&format!("blk.{l}.attn_v.weight"), kv, h)?);
+            let wk = load_packed(&format!("blk.{l}.attn_k.weight"), kv, h)?;
+            let wv = load_packed(&format!("blk.{l}.attn_v.weight"), kv, h)?;
             let bq = load_opt_bias(&format!("blk.{l}.attn_q.bias"), h)?;
             let bk = load_opt_bias(&format!("blk.{l}.attn_k.bias"), kv)?;
             let bv = load_opt_bias(&format!("blk.{l}.attn_v.bias"), kv)?;
             extra_bias_bytes += bq.as_ref().map_or(0, |v| v.len() * 4)
                 + bk.as_ref().map_or(0, |v| v.len() * 4)
                 + bv.as_ref().map_or(0, |v| v.len() * 4);
-            let wo = pack_mat(load_mat(&format!("blk.{l}.attn_output.weight"), h, h)?);
-            let w_gate = pack_mat(load_mat(&format!("blk.{l}.ffn_gate.weight"), inter, h)?);
-            let w_up = pack_mat(load_mat(&format!("blk.{l}.ffn_up.weight"), inter, h)?);
-            let w_down = pack_mat(load_mat(&format!("blk.{l}.ffn_down.weight"), h, inter)?);
+            let wo = load_packed(&format!("blk.{l}.attn_output.weight"), h, h)?;
+            let w_gate = load_packed(&format!("blk.{l}.ffn_gate.weight"), inter, h)?;
+            let w_up = load_packed(&format!("blk.{l}.ffn_up.weight"), inter, h)?;
+            let w_down = load_packed(&format!("blk.{l}.ffn_down.weight"), h, inter)?;
 
             layers.push(TransformerLayerWeights {
                 attn_norm: load_norm(&format!("blk.{l}.attn_norm.weight"))?,
@@ -307,8 +362,11 @@ impl TransformerModel {
         let lm_head = if tied {
             token_embeddings.clone()
         } else {
-            pack_mat(load_mat("output.weight", vocab, h)?)
+            load_packed("output.weight", vocab, h)?
         };
+        if let Some(cache) = packed_cache {
+            cache.finish();
+        }
 
         let norm_bytes = (config.num_layers * 2 + 1) * h * 4 + extra_bias_bytes;
         let norm_guard = memory_mgr.track_weight_region(norm_bytes, norm_bytes)?;

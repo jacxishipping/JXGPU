@@ -577,6 +577,48 @@ impl QuantizedWeightMatrix {
         self.vnni_packed
     }
 
+    /// Returns the packed byte buffer when this matrix uses the VNNI packed layout.
+    pub(crate) fn packed_bytes(&self) -> Option<&[u8]> {
+        if self.vnni_packed {
+            Some(self.bytes.as_bytes())
+        } else {
+            None
+        }
+    }
+
+    /// Creates a matrix directly over an externally owned VNNI packed-layout region (for example
+    /// an on-disk packed-weight cache mapped read-only), skipping load-time repack.
+    pub(crate) fn from_vnni_packed_region(
+        out_features: usize,
+        in_features: usize,
+        format: WeightFormat,
+        region: SharedByteRegion,
+        mem_guard: Option<WeightMemoryGuard>,
+    ) -> JxResult<Self> {
+        let expected = packed_matrix_bytes(format, out_features, in_features).ok_or_else(|| {
+            JxError::InvalidArgument(format!(
+                "{format} matrix [{out_features}, {in_features}] does not support VNNI packed layout"
+            ))
+        })?;
+        if region.len() != expected {
+            return Err(JxError::InvalidArgument(format!(
+                "packed {format} matrix byte size ({}) != expected ({expected}) for [{out_features}, {in_features}]",
+                region.len()
+            )));
+        }
+        let blk_elems = format.block_elements();
+        let row_bytes = (in_features / blk_elems) * format.block_bytes();
+        Ok(Self {
+            out_features,
+            in_features,
+            format,
+            row_bytes,
+            bytes: WeightBytes::Mapped(region),
+            vnni_packed: true,
+            _mem_guard: mem_guard.map(Arc::new),
+        })
+    }
+
     /// Computes `out[seq_len, out_features] = input[seq_len, in_features] * W^T[in_features, out_features]`.
     /// Uses intra-host tensor-parallel partitioning across `executor` workers when beneficial.
     pub fn linear_forward(
@@ -1195,6 +1237,74 @@ impl QuantizedWeightMatrix {
                 | WeightFormat::Q6K
         )
     }
+}
+
+/// Byte size of the VNNI packed layout for `format`, or `None` when the format/dimensions are
+/// not packable. Mirrors the branch sizes in `into_vnni_packed`.
+pub(crate) fn packed_matrix_bytes(
+    format: WeightFormat,
+    out_features: usize,
+    in_features: usize,
+) -> Option<usize> {
+    if !out_features.is_multiple_of(16) {
+        return None;
+    }
+    let groups = out_features / 16;
+    match format {
+        WeightFormat::Q4_0 if in_features.is_multiple_of(32) => {
+            Some(groups * (in_features / 32) * 288)
+        }
+        WeightFormat::Q5_0 if in_features.is_multiple_of(32) => {
+            Some(groups * (in_features / 32) * 352)
+        }
+        WeightFormat::Q8_0 if in_features.is_multiple_of(32) => {
+            Some(groups * (in_features / 32) * 544)
+        }
+        WeightFormat::Q4K if in_features.is_multiple_of(256) => {
+            Some(groups * (in_features / 256) * 2368)
+        }
+        WeightFormat::Q6K if in_features.is_multiple_of(256) => {
+            Some(groups * (in_features / 256) * 3360)
+        }
+        _ => None,
+    }
+}
+
+/// Stable on-disk code for a packed weight format.
+pub(crate) fn format_cache_code(format: WeightFormat) -> u8 {
+    match format {
+        WeightFormat::Q4_0 => 1,
+        WeightFormat::Q5_0 => 2,
+        WeightFormat::Q8_0 => 3,
+        WeightFormat::Q4K => 4,
+        WeightFormat::Q6K => 5,
+        WeightFormat::F32 => 6,
+        WeightFormat::F16 => 7,
+        WeightFormat::BF16 => 8,
+        WeightFormat::Q4_1 => 9,
+        WeightFormat::Q5_1 => 10,
+        WeightFormat::Q3K => 11,
+        WeightFormat::Q5K => 12,
+    }
+}
+
+/// Inverse of [`format_cache_code`].
+pub(crate) fn format_from_cache_code(code: u8) -> Option<WeightFormat> {
+    Some(match code {
+        1 => WeightFormat::Q4_0,
+        2 => WeightFormat::Q5_0,
+        3 => WeightFormat::Q8_0,
+        4 => WeightFormat::Q4K,
+        5 => WeightFormat::Q6K,
+        6 => WeightFormat::F32,
+        7 => WeightFormat::F16,
+        8 => WeightFormat::BF16,
+        9 => WeightFormat::Q4_1,
+        10 => WeightFormat::Q5_1,
+        11 => WeightFormat::Q3K,
+        12 => WeightFormat::Q5K,
+        _ => return None,
+    })
 }
 
 /// Byte stride between consecutive rows of a packed matrix. Q4_0/Q5_0/Q8_0 keep the unpacked byte
@@ -2527,6 +2637,9 @@ mod tests {
     fn vnni_packed_q5_0_q8_0_q4_k_q6_k_match_plain_layout_and_dequantize() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
+        if !disp.supports_vnni_packed() {
+            return;
+        }
         let executor = ParallelExecutor::new(jxvgpu_scheduler::SchedulerConfig::for_workers(
             2,
             jxvgpu_scheduler::SchedulingPolicy::Balanced,
@@ -2703,6 +2816,9 @@ mod tests {
     fn vnni_packed_q4_0_matches_plain_layout_and_dequantizes() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
+        if !disp.supports_vnni_packed() {
+            return;
+        }
         // 32 output rows (two 16-row groups) x 64 inputs (two 32-weight blocks).
         let out_f = 32usize;
         let in_f = 64usize;
