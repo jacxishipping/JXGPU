@@ -13,6 +13,7 @@ add_library(jxvgpu_kernels STATIC
     cpp/kernels/kernels_scalar.cpp
     cpp/kernels/kernels_avx2.cpp
     cpp/kernels/kernels_avx512.cpp
+    cpp/kernels/kernels_avx512_vnni.cpp
     cpp/kernels/kernels_neon.cpp
 )
 
@@ -26,6 +27,7 @@ if(MSVC)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
         set_source_files_properties(cpp/kernels/kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         set_source_files_properties(cpp/kernels/kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+        set_source_files_properties(cpp/kernels/kernels_avx512_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     endif()
     if(JXVGPU_ENABLE_SANITIZERS)
         target_compile_options(jxvgpu_kernels PRIVATE /fsanitize=address)
@@ -35,6 +37,7 @@ else()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
         set_source_files_properties(cpp/kernels/kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
         set_source_files_properties(cpp/kernels/kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mf16c")
+        set_source_files_properties(cpp/kernels/kernels_avx512_vnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mf16c;-mfma")
     endif()
     if(JXVGPU_ENABLE_SANITIZERS)
         target_compile_options(jxvgpu_kernels PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)

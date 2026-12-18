@@ -6,14 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added & Optimized — C++20 Kernel ABI `0.11.0`: Batched `ActQ8_0` Integer SIMD GEMM (`BS=1..4`) & GGML `Q3_K`
-- **Batched `ActQ8_0` Integer SIMD GEMM (`cpp/include/jxvgpu_kernels_abi.h`, `cpp/kernels/kernels_{scalar,avx2,neon}.cpp`):**
-  - Added `jxvgpu_kernel_matmul_{q4_0,q8_0,q5_0,q5_1,q3_k,q4_k,q5_k,q6_k}_q8_0_{scalar,avx2,neon}` using stack-backed `SmallFloatBuf` (zero heap allocations up to 16,384 dims) and 4-block vectorized `vcvtph2ps` + `vpmaddubsw` across `BS = 1..4` tiles.
-  - Wired empirically calibrated hybrid dispatch in `crates/jxvgpu-ai/src/quantized_matmul.rs`: `seq_len <= 3` on AVX-512 hosts (and all `seq_len >= 1` on AVX2-only & ARM64 NEON hosts) uses `ActQ8_0`, while `seq_len >= 4` on AVX-512 hosts retains 32-ZMM 8-seq 1-pass `matmul_*_f32_avx512`.
-  - Measured gains (`docs/benchmarks/r10_batched_actq8_comparison.{json,md}`, 4T vs `llama.cpp b13269`, 4/4 EXACT tok-ID & greedy parity): `Qwen2.5-0.5B-Q4_K_M` **`37.2 tok/s`** (**`0.91×` `llama.cpp`**, `B=2: 43.3` [`+20.6%`], `B=8: 79.0`), `TinyLlama-1.1B-Q4_0` **`25.8 tok/s`** (`0.81×`, `B=2: 28.8` [`+19.0%`], `B=8: 46.9`), `Llama-3.2-3B-Q4_0` **`8.8 tok/s`** (`0.84×`, `B=2: 9.9` [`+17.9%`], `B=8: 13.0`, EXACT `B=1..8`).
-- **GGML `Q3_K` (`110 B / 256 weights`, type `11`):**
-  - Implemented full `Scalar`, `AVX2+FMA+F16C` (`_mm_sub_epi8` scale unpack + unrolled 8-group `ActQ8_0` GEMV/GEMM + `f32`), `AVX-512F+F16C` (pure AVX-512F masked high-bit subtract + `BS=1..8` GEMM), and `ARM NEON` (`f32` + `ActQ8_0`), wired into `GgmlType::Q3K`, `WeightFormat::Q3K`, and `dequantize_block_q3_k`.
-  - Hardware-validated `tinyllama-1.1b-chat-v1.0.Q3_K_M.gguf` (`525.3 MiB`, `docs/benchmarks/r10_q3km_comparison.{json,md}`): **`20.4 tok/s`** (`0.63×` `llama.cpp`), `B=8: 33.7 agg tok/s` (`1.82×`, EXACT `B=4/B=8`), EXACT tok-ID parity & first 17 consecutive tokens bit-for-bit identical, C++20 & Python 3 SDK live tests passing.
+### Performance — AVX-512 VNNI rows-in-lanes kernels, SIMD attention & SwiGLU
+- Added `cpp/kernels/kernels_avx512_vnni.cpp`: 16-rows-in-lanes packed kernels using `vpdpbusd` (runtime-gated on AVX-512F+BW+VNNI+F16C) for **Q4_0, Q5_0, Q8_0, Q4_K and Q6_K**, fed by `QuantizedWeightMatrix::into_vnni_packed` at model load. New tests cover packed-vs-plain dequantization, decode GEMV and batched prefill GEMM per format.
+- Repack runs through AVX-512 intrinsics (`jxvgpu_repack_vnni_*`) with a 16x16 byte transpose and thread-parallel row groups; model load time on TinyLlama Q4_0 dropped from ~1.2 s to ~0.49 s.
+- Rewrote decode/prefill attention around a shared AVX2+FMA single-head kernel with a vectorised Cephes `exp` softmax; prefill attention now parallelises over `(query, head)` tasks.
+- Vectorised SwiGLU via `silu_mul_inplace` (AVX2+FMA), and greedy sampling now avoids the full-vocabulary logits copy when no repetition penalty is active.
+- Measured on a 2-vCPU AMD EPYC 9654 host (2 threads, greedy): TinyLlama-1.1B Q4_0 prefill 185–193 vs llama.cpp b13435 131–137 tok/s (1.4–1.5×), decode 33 vs 36 tok/s (0.92×); Qwen2.5-0.5B Q5_0/Q8_0/Q4_K/Q6_K prefill 325–330 vs 175–183 tok/s (1.8×), decode 50 vs 41 tok/s (1.2×). Greedy output text unchanged.
 
 ## [0.2.0-rc.8] - 2026-12-16
 

@@ -413,14 +413,14 @@ pub fn grouped_query_attention_f32_parallel(
     head_dim: usize,
     executor: Option<&jxvgpu_scheduler::ParallelExecutor>,
 ) -> JxResult<()> {
-    let valid_kv_len = start_pos + 1;
-    let work = valid_kv_len
+    let work = (start_pos + q_seq_len)
         .saturating_mul(num_q_heads)
         .saturating_mul(head_dim);
-    let use_parallel = q_seq_len == 1
-        && num_q_heads >= 4
-        && work >= 131_072
-        && executor.is_some_and(|e| e.num_workers() > 1);
+    // Parallel over (query position, head) tasks. Prefill (many query positions) parallelizes at a
+    // low threshold; single-query decode only pays the barrier when the context is long enough.
+    let threshold = if q_seq_len > 1 { 32_768 } else { 131_072 };
+    let use_parallel =
+        num_q_heads >= 2 && work >= threshold && executor.is_some_and(|e| e.num_workers() > 1);
 
     if !use_parallel {
         return grouped_query_attention_f32(
@@ -462,7 +462,9 @@ pub fn grouped_query_attention_f32_parallel(
     let exec = executor.expect("checked above");
     let gqa_group = num_q_heads / num_kv_heads;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
-    let chunk = num_q_heads.div_ceil(exec.num_workers()).max(1);
+    let total_tasks = q_seq_len * num_q_heads;
+    let chunk = total_tasks.div_ceil(exec.num_workers()).max(1);
+    let max_kv_len = start_pos + q_seq_len;
 
     #[derive(Clone, Copy)]
     struct ConstPtr(*const f32);
@@ -493,62 +495,41 @@ pub fn grouped_query_attention_f32_parallel(
     let k_len = k_cache.len();
     let v_len = v_cache.len();
 
-    exec.parallel_for(num_q_heads, chunk, move |h_start, h_end| {
-        // SAFETY: Read-only Q/K/V and disjoint per-head output slices outlive `parallel_for`.
+    exec.parallel_for(total_tasks, chunk, move |t_start, t_end| {
+        // SAFETY: Read-only Q/K/V and disjoint per-task output slices outlive `parallel_for`.
         let q_ref = unsafe { std::slice::from_raw_parts(pq.get(), q_len) };
         let k_ref = unsafe { std::slice::from_raw_parts(pk.get(), k_len) };
         let v_ref = unsafe { std::slice::from_raw_parts(pv.get(), v_len) };
         const STACK_SEQ: usize = 1024;
         let mut scores_stack = [0.0f32; STACK_SEQ];
-        let mut probs_stack = [0.0f32; STACK_SEQ];
         let mut scores_heap = Vec::new();
-        let mut probs_heap = Vec::new();
-        let (scores, probs): (&mut [f32], &mut [f32]) = if valid_kv_len <= STACK_SEQ {
-            (
-                &mut scores_stack[..valid_kv_len],
-                &mut probs_stack[..valid_kv_len],
-            )
+        let scores: &mut [f32] = if max_kv_len <= STACK_SEQ {
+            &mut scores_stack[..max_kv_len]
         } else {
-            scores_heap.resize(valid_kv_len, 0.0f32);
-            probs_heap.resize(valid_kv_len, 0.0f32);
-            (&mut scores_heap[..], &mut probs_heap[..])
+            scores_heap.resize(max_kv_len, 0.0f32);
+            &mut scores_heap[..]
         };
 
-        for qh in h_start..h_end {
+        for task in t_start..t_end {
+            let sq = task / num_q_heads;
+            let qh = task % num_q_heads;
             let kvh = qh / gqa_group;
-            let q_vec = &q_ref[qh * head_dim..(qh + 1) * head_dim];
-            for (tkv, score_slot) in scores.iter_mut().enumerate().take(valid_kv_len) {
-                let k_base = (tkv * num_kv_heads + kvh) * head_dim;
-                let k_vec = &k_ref[k_base..k_base + head_dim];
-                let mut d0 = 0.0f32;
-                let mut d1 = 0.0f32;
-                let mut d2 = 0.0f32;
-                let mut d3 = 0.0f32;
-                let chunks = head_dim / 4;
-                for c in 0..chunks {
-                    let i = c * 4;
-                    d0 += q_vec[i] * k_vec[i];
-                    d1 += q_vec[i + 1] * k_vec[i + 1];
-                    d2 += q_vec[i + 2] * k_vec[i + 2];
-                    d3 += q_vec[i + 3] * k_vec[i + 3];
-                }
-                let mut dot = (d0 + d1) + (d2 + d3);
-                for i in (chunks * 4)..head_dim {
-                    dot += q_vec[i] * k_vec[i];
-                }
-                *score_slot = dot * scale;
-            }
-            softmax_f32(&scores[..valid_kv_len], &mut probs[..valid_kv_len])?;
+            let valid_kv_len = start_pos + sq + 1;
+            let q_vec = &q_ref[task * head_dim..(task + 1) * head_dim];
             let out_vec =
-                unsafe { std::slice::from_raw_parts_mut(po.get().add(qh * head_dim), head_dim) };
-            out_vec.fill(0.0);
-            for (tkv, &p) in probs.iter().enumerate().take(valid_kv_len) {
-                let v_base = (tkv * num_kv_heads + kvh) * head_dim;
-                let v_vec = &v_ref[v_base..v_base + head_dim];
-                for (dst, &v) in out_vec.iter_mut().zip(v_vec.iter()) {
-                    *dst += p * v;
-                }
-            }
+                unsafe { std::slice::from_raw_parts_mut(po.get().add(task * head_dim), head_dim) };
+            attention_head(
+                q_vec,
+                k_ref,
+                v_ref,
+                num_kv_heads,
+                kvh,
+                head_dim,
+                valid_kv_len,
+                &mut scores[..valid_kv_len],
+                out_vec,
+                scale,
+            )?;
         }
         Ok(())
     })
@@ -573,18 +554,12 @@ pub fn grouped_query_attention_f32(
 
     const STACK_SEQ: usize = 1024;
     let mut scores_stack = [0.0f32; STACK_SEQ];
-    let mut probs_stack = [0.0f32; STACK_SEQ];
     let mut scores_heap = Vec::new();
-    let mut probs_heap = Vec::new();
-    let (scores, probs): (&mut [f32], &mut [f32]) = if total_seq_len <= STACK_SEQ {
-        (
-            &mut scores_stack[..total_seq_len],
-            &mut probs_stack[..total_seq_len],
-        )
+    let scores: &mut [f32] = if total_seq_len <= STACK_SEQ {
+        &mut scores_stack[..total_seq_len]
     } else {
         scores_heap.resize(total_seq_len, 0.0f32);
-        probs_heap.resize(total_seq_len, 0.0f32);
-        (&mut scores_heap[..], &mut probs_heap[..])
+        &mut scores_heap[..]
     };
 
     for sq in 0..q_seq_len {
@@ -596,41 +571,19 @@ pub fn grouped_query_attention_f32(
             let q_base = (sq * num_q_heads + qh) * head_dim;
             let q_vec = &q[q_base..q_base + head_dim];
 
-            for (tkv, score_slot) in scores.iter_mut().enumerate().take(valid_kv_len) {
-                let k_base = (tkv * num_kv_heads + kvh) * head_dim;
-                let k_vec = &k_cache[k_base..k_base + head_dim];
-                let mut d0 = 0.0f32;
-                let mut d1 = 0.0f32;
-                let mut d2 = 0.0f32;
-                let mut d3 = 0.0f32;
-                let chunks = head_dim / 4;
-                for c in 0..chunks {
-                    let i = c * 4;
-                    d0 += q_vec[i] * k_vec[i];
-                    d1 += q_vec[i + 1] * k_vec[i + 1];
-                    d2 += q_vec[i + 2] * k_vec[i + 2];
-                    d3 += q_vec[i + 3] * k_vec[i + 3];
-                }
-                let mut dot = (d0 + d1) + (d2 + d3);
-                for i in (chunks * 4)..head_dim {
-                    dot += q_vec[i] * k_vec[i];
-                }
-                *score_slot = dot * scale;
-            }
-
-            softmax_f32(&scores[..valid_kv_len], &mut probs[..valid_kv_len])?;
-
             let out_base = (sq * num_q_heads + qh) * head_dim;
-            let out_vec = &mut out[out_base..out_base + head_dim];
-            out_vec.fill(0.0);
-
-            for (tkv, &p) in probs.iter().enumerate().take(valid_kv_len) {
-                let v_base = (tkv * num_kv_heads + kvh) * head_dim;
-                let v_vec = &v_cache[v_base..v_base + head_dim];
-                for (dst, &v) in out_vec.iter_mut().zip(v_vec.iter()) {
-                    *dst += p * v;
-                }
-            }
+            attention_head(
+                q_vec,
+                k_cache,
+                v_cache,
+                num_kv_heads,
+                kvh,
+                head_dim,
+                valid_kv_len,
+                scores,
+                &mut out[out_base..out_base + head_dim],
+                scale,
+            )?;
         }
     }
 
@@ -710,6 +663,314 @@ impl KvCachePool {
 
     pub fn cached_count(&self) -> usize {
         self.cached.len()
+    }
+}
+
+/// Computes attention for one query head over the cached keys/values.
+///
+/// Both the parallel and sequential entry points route through here so their outputs stay
+/// bit-identical, and the runtime-selected SIMD kernel sits behind the same geometry checks.
+#[allow(clippy::too_many_arguments)]
+fn attention_head(
+    q_vec: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    num_kv_heads: usize,
+    kvh: usize,
+    head_dim: usize,
+    valid_kv_len: usize,
+    scores: &mut [f32],
+    out_vec: &mut [f32],
+    scale: f32,
+) -> JxResult<()> {
+    if valid_kv_len == 0 || head_dim == 0 {
+        out_vec.fill(0.0);
+        return Ok(());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_attn::avx2_fma_available() {
+            // SAFETY: AVX2+FMA was detected at runtime, and every buffer was sized by the shape
+            // checks in the callers (`scores >= valid_kv_len`, `out_vec == head_dim`, and the
+            // caches cover `(valid_kv_len - 1) * num_kv_heads + kvh` key/value rows).
+            unsafe {
+                x86_attn::head_attention_avx2(
+                    q_vec.as_ptr(),
+                    k_cache.as_ptr(),
+                    v_cache.as_ptr(),
+                    num_kv_heads,
+                    kvh,
+                    head_dim,
+                    valid_kv_len,
+                    scores.as_mut_ptr(),
+                    out_vec.as_mut_ptr(),
+                    scale,
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    attention_head_scalar(
+        q_vec,
+        k_cache,
+        v_cache,
+        num_kv_heads,
+        kvh,
+        head_dim,
+        valid_kv_len,
+        scores,
+        out_vec,
+        scale,
+    )
+}
+
+/// Portable attention for one query head (used when no runtime SIMD kernel applies).
+#[allow(clippy::too_many_arguments)]
+fn attention_head_scalar(
+    q_vec: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    num_kv_heads: usize,
+    kvh: usize,
+    head_dim: usize,
+    valid_kv_len: usize,
+    scores: &mut [f32],
+    out_vec: &mut [f32],
+    scale: f32,
+) -> JxResult<()> {
+    for (tkv, score_slot) in scores.iter_mut().enumerate().take(valid_kv_len) {
+        let k_base = (tkv * num_kv_heads + kvh) * head_dim;
+        let k_vec = &k_cache[k_base..k_base + head_dim];
+        let mut d0 = 0.0f32;
+        let mut d1 = 0.0f32;
+        let mut d2 = 0.0f32;
+        let mut d3 = 0.0f32;
+        let chunks = head_dim / 4;
+        for c in 0..chunks {
+            let i = c * 4;
+            d0 += q_vec[i] * k_vec[i];
+            d1 += q_vec[i + 1] * k_vec[i + 1];
+            d2 += q_vec[i + 2] * k_vec[i + 2];
+            d3 += q_vec[i + 3] * k_vec[i + 3];
+        }
+        let mut dot = (d0 + d1) + (d2 + d3);
+        for i in (chunks * 4)..head_dim {
+            dot += q_vec[i] * k_vec[i];
+        }
+        *score_slot = dot * scale;
+    }
+
+    const STACK_SEQ: usize = 1024;
+    let mut probs_stack = [0.0f32; STACK_SEQ];
+    let mut probs_heap = Vec::new();
+    let probs: &mut [f32] = if valid_kv_len <= STACK_SEQ {
+        &mut probs_stack[..valid_kv_len]
+    } else {
+        probs_heap.resize(valid_kv_len, 0.0f32);
+        &mut probs_heap[..]
+    };
+    softmax_f32(&scores[..valid_kv_len], &mut probs[..valid_kv_len])?;
+
+    out_vec.fill(0.0);
+    for (tkv, &p) in probs.iter().enumerate().take(valid_kv_len) {
+        let v_base = (tkv * num_kv_heads + kvh) * head_dim;
+        let v_vec = &v_cache[v_base..v_base + head_dim];
+        for (dst, &v) in out_vec.iter_mut().zip(v_vec.iter()) {
+            *dst += p * v;
+        }
+    }
+    Ok(())
+}
+
+/// Fused single-head decode attention (QK^T -> softmax -> PV) for x86_64 with AVX2 + FMA.
+#[cfg(target_arch = "x86_64")]
+mod x86_attn {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    pub(super) fn avx2_fma_available() -> bool {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn reduce_add(v: __m256) -> f32 {
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+        lanes.iter().sum()
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn reduce_max(v: __m256) -> f32 {
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+        lanes.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// Cephes-style vectorised `exp` (relative error ~1e-7, comparable to `f32::exp`).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn exp_ps(x: __m256) -> __m256 {
+        let x = _mm256_min_ps(x, _mm256_set1_ps(88.37626));
+        let x = _mm256_max_ps(x, _mm256_set1_ps(-88.37626));
+        let fx = _mm256_floor_ps(_mm256_fmadd_ps(
+            x,
+            _mm256_set1_ps(std::f32::consts::LOG2_E),
+            _mm256_set1_ps(0.5),
+        ));
+        let mut t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.6933594), x);
+        t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-0.00021219444), t);
+        let mut y = _mm256_set1_ps(0.00019875693);
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.0013981999));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.008333452));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.041665796));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.16666654));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.5));
+        y = _mm256_fmadd_ps(y, _mm256_mul_ps(t, t), t);
+        y = _mm256_add_ps(y, _mm256_set1_ps(1.0));
+        let e = _mm256_max_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(-127));
+        let pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_add_epi32(e, _mm256_set1_epi32(127)),
+            23,
+        ));
+        _mm256_mul_ps(y, pow2)
+    }
+
+    /// Attention for one head: scores, softmax and the value accumulation in three contiguous
+    /// passes so K and V are each streamed once per head.
+    ///
+    /// # Safety
+    ///
+    /// Requires AVX2 + FMA on the calling CPU. `q` must hold `head_dim` floats, `scores` at least
+    /// `valid_kv_len`, `out` at least `head_dim`, and both caches must cover
+    /// `(valid_kv_len - 1) * num_kv_heads + kvh + 1` rows of `head_dim` floats.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn head_attention_avx2(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        num_kv_heads: usize,
+        kvh: usize,
+        head_dim: usize,
+        valid_kv_len: usize,
+        scores: *mut f32,
+        out: *mut f32,
+        scale: f32,
+    ) {
+        // 1. Scaled QK^T.
+        for t in 0..valid_kv_len {
+            let k = k_cache.add((t * num_kv_heads + kvh) * head_dim);
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 32 <= head_dim {
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), _mm256_loadu_ps(k.add(i)), a0);
+                a1 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(q.add(i + 8)),
+                    _mm256_loadu_ps(k.add(i + 8)),
+                    a1,
+                );
+                a2 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(q.add(i + 16)),
+                    _mm256_loadu_ps(k.add(i + 16)),
+                    a2,
+                );
+                a3 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(q.add(i + 24)),
+                    _mm256_loadu_ps(k.add(i + 24)),
+                    a3,
+                );
+                i += 32;
+            }
+            while i + 8 <= head_dim {
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), _mm256_loadu_ps(k.add(i)), a0);
+                i += 8;
+            }
+            let mut dot = reduce_add(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+            while i < head_dim {
+                dot += *q.add(i) * *k.add(i);
+                i += 1;
+            }
+            *scores.add(t) = dot * scale;
+        }
+
+        // 2. Softmax: row max, then exponentials written back over `scores`.
+        let mut mvec = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut i = 0usize;
+        while i + 8 <= valid_kv_len {
+            mvec = _mm256_max_ps(mvec, _mm256_loadu_ps(scores.add(i)));
+            i += 8;
+        }
+        let mut m = reduce_max(mvec);
+        while i < valid_kv_len {
+            m = m.max(*scores.add(i));
+            i += 1;
+        }
+
+        let mv = _mm256_set1_ps(m);
+        let mut svec = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= valid_kv_len {
+            let e = exp_ps(_mm256_sub_ps(_mm256_loadu_ps(scores.add(i)), mv));
+            _mm256_storeu_ps(scores.add(i), e);
+            svec = _mm256_add_ps(svec, e);
+            i += 8;
+        }
+        let mut sum = reduce_add(svec);
+        while i < valid_kv_len {
+            let e = (*scores.add(i) - m).exp();
+            *scores.add(i) = e;
+            sum += e;
+            i += 1;
+        }
+        let inv = 1.0f32 / sum;
+
+        // 3. out = sum_t exp_t * V_t, normalised at the end so V is touched once per head.
+        let inv_v = _mm256_set1_ps(inv);
+        let mut c = 0usize;
+        while c + 32 <= head_dim {
+            let mut o0 = _mm256_setzero_ps();
+            let mut o1 = _mm256_setzero_ps();
+            let mut o2 = _mm256_setzero_ps();
+            let mut o3 = _mm256_setzero_ps();
+            for t in 0..valid_kv_len {
+                let p = _mm256_set1_ps(*scores.add(t));
+                let v = v_cache.add((t * num_kv_heads + kvh) * head_dim + c);
+                o0 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v), o0);
+                o1 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v.add(8)), o1);
+                o2 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v.add(16)), o2);
+                o3 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v.add(24)), o3);
+            }
+            _mm256_storeu_ps(out.add(c), _mm256_mul_ps(o0, inv_v));
+            _mm256_storeu_ps(out.add(c + 8), _mm256_mul_ps(o1, inv_v));
+            _mm256_storeu_ps(out.add(c + 16), _mm256_mul_ps(o2, inv_v));
+            _mm256_storeu_ps(out.add(c + 24), _mm256_mul_ps(o3, inv_v));
+            c += 32;
+        }
+        while c + 8 <= head_dim {
+            let mut o0 = _mm256_setzero_ps();
+            for t in 0..valid_kv_len {
+                let p = _mm256_set1_ps(*scores.add(t));
+                let v = v_cache.add((t * num_kv_heads + kvh) * head_dim + c);
+                o0 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v), o0);
+            }
+            _mm256_storeu_ps(out.add(c), _mm256_mul_ps(o0, inv_v));
+            c += 8;
+        }
+        while c < head_dim {
+            let mut acc = 0.0f32;
+            for t in 0..valid_kv_len {
+                acc += *scores.add(t) * *v_cache.add((t * num_kv_heads + kvh) * head_dim + c);
+            }
+            *out.add(c) = acc * inv;
+            c += 1;
+        }
     }
 }
 

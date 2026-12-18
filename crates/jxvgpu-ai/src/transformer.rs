@@ -221,12 +221,22 @@ impl TransformerModel {
         }
         memory_mgr.check_budget(estimated_weight_bytes)?;
 
+        let repack_vnni = dispatcher.supports_vnni_packed();
         let load_mat = |name: &str, out_f: usize, in_f: usize| -> JxResult<QuantizedWeightMatrix> {
             let (info, region) = gguf.tensor_region(name)?;
             let fmt = WeightFormat::from_ggml_type(info.ggml_type);
             let fp32_equiv = out_f * in_f * 4;
             let guard = memory_mgr.track_weight_region(region.len(), fp32_equiv)?;
             QuantizedWeightMatrix::from_gguf_region(out_f, in_f, fmt, region, Some(guard))
+        };
+        // Packed layouts are only faster when a matrix participates in matmuls; dequantize-only
+        // embedding tables stay in their original layout unless they are also the LM head.
+        let pack_mat = |m: QuantizedWeightMatrix| -> QuantizedWeightMatrix {
+            if repack_vnni {
+                m.into_vnni_packed()
+            } else {
+                m
+            }
         };
 
         let load_vec = |name: &str, len: usize| -> JxResult<Vec<f32>> {
@@ -245,28 +255,36 @@ impl TransformerModel {
             }
         };
 
-        let token_embeddings = load_mat("token_embd.weight", vocab, h)?;
+        let tied = spec.tied_embeddings;
+        let token_embeddings = {
+            let m = load_mat("token_embd.weight", vocab, h)?;
+            if tied {
+                pack_mat(m)
+            } else {
+                m
+            }
+        };
 
         let mut layers = Vec::with_capacity(config.num_layers);
         let mut primary_weight_format = token_embeddings.format();
         let mut extra_bias_bytes = 0usize;
         for l in 0..config.num_layers {
-            let wq = load_mat(&format!("blk.{l}.attn_q.weight"), h, h)?;
+            let wq = pack_mat(load_mat(&format!("blk.{l}.attn_q.weight"), h, h)?);
             if l == 0 {
                 primary_weight_format = wq.format();
             }
-            let wk = load_mat(&format!("blk.{l}.attn_k.weight"), kv, h)?;
-            let wv = load_mat(&format!("blk.{l}.attn_v.weight"), kv, h)?;
+            let wk = pack_mat(load_mat(&format!("blk.{l}.attn_k.weight"), kv, h)?);
+            let wv = pack_mat(load_mat(&format!("blk.{l}.attn_v.weight"), kv, h)?);
             let bq = load_opt_bias(&format!("blk.{l}.attn_q.bias"), h)?;
             let bk = load_opt_bias(&format!("blk.{l}.attn_k.bias"), kv)?;
             let bv = load_opt_bias(&format!("blk.{l}.attn_v.bias"), kv)?;
             extra_bias_bytes += bq.as_ref().map_or(0, |v| v.len() * 4)
                 + bk.as_ref().map_or(0, |v| v.len() * 4)
                 + bv.as_ref().map_or(0, |v| v.len() * 4);
-            let wo = load_mat(&format!("blk.{l}.attn_output.weight"), h, h)?;
-            let w_gate = load_mat(&format!("blk.{l}.ffn_gate.weight"), inter, h)?;
-            let w_up = load_mat(&format!("blk.{l}.ffn_up.weight"), inter, h)?;
-            let w_down = load_mat(&format!("blk.{l}.ffn_down.weight"), h, inter)?;
+            let wo = pack_mat(load_mat(&format!("blk.{l}.attn_output.weight"), h, h)?);
+            let w_gate = pack_mat(load_mat(&format!("blk.{l}.ffn_gate.weight"), inter, h)?);
+            let w_up = pack_mat(load_mat(&format!("blk.{l}.ffn_up.weight"), inter, h)?);
+            let w_down = pack_mat(load_mat(&format!("blk.{l}.ffn_down.weight"), h, inter)?);
 
             layers.push(TransformerLayerWeights {
                 attn_norm: load_norm(&format!("blk.{l}.attn_norm.weight"))?,
@@ -285,10 +303,10 @@ impl TransformerModel {
         }
 
         let final_norm = load_norm("output_norm.weight")?;
-        let lm_head = if spec.tied_embeddings {
+        let lm_head = if tied {
             token_embeddings.clone()
         } else {
-            load_mat("output.weight", vocab, h)?
+            pack_mat(load_mat("output.weight", vocab, h)?)
         };
 
         let norm_bytes = (config.num_layers * 2 + 1) * h * 4 + extra_bias_bytes;
@@ -674,11 +692,10 @@ impl TransformerModel {
                     Some(&self.executor),
                 )?;
 
-                for i in 0..(seq_len * inter) {
-                    let g = scratch.gate_buf[i];
-                    let silu = g / (1.0 + (-g).exp());
-                    scratch.gate_buf[i] = silu * scratch.up_buf[i];
-                }
+                crate::silu::silu_mul_inplace(
+                    &mut scratch.gate_buf[..seq_len * inter],
+                    &scratch.up_buf[..seq_len * inter],
+                );
             }
 
             layer.w_down.linear_forward(
