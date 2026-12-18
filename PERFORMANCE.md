@@ -316,3 +316,44 @@ F16C; other hosts keep the previous kernels) into a rows-in-lanes layout consume
 Load time: TinyLlama Q4_0 ~490 ms (was ~1.2 s with the scalar repack; the packed layout is an
 owned copy of the weights, so page faults on the new buffer dominate). Greedy output text is
 unchanged from the pre-change build on the prompt-parity checks.
+
+## 15. Scale and long-context validation (2026-12-18, main `b238c6e`)
+
+**Host:** 2 vCPU AMD EPYC 9654, 8 GiB RAM, AVX-512 (VNNI/F16C), Linux; release build of `main`
+(`b238c6e`); greedy (`temperature=0`), 8 new tokens; medians of 3 runs (2 runs for the 3B model).
+**Command:** `jxvgpu infer --model <path> --prompt <text> --max-tokens 8 --threads <1|2> --ctx <512|2048> --json`.
+The long prompt is the same 80-word sentence repeated to fill the context; token counts are those
+reported in `prompt_tokens` (the 2k cap is 2048). Models are `tinyllama-q4_0.gguf`,
+`qwen2.5-0.5b-q4km.gguf`, `tinyllama-q5km.gguf` and `llama-3.2-3b-q4_0.gguf` (Llama-3.2-3B-Instruct
+Q4_0, 1.8 GiB).
+
+| Model | Context (prompt tokens) | Threads | Prefill tok/s | Decode tok/s | Load ms | KV cache bytes (f32) |
+|---|---|---:|---:|---:|---:|---:|
+| TinyLlama-1.1B Q4_0 | short (23) | 1 | 90.1 | 31.6 | 506 | 92,274,688 |
+| TinyLlama-1.1B Q4_0 | short (23) | 2 | 147.0 | 34.7 | 483 | 92,274,688 |
+| TinyLlama-1.1B Q4_0 | long (1682) | 1 | 75.6 | 16.0 | 507 | 92,274,688 |
+| TinyLlama-1.1B Q4_0 | long (1682) | 2 | 116.1 | 24.4 | 516 | 92,274,688 |
+| Qwen2.5-0.5B Q4_K_M | short (20) | 1 | 220.6 | 42.0 | 514 | 50,331,648 |
+| Qwen2.5-0.5B Q4_K_M | short (20) | 2 | 274.0 | 46.3 | 476 | 50,331,648 |
+| Qwen2.5-0.5B Q4_K_M | long (1521) | 1 | 171.2 | 31.8 | 464 | 50,331,648 |
+| Qwen2.5-0.5B Q4_K_M | long (1521) | 2 | 249.3 | 38.0 | 485 | 50,331,648 |
+| TinyLlama-1.1B Q5_K_M | short (23) | 1 | 24.9 | 11.6 | 212 | 92,274,688 |
+| TinyLlama-1.1B Q5_K_M | short (23) | 2 | 47.7 | 20.4 | 206 | 92,274,688 |
+| TinyLlama-1.1B Q5_K_M | long (1682) | 1 | 23.6 | 8.2 | 212 | 92,274,688 |
+| TinyLlama-1.1B Q5_K_M | long (1682) | 2 | 43.2 | 14.4 | 204 | 92,274,688 |
+| Llama-3.2-3B Q4_0 | short (21) | 1 | 24.1 | 9.1 | 1662 | 117,440,512 |
+| Llama-3.2-3B Q4_0 | short (21) | 2 | 44.1 | 11.9 | 1304 | 117,440,512 |
+| Llama-3.2-3B Q4_0 | 512-cap (97) | 1 | 29.5 | 8.8 | 1323 | 117,440,512 |
+| Llama-3.2-3B Q4_0 | 512-cap (97) | 2 | 52.4 | 11.8 | 1320 | 117,440,512 |
+
+**Observations:**
+- Long context cuts TinyLlama Q4_0 decode from 34.7 to 24.4 tok/s at 2 threads (~0.70x) because
+  the f32 KV cache (92 MiB at 2048 tokens) is read on every decode step; Qwen2.5-0.5B drops from
+  46.3 to 38.0 tok/s and Q5_K_M from 20.4 to 14.4 tok/s. This is the motivation for the quantized
+  KV-cache work (Q8_0 shows 3.76x smaller KV and 1.36x decode at 2k in its own benchmark).
+- TinyLlama Q5_K_M loads in ~205 ms on main (Q5_K is not packed in this build); packed Q4_0 takes
+  ~500 ms because load-time repack adds page-fault cost on the owned packed buffer. Packed Q5_K
+  (PR #5) raises its prefill/decode in interleaved model benchmarks and will pay a similar repack
+  cost once enabled.
+- 3B Q4_0 is limited by the 2-vCPU host (prefill 52 tok/s, decode 11.8 tok/s at 2 threads); these
+  numbers replace the older 4-thread hardware numbers as a 2-vCPU reference point.
