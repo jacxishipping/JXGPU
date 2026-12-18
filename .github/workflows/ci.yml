@@ -153,6 +153,7 @@ jobs:
     env:
       LLAMA_TAG: b13435
       LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-ubuntu-x64.tar.gz
+      LLAMA_SHA256: 019514439e3397a7c83686c3529132bfe75787e6fd9893214a1416b84763f045
       MODEL_URL: https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_0.gguf
       MODEL_SHA256: da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556
 
@@ -178,6 +179,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/llama
           if curl -fsSL --retry 3 -o /tmp/llama/llama.tar.gz "${LLAMA_URL}" \
+             && echo "${LLAMA_SHA256}  /tmp/llama/llama.tar.gz" | sha256sum -c - >/dev/null \
              && tar -xzf /tmp/llama/llama.tar.gz -C /tmp/llama; then
             BIN=$(find /tmp/llama -type f -name llama-completion | head -n 1)
             if [ -n "${BIN}" ] && "${BIN}" --version >/dev/null 2>&1; then
@@ -189,7 +191,7 @@ jobs:
             fi
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Pinned llama.cpp download failed; falling back to recorded-baseline self-regression check."
+            echo "::warning::Pinned llama.cpp download/checksum failed; falling back to recorded-baseline self-regression check."
           fi
 
       - name: Run benchmark regression guard

@@ -80,8 +80,9 @@ opt-in) records observed medians into the baseline file.
 
 The `Benchmark Regression Guard (Linux)` job in `.github/workflows/ci.yml`
 builds the release CLI, downloads the pinned TinyLlama Q4_0 model
-(SHA-256 verified), and fetches the pinned llama.cpp `b13435` prebuilt Linux
-binary. If the llama.cpp download or binary check fails, the job emits a
+(SHA-256 verified), and downloads the pinned, SHA-256-verified llama.cpp
+`b13435` prebuilt Linux binary. If the llama.cpp download, checksum, or binary
+check fails, the job emits a
 warning and runs the guard without `--llama-completion`, falling back to the
 recorded-baseline/self-regression floors. Reports are uploaded as the
 `benchmark-guard-report` artifact.
