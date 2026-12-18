@@ -288,6 +288,17 @@ jxvgpu_status_t jxvgpu_quantize_act_q8_0_f32_scalar(
 jxvgpu_status_t jxvgpu_quantize_act_q8_0_f32_avx2(
     const float* x, jxvgpu_act_q8_0_block_t* out_blocks, size_t num_blocks);
 
+/* --- SIMD Q8_0 -> f32 weight dequantisation (ABI 0.12.0) --- */
+jxvgpu_status_t jxvgpu_kernel_dequantize_q8_0_f32_avx2(
+    const void* w_q8, float* out, size_t num_blocks);
+/* Transposed variant: writes `[blocks_per_row * 32 x rows]` for direct use as the `B` operand of
+ * `jxvgpu_kernel_matmul_f32_avx512_rows`. */
+jxvgpu_status_t jxvgpu_kernel_dequantize_q8_0_f32_transposed_avx2(
+    const void* w_q8, float* dst, size_t rows, size_t blocks_per_row);
+/* 8x8 register-blocked f32 transpose: `dst[c * rows + r] == src[r * cols + c]`. */
+jxvgpu_status_t jxvgpu_kernel_transpose_f32_avx2(
+    const float* src, float* dst, size_t rows, size_t cols);
+
 jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_scalar(
     const void* w_q4, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
