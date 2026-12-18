@@ -203,6 +203,31 @@ pub enum KvCacheFormat {
     Q8_0,
 }
 
+impl std::str::FromStr for KvCacheFormat {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "f32" => Ok(Self::F32),
+            "f16" | "fp16" => Ok(Self::F16),
+            "q8_0" | "q8" => Ok(Self::Q8_0),
+            other => Err(format!(
+                "invalid KV cache format '{other}' (expected f32, f16, or q8_0)"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for KvCacheFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+        })
+    }
+}
+
 /// Single-copy Key-Value Cache stored directly inside an aligned `DeviceBuffer` (zero double-allocation;
 /// automatically frees its `VirtualMemoryEngine` and `ModelMemoryManager` bytes on drop — JXV-C06).
 ///
@@ -2411,7 +2436,8 @@ mod tests {
     use jxvgpu_memory::{MemoryPolicy, VirtualMemoryEngine};
     use jxvgpu_scheduler::{ParallelExecutor, SchedulerConfig, SchedulingPolicy};
 
-    use crate::transformer::{InferenceScratch, TransformerModel};
+    use crate::quantized_matmul::WeightFormat;
+    use crate::transformer::{InferenceScratch, TransformerConfig, TransformerModel};
 
     fn memory_manager(name: &str, budget: u64) -> ModelMemoryManager {
         ModelMemoryManager::new(VirtualMemoryEngine::new(
@@ -2714,6 +2740,46 @@ mod tests {
                 "{format:?} non-finite KV should stay non-finite"
             );
         }
+    }
+
+    #[test]
+    fn transformer_model_selects_kv_cache_format() {
+        let host = detect_cpu_capabilities().expect("host capabilities");
+        let cfg = TransformerConfig {
+            vocab_size: 16,
+            hidden_dim: 256,
+            intermediate_dim: 512,
+            num_layers: 1,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            max_seq_len: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+        };
+        let mut bytes_by_format = Vec::new();
+        for format in [KvCacheFormat::F32, KvCacheFormat::F16, KvCacheFormat::Q8_0] {
+            let mm = Arc::new(memory_manager("KV-MODEL-FMT", 16 * 1024 * 1024));
+            let disp = SimdDispatcher::new(&host, None, 1);
+            let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+                1,
+                SchedulingPolicy::Balanced,
+            )));
+            let model = TransformerModel::new_deterministic(
+                cfg.clone(),
+                WeightFormat::F32,
+                Arc::clone(&mm),
+                disp,
+                exec,
+            )
+            .expect("deterministic model")
+            .with_kv_cache_format(format);
+            assert_eq!(model.kv_cache_format(), format);
+            let cache = model.allocate_kv_cache().expect("allocate model kv");
+            assert_eq!(cache.format(), format);
+            bytes_by_format.push(cache.allocated_bytes());
+        }
+        assert_eq!(bytes_by_format[0], bytes_by_format[1] * 2);
+        assert!(bytes_by_format[0] >= bytes_by_format[2] * 2);
     }
 
     #[test]

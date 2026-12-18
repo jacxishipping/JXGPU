@@ -7,7 +7,7 @@ use jxvgpu_core::{JxError, JxResult};
 use jxvgpu_kernels::SimdDispatcher;
 use jxvgpu_scheduler::ParallelExecutor;
 
-use crate::attention::{KvCache, RopeTable};
+use crate::attention::{KvCache, KvCacheFormat, RopeTable};
 use crate::gguf::{GgufFile, ValidatedModelSpec};
 use crate::model_memory::{ModelMemoryManager, WeightMemoryGuard};
 use crate::quantized_matmul::{dequantize_row_bytes, QuantizedWeightMatrix, WeightFormat};
@@ -134,6 +134,7 @@ pub struct TransformerModel {
     spec: Option<ValidatedModelSpec>,
     _norm_mem_guard: Option<WeightMemoryGuard>,
     memory_mgr: Arc<ModelMemoryManager>,
+    kv_cache_format: KvCacheFormat,
     dispatcher: SimdDispatcher,
     executor: Arc<ParallelExecutor>,
 }
@@ -341,6 +342,7 @@ impl TransformerModel {
             spec: Some(spec),
             _norm_mem_guard: Some(norm_guard),
             memory_mgr,
+            kv_cache_format: KvCacheFormat::F32,
             dispatcher,
             executor,
         })
@@ -425,6 +427,7 @@ impl TransformerModel {
             spec: None,
             _norm_mem_guard: Some(norm_guard),
             memory_mgr,
+            kv_cache_format: KvCacheFormat::F32,
             dispatcher,
             executor,
         })
@@ -450,13 +453,24 @@ impl TransformerModel {
         &self.memory_mgr
     }
 
+    pub fn kv_cache_format(&self) -> KvCacheFormat {
+        self.kv_cache_format
+    }
+
+    /// Selects the storage format used by subsequent `allocate_kv_cache` calls.
+    pub fn with_kv_cache_format(mut self, format: KvCacheFormat) -> Self {
+        self.kv_cache_format = format;
+        self
+    }
+
     pub fn allocate_kv_cache(&self) -> JxResult<KvCache> {
-        KvCache::allocate(
+        KvCache::allocate_with_format(
             &self.memory_mgr,
             self.config.num_layers,
             self.config.max_seq_len,
             self.config.num_kv_heads,
             self.config.head_dim(),
+            self.kv_cache_format,
         )
     }
 
