@@ -7,7 +7,7 @@ use jxvgpu_core::{JxError, JxResult};
 use jxvgpu_kernels::SimdDispatcher;
 use jxvgpu_scheduler::ParallelExecutor;
 
-use crate::attention::{grouped_query_attention_f32, KvCache, RopeTable};
+use crate::attention::{KvCache, RopeTable};
 use crate::gguf::{GgufFile, ValidatedModelSpec};
 use crate::model_memory::{ModelMemoryManager, WeightMemoryGuard};
 use crate::quantized_matmul::{dequantize_row_bytes, QuantizedWeightMatrix, WeightFormat};
@@ -627,21 +627,15 @@ impl TransformerModel {
 
             // Append K, V to single-copy DeviceBuffer KV cache and compute causal GQA
             kv_cache.write_layer(layer_idx, start_pos, seq_len, &scratch.k, &scratch.v)?;
-            let total_seq = start_pos + seq_len;
-            kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
-                crate::attention::grouped_query_attention_f32_parallel(
-                    &scratch.q,
-                    k_hist,
-                    v_hist,
-                    &mut scratch.attn_out,
-                    seq_len,
-                    start_pos,
-                    self.config.num_q_heads,
-                    self.config.num_kv_heads,
-                    head_dim,
-                    Some(&self.executor),
-                )
-            })?;
+            kv_cache.grouped_query_attention_f32_parallel(
+                layer_idx,
+                &scratch.q,
+                &mut scratch.attn_out,
+                seq_len,
+                start_pos,
+                self.config.num_q_heads,
+                Some(&self.executor),
+            )?;
 
             // Output projection + residual connection
             layer.wo.linear_forward(
@@ -881,20 +875,14 @@ impl TransformerModel {
                 )?;
 
                 kv_cache.write_layer(layer_idx, pos, 1, k_b, v_b)?;
-                let total_seq = pos + 1;
-                kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
-                    grouped_query_attention_f32(
-                        q_b,
-                        k_hist,
-                        v_hist,
-                        attn_b,
-                        1,
-                        pos,
-                        self.config.num_q_heads,
-                        self.config.num_kv_heads,
-                        head_dim,
-                    )
-                })?;
+                kv_cache.grouped_query_attention_f32(
+                    layer_idx,
+                    q_b,
+                    attn_b,
+                    1,
+                    pos,
+                    self.config.num_q_heads,
+                )?;
             }
 
             // Batched output projection + residual add
