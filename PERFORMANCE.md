@@ -317,7 +317,7 @@ Load time: TinyLlama Q4_0 ~490 ms (was ~1.2 s with the scalar repack; the packed
 owned copy of the weights, so page faults on the new buffer dominate). Greedy output text is
 unchanged from the pre-change build on the prompt-parity checks.
 
-## 15. Scale and long-context validation (2026-12-18, main `b238c6e`)
+## 15. Scale and long-context validation (2026-12-18, main `b238c6e`; Q5_K_M post-merge `c57b923`)
 
 **Host:** 2 vCPU AMD EPYC 9654, 8 GiB RAM, AVX-512 (VNNI/F16C), Linux; release build of `main`
 (`b238c6e`); greedy (`temperature=0`), 8 new tokens; medians of 3 runs (2 runs for the 3B model).
@@ -351,9 +351,20 @@ Q4_0, 1.8 GiB).
   the f32 KV cache (92 MiB at 2048 tokens) is read on every decode step; Qwen2.5-0.5B drops from
   46.3 to 38.0 tok/s and Q5_K_M from 20.4 to 14.4 tok/s. This is the motivation for the quantized
   KV-cache work (Q8_0 shows 3.76x smaller KV and 1.36x decode at 2k in its own benchmark).
-- TinyLlama Q5_K_M loads in ~205 ms on main (Q5_K is not packed in this build); packed Q4_0 takes
-  ~500 ms because load-time repack adds page-fault cost on the owned packed buffer. Packed Q5_K
-  (PR #5) raises its prefill/decode in interleaved model benchmarks and will pay a similar repack
-  cost once enabled.
+- TinyLlama Q5_K_M loads in ~205 ms on the pre-merge `b238c6e` build, where Q5_K is not packed;
+  packed Q4_0 takes ~500 ms because load-time repack adds page-fault cost on the owned packed
+  buffer. Q5_K VNNI packing (PR #5) and the Q5_K decode fix (PR #14, L2 prefetch + scheduler spin)
+  are merged on main as of `c57b923`; warm packed-cache Q5_K_M load is ~35 ms.
 - 3B Q4_0 is limited by the 2-vCPU host (prefill 52 tok/s, decode 11.8 tok/s at 2 threads); these
   numbers replace the older 4-thread hardware numbers as a 2-vCPU reference point.
+
+**Post-merge Q5_K_M decode (main `c57b923`, 2 vCPU AMD EPYC 9654, vs `llama.cpp b13435`):**
+
+| Context | Threads | JX decode tok/s | llama.cpp b13435 tok/s | Ratio |
+|---|---:|---:|---:|---:|
+| short | 2 | 57.1 | 44.6 | ~1.28x |
+| long (F32 KV) | 2 | 30.3 | 32.1 | ~0.94x |
+| short | 1 | 35.1 | 33.5 | ~1.05x |
+
+The long-context 2-thread run uses the F32 KV cache; `--kv-cache-format q8_0` reached ~27 tok/s at
+long context earlier (with identical tokens).
