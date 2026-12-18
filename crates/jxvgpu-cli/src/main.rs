@@ -11,7 +11,7 @@ use jxvgpu_dist_transport::{
 use jxvgpu_dist_worker::{spawn_worker_node, WorkerNodeConfig};
 use jxvgpu_monitor::TelemetryCollector;
 use jxvgpu_runtime::{
-    BenchmarkReport, CheckStatus, GenerationConfig, JxVgpuRuntime, RUNTIME_VERSION,
+    BenchmarkReport, CheckStatus, GenerationConfig, JxVgpuRuntime, KvCacheFormat, RUNTIME_VERSION,
 };
 
 #[derive(Parser)]
@@ -89,6 +89,9 @@ enum Commands {
         /// Optional context length cap
         #[arg(long)]
         ctx: Option<usize>,
+        /// KV cache storage format: f32, f16, or q8_0 (default: f32)
+        #[arg(long, default_value = "f32")]
+        kv_cache_format: KvCacheFormat,
         /// Optional CPU worker thread count
         #[arg(long)]
         threads: Option<usize>,
@@ -183,6 +186,9 @@ enum ModelCommands {
         /// Optional context length cap
         #[arg(long)]
         ctx: Option<usize>,
+        /// KV cache storage format: f32, f16, or q8_0 (default: f32)
+        #[arg(long, default_value = "f32")]
+        kv_cache_format: KvCacheFormat,
         /// Optional CPU worker thread count
         #[arg(long)]
         threads: Option<usize>,
@@ -626,6 +632,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 repeat_penalty,
                 seed,
                 ctx,
+                kv_cache_format,
                 threads,
                 speculative_tokens,
             } => {
@@ -642,7 +649,14 @@ fn run(cli: Cli) -> Result<bool, String> {
                     speculative_draft_tokens: speculative_tokens,
                 };
                 let report = runtime
-                    .infer_gguf(&model, &prompt, &gen_cfg, ctx, threads)
+                    .infer_gguf_with_kv_cache_format(
+                        &model,
+                        &prompt,
+                        &gen_cfg,
+                        ctx,
+                        threads,
+                        kv_cache_format,
+                    )
                     .map_err(|e| e.to_string())?;
                 if cli.json {
                     println!(
@@ -661,13 +675,14 @@ fn run(cli: Cli) -> Result<bool, String> {
                         report.primary_weight_format
                     );
                     println!(
-                        "Backend: {} ({}T, backing={}) | Load: {:.1} ms | Weights: {} | KV: {}",
+                        "Backend: {} ({}T, backing={}) | Load: {:.1} ms | Weights: {} | KV: {} ({})",
                         report.selected_isa,
                         report.threads_used,
                         report.spec.backing_mode,
                         report.load_time_ms,
                         format_mib(report.output.raw.memory_breakdown.weight_bytes),
-                        format_mib(report.output.raw.memory_breakdown.kv_cache_bytes)
+                        format_mib(report.output.raw.memory_breakdown.kv_cache_bytes),
+                        report.kv_cache_format
                     );
                     println!(
                         "Speed  : Prefill {:.1} tok/s ({} tok) | Decode {:.1} tok/s ({} tok, eos={})",
@@ -978,6 +993,7 @@ fn run(cli: Cli) -> Result<bool, String> {
             repeat_penalty,
             seed,
             ctx,
+            kv_cache_format,
             threads,
             speculative_tokens,
         } => {
@@ -992,7 +1008,14 @@ fn run(cli: Cli) -> Result<bool, String> {
                 ..GenerationConfig::default()
             };
             let report = runtime
-                .infer_gguf(&model, &prompt, &gen_cfg, ctx, threads)
+                .infer_gguf_with_kv_cache_format(
+                    &model,
+                    &prompt,
+                    &gen_cfg,
+                    ctx,
+                    threads,
+                    kv_cache_format,
+                )
                 .map_err(|e| e.to_string())?;
             if cli.json {
                 println!(
@@ -1010,10 +1033,11 @@ fn run(cli: Cli) -> Result<bool, String> {
                     report.spec.backing_mode
                 );
                 println!(
-                    "Backend: {} ({} threads) | Load: {:.1} ms | Prefill: {:.1} tok/s ({} tok) | Decode: {:.1} tok/s ({} tok)",
+                    "Backend: {} ({} threads) | Load: {:.1} ms | KV: {} | Prefill: {:.1} tok/s ({} tok) | Decode: {:.1} tok/s ({} tok)",
                     report.selected_isa,
                     report.threads_used,
                     report.load_time_ms,
+                    report.kv_cache_format,
                     report.output.raw.prefill_tokens_per_sec,
                     report.output.raw.prompt_tokens.len(),
                     report.output.raw.decode_tokens_per_sec,
@@ -1677,5 +1701,76 @@ mod tests {
                 action: ModelCommands::Run { .. }
             }
         ));
+    }
+
+    #[test]
+    fn cli_kv_cache_format_flag_parses_and_rejects_invalid() {
+        let infer_default = Cli::try_parse_from([
+            "jxvgpu",
+            "infer",
+            "--model",
+            "model.gguf",
+            "--prompt",
+            "Hello",
+        ])
+        .expect("parse default infer");
+        match infer_default.command {
+            Commands::Infer {
+                kv_cache_format, ..
+            } => assert_eq!(kv_cache_format, KvCacheFormat::F32),
+            _ => panic!("expected Infer command"),
+        }
+
+        let infer_q8 = Cli::try_parse_from([
+            "jxvgpu",
+            "infer",
+            "--model",
+            "model.gguf",
+            "--prompt",
+            "Hello",
+            "--kv-cache-format",
+            "q8_0",
+        ])
+        .expect("parse infer with q8_0");
+        match infer_q8.command {
+            Commands::Infer {
+                kv_cache_format, ..
+            } => assert_eq!(kv_cache_format, KvCacheFormat::Q8_0),
+            _ => panic!("expected Infer command"),
+        }
+
+        let model_run_f16 = Cli::try_parse_from([
+            "jxvgpu",
+            "model",
+            "run",
+            "--model",
+            "model.gguf",
+            "--prompt",
+            "Hello",
+            "--kv-cache-format",
+            "f16",
+        ])
+        .expect("parse model run with f16");
+        match model_run_f16.command {
+            Commands::Model {
+                action:
+                    ModelCommands::Run {
+                        kv_cache_format, ..
+                    },
+            } => assert_eq!(kv_cache_format, KvCacheFormat::F16),
+            _ => panic!("expected Model Run command"),
+        }
+
+        assert!(Cli::try_parse_from([
+            "jxvgpu",
+            "infer",
+            "--model",
+            "model.gguf",
+            "--prompt",
+            "Hello",
+            "--kv-cache-format",
+            "bogus",
+        ])
+        .is_err());
     }
 }
