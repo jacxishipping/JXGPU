@@ -147,8 +147,12 @@ pub(crate) fn spawn_worker_thread(
                 let _ = pin_current_thread_to_core(worker_index);
             }
 
-            let spin_limit = ctx.config.spin_iters();
             let participates_in_fj = worker_index + 1 < ctx.config.num_workers;
+            let spin_limit = if participates_in_fj {
+                ctx.config.spin_iters()
+            } else {
+                0
+            };
             let mut idle_spins = 0u32;
             // Must start at 0 (not load current generation) so a slow-starting OS worker thread
             // never misses a `parallel_for` dispatched immediately after `ParallelExecutor::new()`.

@@ -953,7 +953,7 @@ inline void gemv_q5_k_impl(
                 : base + (rg + 1) * superblocks_per_row * kQ5KSuperBytes;
             if (sb + 1 < superblocks_per_row || rg + 1 < row_groups) {
                 for (size_t p = 0; p < kQ5KSuperBytes; p += 64) {
-                    _mm_prefetch(reinterpret_cast<const char*>(next + p), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(next + p), _MM_HINT_T1);
                 }
             }
             const __m512 dvec = f16x16_to_f32(blk + kQ5KDOffset);
