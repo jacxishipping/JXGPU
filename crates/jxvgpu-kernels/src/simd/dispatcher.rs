@@ -650,6 +650,34 @@ impl SimdDispatcher {
         }
     }
 
+    /// Returns true when a SIMD Q8_0 -> f32 weight dequantisation kernel is available for the
+    /// active ISA tier (x86 `AVX2+FMA+F16C` hosts only; ARM and scalar fall back to the fused path).
+    pub fn supports_q8_0_f32_dequant(&self) -> bool {
+        matches!(self.selected_isa, SimdTier::Avx2Fma | SimdTier::Avx512) && self.has_f16c
+    }
+
+    /// Dequantises Q8_0 weight blocks to f32 with SIMD.
+    pub fn dequantize_q8_0_f32(&self, w_q8_bytes: &[u8], out: &mut [f32]) -> JxResult<()> {
+        CppKernelBridge::dequantize_q8_0_f32_avx2(w_q8_bytes, out)
+    }
+
+    /// Dequantises `rows x (blocks_per_row * 32)` Q8_0 weights directly into the transposed
+    /// `B`-operand layout (`[k][n]`) used by the f32 row GEMM.
+    pub fn dequantize_q8_0_f32_transposed(
+        &self,
+        w_q8_bytes: &[u8],
+        dst: &mut [f32],
+        rows: usize,
+        blocks_per_row: usize,
+    ) -> JxResult<()> {
+        CppKernelBridge::dequantize_q8_0_f32_transposed_avx2(
+            w_q8_bytes,
+            dst,
+            rows,
+            blocks_per_row,
+        )
+    }
+
     /// Dispatches strictly-linear integer SIMD `Q4_0 × ActQ8_0` GEMV (ABI 0.9.0 / 0.10.0).
     pub fn dispatch_matvec_q4_0_q8_0(
         &self,
