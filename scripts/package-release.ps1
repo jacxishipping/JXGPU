@@ -35,7 +35,11 @@ Compress-Archive -Path "$BundleDir\*" -DestinationPath $ZipPath
 
 $Hash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLower()
 $FileName = Split-Path $ZipPath -Leaf
-"$Hash  $FileName" | Set-Content -Encoding UTF8 (Join-Path $OutRoot "SHA256SUMS.txt")
+[System.IO.File]::WriteAllText(
+  (Join-Path $OutRoot "SHA256SUMS.txt"),
+  "$Hash  $FileName`n",
+  (New-Object System.Text.UTF8Encoding($false))
+)
 
 Write-Host "Created portable release archive: $ZipPath"
 Write-Host "SHA-256: $Hash  $FileName"
