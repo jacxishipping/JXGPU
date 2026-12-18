@@ -461,13 +461,15 @@ impl QuantizedWeightMatrix {
     ///   + 8x16 u8 scales + 8x16 u8 mins.
     /// - `Q5_K` (2880 B per 256-weight super-block): 8x8x32 B nibble chunks + 8x64 B raw high-bit
     ///   chunks + 16 f16 d/dmin + 8x16 u8 scales + 8x16 u8 mins.
+    /// - `Q3_K` (1824 B per 256-weight super-block): raw 2-bit chunks + raw hmask chunks
+    ///   + 16x16 signed scales + 16 f16 d.
     pub fn into_vnni_packed(mut self) -> Self {
         if self.vnni_packed || !self.out_features.is_multiple_of(16) {
             return self;
         }
         if matches!(
             self.format,
-            WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
+            WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
         ) && !self.in_features.is_multiple_of(256)
         {
             return self;
@@ -547,6 +549,20 @@ impl QuantizedWeightMatrix {
                     .is_err()
                     {
                         repack_q5_k_range(src, part, row_bytes, sbpr, lo, hi);
+                    }
+                });
+                out
+            }
+            WeightFormat::Q3K => {
+                let sbpr = in_f / 256;
+                let mut out = vec![0u8; groups * sbpr * 1824];
+                parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
+                    if jxvgpu_core::ffi::CppKernelBridge::repack_vnni_q3_k(
+                        src, part, row_bytes, sbpr, lo, hi,
+                    )
+                    .is_err()
+                    {
+                        repack_q3_k_range(src, part, row_bytes, sbpr, lo, hi);
                     }
                 });
                 out
@@ -1198,10 +1214,12 @@ impl QuantizedWeightMatrix {
 }
 
 /// Byte stride between consecutive rows of a packed matrix. Q4_0/Q5_0/Q8_0 keep the unpacked byte
-/// count; Q4_K and Q5_K grow by 64 bytes per 16-row group (2368 vs 2304 and 2880 vs 2816).
+/// count; Q3_K/Q4_K/Q5_K grow by 64 bytes per 16-row group (1824 vs 1760, 2368 vs 2304,
+/// 2880 vs 2816).
 #[inline]
 fn packed_row_stride(fmt: WeightFormat, row_bytes: usize) -> usize {
     match fmt {
+        WeightFormat::Q3K if row_bytes.is_multiple_of(110) => (row_bytes / 110) * 114,
         WeightFormat::Q4K if row_bytes.is_multiple_of(144) => (row_bytes / 144) * 148,
         WeightFormat::Q5K if row_bytes.is_multiple_of(176) => (row_bytes / 176) * 180,
         _ => row_bytes,
@@ -1244,6 +1262,9 @@ fn matvec_weight_chunk_q8_0(
         WeightFormat::Q5K if vnni_packed => {
             dispatcher.dispatch_matvec_q5_k_q8_0_vnni_packed(w_chunk, qx, out)
         }
+        WeightFormat::Q3K if vnni_packed => {
+            dispatcher.dispatch_matvec_q3_k_q8_0_vnni_packed(w_chunk, qx, out)
+        }
         WeightFormat::Q6K if vnni_packed => {
             dispatcher.dispatch_matvec_q6_k_q8_0_vnni_packed(w_chunk, qx, out)
         }
@@ -1285,6 +1306,8 @@ fn matmul_weight_chunk_q8_0(
             .dispatch_matmul_q4_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q5K if vnni_packed => dispatcher
             .dispatch_matmul_q5_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
+        WeightFormat::Q3K if vnni_packed => dispatcher
+            .dispatch_matmul_q3_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q6K if vnni_packed => dispatcher
             .dispatch_matmul_q6_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q4_0 => {
@@ -1775,6 +1798,76 @@ fn repack_q5_k_range(
     }
 }
 
+/// Repacks `rg_lo..rg_hi` 16-row groups of Q3_K super-blocks into the packed layout.
+fn repack_q3_k_range(
+    src: &[u8],
+    dst: &mut [u8],
+    row_bytes: usize,
+    superblocks_per_row: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+) {
+    for rg in rg_lo..rg_hi {
+        let row_base = rg * 16 * row_bytes;
+        let group_dst = (rg - rg_lo) * superblocks_per_row * 1824;
+        for sb in 0..superblocks_per_row {
+            let sb_off = sb * 110;
+            let out = &mut dst[group_dst + sb * 1824..group_dst + (sb + 1) * 1824];
+            for lane in 0..16usize {
+                let r = PACKED_LANE_ROW[lane];
+                let rp = &src[row_base + r * row_bytes + sb_off..][..110];
+                out[1792 + lane * 2..1792 + lane * 2 + 2].copy_from_slice(&rp[108..110]);
+                let sc = q3_k_decode_scales(&rp[96..108]);
+                for s in 0..16usize {
+                    out[1536 + s * 16 + lane] = sc[s] as u8;
+                }
+            }
+            for nh in 0..2usize {
+                for bhalf in 0..2usize {
+                    for c in 0..4usize {
+                        let qs_dst = nh * 512 + bhalf * 256 + c * 64;
+                        let hm_dst = 1024 + bhalf * 256 + c * 64;
+                        let qs_off = 32 + nh * 32 + bhalf * 16 + c * 4;
+                        let hm_off = bhalf * 16 + c * 4;
+                        for lane in 0..16usize {
+                            let r = PACKED_LANE_ROW[lane];
+                            let rp = &src[row_base + r * row_bytes + sb_off..][..110];
+                            out[qs_dst + lane * 4..qs_dst + lane * 4 + 4]
+                                .copy_from_slice(&rp[qs_off..qs_off + 4]);
+                            out[hm_dst + lane * 4..hm_dst + lane * 4 + 4]
+                                .copy_from_slice(&rp[hm_off..hm_off + 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn q3_k_decode_scales(scales: &[u8]) -> [i8; 16] {
+    let mut aux = [
+        u32::from_le_bytes([scales[0], scales[1], scales[2], scales[3]]),
+        u32::from_le_bytes([scales[4], scales[5], scales[6], scales[7]]),
+        u32::from_le_bytes([scales[8], scales[9], scales[10], scales[11]]),
+        0u32,
+    ];
+    let tmp = aux[2];
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let mut sc = [0i8; 16];
+    for i in 0..4 {
+        let bytes = aux[i].to_le_bytes();
+        for j in 0..4 {
+            sc[i * 4 + j] = (bytes[j] as i32 - 32) as i8;
+        }
+    }
+    sc
+}
+
 #[inline]
 fn q4_k_scale_min(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
@@ -1903,6 +1996,32 @@ fn dequantize_row_vnni_packed(
                             let q = (*low as u32) | (high << 4);
                             dst[sb * 256 + sub * 32 + c * 4 + k] = d * sc * q as f32 - dmin * mn;
                         }
+                    }
+                }
+            }
+        }
+        WeightFormat::Q3K => {
+            let sbpr = in_features / 256;
+            for sb in 0..sbpr {
+                let blk = &raw[(rg * sbpr + sb) * 1824..(rg * sbpr + sb + 1) * 1824];
+                let d = f16_to_f32(u16::from_le_bytes([
+                    blk[1792 + lane * 2],
+                    blk[1792 + lane * 2 + 1],
+                ]));
+                for s in 0..16usize {
+                    let nh = s / 8;
+                    let j = (s % 8) / 2;
+                    let bhalf = s & 1;
+                    let sc = blk[1536 + s * 16 + lane] as i8 as f32;
+                    for w in 0..16usize {
+                        let c = w / 4;
+                        let kbyte = w % 4;
+                        let qb = blk[nh * 512 + bhalf * 256 + c * 64 + lane * 4 + kbyte];
+                        let hb = blk[1024 + bhalf * 256 + c * 64 + lane * 4 + kbyte];
+                        let q2 = ((qb >> (2 * j)) & 3) as i32;
+                        let mbit = (nh * 4 + j) as u32;
+                        let qv = q2 - if (hb & (1u8 << mbit)) != 0 { 0 } else { 4 };
+                        dst[sb * 256 + s * 16 + w] = d * sc * qv as f32;
                     }
                 }
             }
@@ -2601,6 +2720,22 @@ mod tests {
                 }
             }
         }
+        let mut q3k = Vec::with_capacity(out_f * sbpr * 110);
+        for r in 0..out_f {
+            for b in 0..sbpr {
+                let seed = r * 89 + b * 31;
+                for i in 0..32 {
+                    q3k.push(((seed + i * 17 + 3) % 256) as u8);
+                }
+                for i in 0..64 {
+                    q3k.push(((seed + i * 29 + 11) % 256) as u8);
+                }
+                for j in 0..12 {
+                    q3k.push(((seed + j * 43 + 7) % 256) as u8);
+                }
+                q3k.extend_from_slice(&f32_to_f16(0.004 + 0.0005 * (r % 4) as f32).to_le_bytes());
+            }
+        }
         let mut q4k = Vec::with_capacity(out_f * sbpr * 144);
         for r in 0..out_f {
             for b in 0..sbpr {
@@ -2626,6 +2761,7 @@ mod tests {
             (WeightFormat::Q5_0, mk(WeightFormat::Q5_0, q5, bpr * 22)),
             (WeightFormat::Q4K, mk(WeightFormat::Q4K, q4k, sbpr * 144)),
             (WeightFormat::Q5K, mk(WeightFormat::Q5K, q5k, sbpr * 176)),
+            (WeightFormat::Q3K, mk(WeightFormat::Q3K, q3k, sbpr * 110)),
             (WeightFormat::Q6K, mk(WeightFormat::Q6K, q6, sbpr * 210)),
         ];
         for (fmt, plain) in cases {
@@ -2635,6 +2771,8 @@ mod tests {
                 assert_eq!(packed.storage_bytes(), (out_f / 16) * (in_f / 256) * 2368);
             } else if fmt == WeightFormat::Q5K {
                 assert_eq!(packed.storage_bytes(), (out_f / 16) * (in_f / 256) * 2880);
+            } else if fmt == WeightFormat::Q3K {
+                assert_eq!(packed.storage_bytes(), (out_f / 16) * (in_f / 256) * 1824);
             } else {
                 assert_eq!(packed.storage_bytes(), plain.storage_bytes());
             }
