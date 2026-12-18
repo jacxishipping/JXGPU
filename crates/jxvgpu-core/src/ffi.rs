@@ -5480,6 +5480,91 @@ impl CppKernelBridge {
 mod tests {
     use super::*;
 
+    /// Experiment on the prefill dispatch decision. `linear_forward` sends every `seq_len >= 4`
+    /// prompt through the FP32 dequant path on AVX-512 hosts, citing +10..31% over the integer
+    /// `ActQ8_0` GEMM. Prompt prefill is the worst measured gap versus llama.cpp (0.30x), so this
+    /// times both paths at real prefill shapes.
+    /// Run with: `cargo test --release -p jxvgpu-core --lib -- --ignored --nocapture prefill_gemm`
+    #[test]
+    #[ignore = "timing experiment"]
+    fn prefill_fp32_dequant_vs_int8_gemm() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !(std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c"))
+            {
+                eprintln!("skipping: needs AVX-512F + AVX2 + FMA + F16C");
+                return;
+            }
+
+            // TinyLlama-1.1B feed-forward projection: 5632 outputs x 2048 inputs.
+            let (out_rows, in_cols) = (5632usize, 2048usize);
+            let blocks = out_rows * (in_cols / 32);
+
+            let x: Vec<f32> = (0..in_cols * 256)
+                .map(|i| ((((i * 7) % 53) as f32) - 26.0) * 0.03)
+                .collect();
+            let mut w = Vec::with_capacity(blocks * 34);
+            for i in 0..blocks {
+                w.extend_from_slice(&0x3800u16.to_le_bytes()); // f16 0.5
+                for j in 0..32 {
+                    let q = ((i * 31 + j * 7) % 200) as i32 - 100;
+                    w.push((q as i8) as u8);
+                }
+            }
+
+            for seq_len in [8usize, 32, 128, 256] {
+                let iters = if seq_len <= 32 { 200 } else { 20 };
+                let xv = &x[..seq_len * in_cols];
+                let mut qx = vec![ActQ8_0Block::default(); seq_len * (in_cols / 32)];
+                let mut out = vec![0.0f32; seq_len * out_rows];
+                let flops = 2.0 * (seq_len * out_rows * in_cols) as f64;
+
+                CppKernelBridge::matmul_q8_0_f32_avx512(&w, xv, &mut out, seq_len, out_rows, in_cols)
+                    .expect("warmup fp32");
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    CppKernelBridge::matmul_q8_0_f32_avx512(
+                        &w, xv, &mut out, seq_len, out_rows, in_cols,
+                    )
+                    .expect("timed fp32");
+                }
+                let t_fp32 = start.elapsed().as_secs_f64() / iters as f64;
+
+                CppKernelBridge::quantize_act_q8_0_f32_avx2(xv, &mut qx).expect("warmup quant");
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    CppKernelBridge::quantize_act_q8_0_f32_avx2(xv, &mut qx).expect("timed quant");
+                }
+                let t_quant = start.elapsed().as_secs_f64() / iters as f64;
+
+                CppKernelBridge::matmul_q8_0_q8_0_avx2(&w, &qx, &mut out, seq_len, out_rows, in_cols)
+                    .expect("warmup int8");
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    CppKernelBridge::matmul_q8_0_q8_0_avx2(
+                        &w, &qx, &mut out, seq_len, out_rows, in_cols,
+                    )
+                    .expect("timed int8");
+                }
+                let t_int8 = start.elapsed().as_secs_f64() / iters as f64;
+
+                eprintln!(
+                    "seq_len {seq_len:>3}: FP32-dequant {:>7.3} ms ({:>6.1} GFLOPS) | int8 GEMM {:>7.3} ms ({:>6.1} GFLOPS) + quant {:.3} ms | int8 total {:.3} ms -> {:.2}x vs FP32",
+                    t_fp32 * 1e3,
+                    flops / t_fp32 / 1e9,
+                    t_int8 * 1e3,
+                    flops / t_int8 / 1e9,
+                    t_quant * 1e3,
+                    (t_int8 + t_quant) * 1e3,
+                    t_fp32 / (t_int8 + t_quant),
+                );
+            }
+        }
+    }
+
     #[test]
     fn abi_handshake_succeeds() {
         let info = CppKernelBridge::verify_and_get_info().expect("C++ ABI handshake failed");
