@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-rc.9] - 2026-12-18
+
 ### Performance — AVX-512 VNNI rows-in-lanes kernels, SIMD attention & SwiGLU
 - Added `cpp/kernels/kernels_avx512_vnni.cpp`: 16-rows-in-lanes packed kernels using `vpdpbusd` (runtime-gated on AVX-512F+BW+VNNI+F16C) for **Q4_0, Q5_0, Q8_0, Q4_K and Q6_K**, fed by `QuantizedWeightMatrix::into_vnni_packed` at model load. New tests cover packed-vs-plain dequantization, decode GEMV and batched prefill GEMM per format.
 - Repack runs through AVX-512 intrinsics (`jxvgpu_repack_vnni_*`) with a 16x16 byte transpose and thread-parallel row groups; model load time on TinyLlama Q4_0 dropped from ~1.2 s to ~0.49 s.
