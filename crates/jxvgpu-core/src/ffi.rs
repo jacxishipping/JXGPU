@@ -746,6 +746,22 @@ extern "C" {
         blocks_per_row: usize,
         out_stride: usize,
     ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_1_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_1_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
     fn jxvgpu_kernel_matvec_q8_0_q8_0_avx512_vnni_packed(
         w_packed: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -810,6 +826,22 @@ extern "C" {
         superblocks_per_row: usize,
         out_stride: usize,
     ) -> i32;
+    fn jxvgpu_kernel_matvec_q3_k_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        superblocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q3_k_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        superblocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
 
     fn jxvgpu_repack_vnni_q4_0(
         src: *const core::ffi::c_void,
@@ -820,6 +852,14 @@ extern "C" {
         rg_end: usize,
     ) -> i32;
     fn jxvgpu_repack_vnni_q5_0(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
+    fn jxvgpu_repack_vnni_q5_1(
         src: *const core::ffi::c_void,
         dst: *mut core::ffi::c_void,
         row_bytes: usize,
@@ -852,6 +892,14 @@ extern "C" {
         rg_end: usize,
     ) -> i32;
     fn jxvgpu_repack_vnni_q5_k(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
+    fn jxvgpu_repack_vnni_q3_k(
         src: *const core::ffi::c_void,
         dst: *mut core::ffi::c_void,
         row_bytes: usize,
@@ -3871,6 +3919,46 @@ impl CppKernelBridge {
         )
     }
 
+    /// `Q5_1 × ActQ8_0` GEMV over VNNI-packed weights.
+    pub fn matvec_q5_1_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed(
+            w_packed,
+            qx,
+            out,
+            24,
+            false,
+            "matvec_q5_1_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matvec_q5_1_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q5_1 × ActQ8_0` batched GEMM over VNNI-packed weights.
+    pub fn matmul_q5_1_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            24,
+            false,
+            "matmul_q5_1_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matmul_q5_1_q8_0_avx512_vnni_packed,
+        )
+    }
+
     /// `Q8_0 × ActQ8_0` batched GEMM over VNNI-packed weights.
     pub fn matmul_q8_0_q8_0_avx512_vnni_packed(
         w_packed: &[u8],
@@ -6009,6 +6097,70 @@ impl CppKernelBridge {
         )
     }
 
+    /// `Q3_K × ActQ8_0` GEMV over VNNI-packed weights (256-weight super-blocks).
+    pub fn matvec_q3_k_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed(
+            w_packed,
+            qx,
+            out,
+            1824,
+            true,
+            "matvec_q3_k_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matvec_q3_k_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q3_K × ActQ8_0` batched GEMM over VNNI-packed weights (256-weight super-blocks).
+    pub fn matmul_q3_k_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            1824,
+            true,
+            "matmul_q3_k_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matmul_q3_k_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_vnni_q3_k(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            superblocks_per_row,
+            256,
+            110,
+            1824,
+            rg_begin,
+            rg_end,
+            "repack_vnni_q3_k",
+            jxvgpu_repack_vnni_q3_k,
+        )
+    }
+
     /// `Q6_K × ActQ8_0` GEMV over VNNI-packed weights (256-weight super-blocks).
     pub fn matvec_q6_k_q8_0_avx512_vnni_packed(
         w_packed: &[u8],
@@ -6143,6 +6295,30 @@ impl CppKernelBridge {
             rg_end,
             "repack_vnni_q8_0",
             jxvgpu_repack_vnni_q8_0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_vnni_q5_1(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            blocks_per_row,
+            32,
+            24,
+            384,
+            rg_begin,
+            rg_end,
+            "repack_vnni_q5_1",
+            jxvgpu_repack_vnni_q5_1,
         )
     }
 
