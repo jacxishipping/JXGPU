@@ -92,6 +92,9 @@ enum Commands {
         /// Optional CPU worker thread count
         #[arg(long)]
         threads: Option<usize>,
+        /// Maximum draft tokens for greedy prompt-lookup speculative decoding (0 = disabled; default: 0)
+        #[arg(long, default_value_t = 0)]
+        speculative_tokens: usize,
     },
     /// Stream live CPU, host RAM, worker pool, and virtual device telemetry
     Monitor {
@@ -183,6 +186,9 @@ enum ModelCommands {
         /// Optional CPU worker thread count
         #[arg(long)]
         threads: Option<usize>,
+        /// Maximum draft tokens for greedy prompt-lookup speculative decoding (0 = disabled; default: 0)
+        #[arg(long, default_value_t = 0)]
+        speculative_tokens: usize,
     },
 }
 
@@ -621,6 +627,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 seed,
                 ctx,
                 threads,
+                speculative_tokens,
             } => {
                 let gen_cfg = GenerationConfig {
                     max_new_tokens: max_tokens,
@@ -632,6 +639,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                     seed,
                     eos_token_id: None,
                     stop_on_eos: true,
+                    speculative_draft_tokens: speculative_tokens,
                 };
                 let report = runtime
                     .infer_gguf(&model, &prompt, &gen_cfg, ctx, threads)
@@ -971,6 +979,7 @@ fn run(cli: Cli) -> Result<bool, String> {
             seed,
             ctx,
             threads,
+            speculative_tokens,
         } => {
             let gen_cfg = GenerationConfig {
                 max_new_tokens: max_tokens,
@@ -979,6 +988,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 top_p,
                 repetition_penalty: repeat_penalty,
                 seed,
+                speculative_draft_tokens: speculative_tokens,
                 ..GenerationConfig::default()
             };
             let report = runtime
