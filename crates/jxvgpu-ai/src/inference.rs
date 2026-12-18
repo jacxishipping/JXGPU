@@ -29,6 +29,10 @@ pub struct GenerationConfig {
     pub eos_token_id: Option<u32>,
     /// When true, stops generation upon encountering `eos_token_id` (excluding EOS from output text).
     pub stop_on_eos: bool,
+    /// Maximum draft tokens proposed per decode step by greedy prompt-lookup speculative decoding
+    /// (`0` disables speculation). Only used when `temperature == 0.0`.
+    #[serde(default)]
+    pub speculative_draft_tokens: usize,
 }
 
 impl GenerationConfig {
@@ -119,6 +123,7 @@ impl Default for GenerationConfig {
             seed: 42,
             eos_token_id: None,
             stop_on_eos: true,
+            speculative_draft_tokens: 0,
         }
     }
 }
@@ -532,31 +537,164 @@ impl InferenceEngine {
         let t_decode = Instant::now();
         let mut decode_steps = 0usize;
         if !stopped_on_eos && !stopped_by_callback {
-            for step in 1..gen_cfg.max_new_tokens {
-                if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err(JxError::Cancelled);
+            let use_speculation =
+                gen_cfg.temperature == 0.0 && gen_cfg.speculative_draft_tokens > 0;
+            if use_speculation {
+                let max_draft_cfg = gen_cfg.speculative_draft_tokens;
+                // Logical KV position; the cache may hold stale slots past this position after a
+                // rejected draft batch, but the next forward overwrites them before causal
+                // attention can read them.
+                let mut pos = kv_cache.current_seq_len();
+                let mut all_logits = vec![0.0f32; (max_draft_cfg + 1) * vocab_size];
+                let mut draft = Vec::with_capacity(max_draft_cfg);
+                let mut batch_tokens = Vec::with_capacity(max_draft_cfg + 1);
+                let mut zero_accept_streak = 0usize;
+                let mut cooldown_steps = 0usize;
+                while generated.len() < gen_cfg.max_new_tokens {
+                    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(JxError::Cancelled);
+                    }
+                    if pos >= max_ctx {
+                        break;
+                    }
+                    let remaining_ctx = max_ctx - pos;
+                    let remaining_new = gen_cfg.max_new_tokens - generated.len();
+                    let max_m = max_draft_cfg
+                        .min(remaining_ctx.saturating_sub(1))
+                        .min(remaining_new.saturating_sub(1));
+                    if cooldown_steps > 0 {
+                        cooldown_steps -= 1;
+                        draft.clear();
+                    } else if max_m > 0 {
+                        crate::speculative::prompt_lookup_draft_into(
+                            &history,
+                            max_m,
+                            crate::speculative::PROMPT_LOOKUP_MIN_MATCH,
+                            &mut draft,
+                        );
+                    } else {
+                        draft.clear();
+                    }
+                    let m = draft.len();
+                    if m == 0 {
+                        self.model.forward_tokens_into_logits(
+                            &[next_tok],
+                            pos,
+                            &mut kv_cache,
+                            &mut scratch,
+                            &mut logits,
+                        )?;
+                        decode_steps += 1;
+                        pos += 1;
+                        next_tok = sampler.sample(&logits, &history, gen_cfg)?;
+                        if gen_cfg.stop_on_eos && gen_cfg.eos_token_id == Some(next_tok) {
+                            stopped_on_eos = true;
+                            break;
+                        }
+                        generated.push(next_tok);
+                        history.push(next_tok);
+                        let step_idx = generated.len() - 1;
+                        if !on_token(next_tok, step_idx) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    batch_tokens.clear();
+                    batch_tokens.push(next_tok);
+                    batch_tokens.extend_from_slice(&draft);
+                    let logits_len = (m + 1) * vocab_size;
+                    self.model.forward_tokens_all_logits(
+                        &batch_tokens,
+                        pos,
+                        &mut kv_cache,
+                        &mut scratch,
+                        &mut all_logits[..logits_len],
+                    )?;
+
+                    let mut accepted = 0usize;
+                    let mut stop_batch = false;
+                    let mut new_next = next_tok;
+                    for i in 0..=m {
+                        let logits_i = &all_logits[i * vocab_size..(i + 1) * vocab_size];
+                        validate_logits(logits_i, Some(vocab_size))?;
+                        let cand = sampler.sample(logits_i, &history, gen_cfg)?;
+                        if i < m && cand == draft[i] {
+                            accepted += 1;
+                            if gen_cfg.stop_on_eos && gen_cfg.eos_token_id == Some(cand) {
+                                stopped_on_eos = true;
+                                stop_batch = true;
+                                break;
+                            }
+                            if generated.len() >= gen_cfg.max_new_tokens {
+                                stop_batch = true;
+                                break;
+                            }
+                            generated.push(cand);
+                            history.push(cand);
+                            let step_idx = generated.len() - 1;
+                            if !on_token(cand, step_idx) {
+                                stop_batch = true;
+                                break;
+                            }
+                        } else {
+                            new_next = cand;
+                            if gen_cfg.stop_on_eos && gen_cfg.eos_token_id == Some(cand) {
+                                stopped_on_eos = true;
+                            } else if generated.len() < gen_cfg.max_new_tokens {
+                                generated.push(cand);
+                                history.push(cand);
+                                let step_idx = generated.len() - 1;
+                                if !on_token(cand, step_idx) {
+                                    stop_batch = true;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    next_tok = new_next;
+                    pos += 1 + accepted;
+                    decode_steps += 1 + accepted;
+                    if accepted == 0 {
+                        zero_accept_streak += 1;
+                        if zero_accept_streak >= 2 {
+                            zero_accept_streak = 0;
+                            cooldown_steps = 16;
+                        }
+                    } else {
+                        zero_accept_streak = 0;
+                    }
+                    if stop_batch || stopped_on_eos {
+                        break;
+                    }
                 }
-                let pos = kv_cache.current_seq_len();
-                if pos >= max_ctx {
-                    break;
-                }
-                self.model.forward_tokens_into_logits(
-                    &[next_tok],
-                    pos,
-                    &mut kv_cache,
-                    &mut scratch,
-                    &mut logits,
-                )?;
-                decode_steps += 1;
-                next_tok = sampler.sample(&logits, &history, gen_cfg)?;
-                if gen_cfg.stop_on_eos && gen_cfg.eos_token_id == Some(next_tok) {
-                    stopped_on_eos = true;
-                    break;
-                }
-                generated.push(next_tok);
-                history.push(next_tok);
-                if !on_token(next_tok, step) {
-                    break;
+            } else {
+                for step in 1..gen_cfg.max_new_tokens {
+                    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(JxError::Cancelled);
+                    }
+                    let pos = kv_cache.current_seq_len();
+                    if pos >= max_ctx {
+                        break;
+                    }
+                    self.model.forward_tokens_into_logits(
+                        &[next_tok],
+                        pos,
+                        &mut kv_cache,
+                        &mut scratch,
+                        &mut logits,
+                    )?;
+                    decode_steps += 1;
+                    next_tok = sampler.sample(&logits, &history, gen_cfg)?;
+                    if gen_cfg.stop_on_eos && gen_cfg.eos_token_id == Some(next_tok) {
+                        stopped_on_eos = true;
+                        break;
+                    }
+                    generated.push(next_tok);
+                    history.push(next_tok);
+                    if !on_token(next_tok, step) {
+                        break;
+                    }
                 }
             }
         }
@@ -1737,5 +1875,313 @@ mod tests {
             .generate_streaming(&[1, 2], &gen_cfg, Some(&cancel), |_, _| true)
             .unwrap_err();
         assert!(matches!(err, JxError::Cancelled));
+    }
+
+    fn synthetic_q4_engine(vocab: usize, max_seq_len: usize) -> InferenceEngine {
+        let host = detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 2);
+        let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
+            2,
+            SchedulingPolicy::Balanced,
+        )));
+        let cfg = TransformerConfig {
+            vocab_size: vocab,
+            hidden_dim: 64,
+            intermediate_dim: 128,
+            num_layers: 2,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            max_seq_len,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+        };
+        let mem =
+            VirtualMemoryEngine::new("SPEC-TEST", MemoryPolicy::with_budget(64 * 1024 * 1024));
+        let mm = Arc::new(ModelMemoryManager::new(mem));
+        let model = Arc::new(
+            TransformerModel::new_deterministic(cfg, WeightFormat::Q4_0, mm, disp, exec)
+                .expect("q4_0 model"),
+        );
+        InferenceEngine::new(model)
+    }
+
+    #[test]
+    fn speculative_greedy_matches_reference_greedy_output() {
+        let engine = synthetic_q4_engine(64, 128);
+        let prompt: Vec<u32> = vec![1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 5, 1, 2, 3];
+        let reference_cfg = GenerationConfig {
+            max_new_tokens: 24,
+            temperature: 0.0,
+            ..GenerationConfig::default()
+        };
+        let reference = engine
+            .generate(&prompt, &reference_cfg)
+            .expect("reference greedy");
+
+        for draft_tokens in [1usize, 4, 8] {
+            let spec_cfg = GenerationConfig {
+                max_new_tokens: 24,
+                temperature: 0.0,
+                speculative_draft_tokens: draft_tokens,
+                ..GenerationConfig::default()
+            };
+            let spec = engine.generate(&prompt, &spec_cfg).expect("spec greedy");
+            assert_eq!(
+                spec.generated_tokens, reference.generated_tokens,
+                "speculative greedy mismatch for draft_tokens={draft_tokens}"
+            );
+        }
+
+        // Repetition-penalized greedy (still deterministic) must also stay exact.
+        let rep_ref_cfg = GenerationConfig {
+            max_new_tokens: 16,
+            temperature: 0.0,
+            repetition_penalty: 1.3,
+            repetition_last_n: 8,
+            ..GenerationConfig::default()
+        };
+        let rep_ref = engine.generate(&prompt, &rep_ref_cfg).expect("rep ref");
+        let rep_spec_cfg = GenerationConfig {
+            speculative_draft_tokens: 4,
+            ..rep_ref_cfg.clone()
+        };
+        let rep_spec = engine.generate(&prompt, &rep_spec_cfg).expect("rep spec");
+        assert_eq!(rep_spec.generated_tokens, rep_ref.generated_tokens);
+
+        // Sampling (temperature > 0) ignores speculation and stays bit-for-bit reproducible.
+        let sample_cfg = GenerationConfig {
+            max_new_tokens: 16,
+            temperature: 0.8,
+            top_k: 8,
+            seed: 77,
+            ..GenerationConfig::default()
+        };
+        let sample_ref = engine.generate(&prompt, &sample_cfg).expect("sample ref");
+        let sample_spec = engine
+            .generate(
+                &prompt,
+                &GenerationConfig {
+                    speculative_draft_tokens: 4,
+                    ..sample_cfg.clone()
+                },
+            )
+            .expect("sample spec");
+        assert_eq!(sample_spec.generated_tokens, sample_ref.generated_tokens);
+
+        // Streaming callback early stop under speculation must match reference.
+        let mut ref_stopped = Vec::new();
+        let ref_early = engine
+            .generate_streaming(
+                &prompt,
+                &GenerationConfig {
+                    max_new_tokens: 24,
+                    temperature: 0.0,
+                    ..GenerationConfig::default()
+                },
+                None,
+                |tok, step| {
+                    ref_stopped.push((tok, step));
+                    step < 5
+                },
+            )
+            .expect("ref early");
+        let mut spec_stopped = Vec::new();
+        let spec_early = engine
+            .generate_streaming(
+                &prompt,
+                &GenerationConfig {
+                    max_new_tokens: 24,
+                    temperature: 0.0,
+                    speculative_draft_tokens: 4,
+                    ..GenerationConfig::default()
+                },
+                None,
+                |tok, step| {
+                    spec_stopped.push((tok, step));
+                    step < 5
+                },
+            )
+            .expect("spec early");
+        assert_eq!(spec_early.generated_tokens, ref_early.generated_tokens);
+        assert_eq!(spec_stopped, ref_stopped);
+
+        // EOS stopping and single-token limits under speculation match reference.
+        let eos_tok = reference.generated_tokens[2];
+        let eos_ref = engine
+            .generate(
+                &prompt,
+                &GenerationConfig {
+                    max_new_tokens: 24,
+                    temperature: 0.0,
+                    eos_token_id: Some(eos_tok),
+                    stop_on_eos: true,
+                    ..GenerationConfig::default()
+                },
+            )
+            .expect("eos ref");
+        let eos_spec = engine
+            .generate(
+                &prompt,
+                &GenerationConfig {
+                    max_new_tokens: 24,
+                    temperature: 0.0,
+                    eos_token_id: Some(eos_tok),
+                    stop_on_eos: true,
+                    speculative_draft_tokens: 4,
+                    ..GenerationConfig::default()
+                },
+            )
+            .expect("eos spec");
+        assert_eq!(eos_spec.generated_tokens, eos_ref.generated_tokens);
+        assert_eq!(eos_spec.stopped_on_eos, eos_ref.stopped_on_eos);
+
+        let one_ref = engine
+            .generate(
+                &prompt,
+                &GenerationConfig {
+                    max_new_tokens: 1,
+                    temperature: 0.0,
+                    ..GenerationConfig::default()
+                },
+            )
+            .expect("one ref");
+        let one_spec = engine
+            .generate(
+                &prompt,
+                &GenerationConfig {
+                    max_new_tokens: 1,
+                    temperature: 0.0,
+                    speculative_draft_tokens: 4,
+                    ..GenerationConfig::default()
+                },
+            )
+            .expect("one spec");
+        assert_eq!(one_spec.generated_tokens, one_ref.generated_tokens);
+    }
+
+    #[test]
+    fn forward_tokens_all_logits_matches_per_position_and_rollback_is_clean() {
+        let engine = synthetic_q4_engine(64, 64);
+        let model = engine.model();
+        let prompt = [1u32, 2, 3];
+        let batch = [4u32, 5, 6, 7];
+        let vocab = model.config().vocab_size;
+
+        // Reference: one cache per prefix with single-token decode forwards.
+        let mut batch_kv = model.allocate_kv_cache().expect("kv");
+        let mut scratch = InferenceScratch::new();
+        let mut prefill_logits = vec![0.0f32; vocab];
+        model
+            .forward_tokens_into_logits(
+                &prompt,
+                0,
+                &mut batch_kv,
+                &mut scratch,
+                &mut prefill_logits,
+            )
+            .expect("prefill");
+        let mut batch_logits = vec![0.0f32; batch.len() * vocab];
+        model
+            .forward_tokens_all_logits(
+                &batch,
+                prompt.len(),
+                &mut batch_kv,
+                &mut scratch,
+                &mut batch_logits,
+            )
+            .expect("all logits");
+
+        for i in 0..batch.len() {
+            let mut ref_kv = model.allocate_kv_cache().expect("kv ref");
+            let mut ref_scratch = InferenceScratch::new();
+            let mut tmp = vec![0.0f32; vocab];
+            model
+                .forward_tokens_into_logits(&prompt, 0, &mut ref_kv, &mut ref_scratch, &mut tmp)
+                .expect("ref prefill");
+            for (j, &tok) in batch.iter().enumerate().take(i + 1) {
+                model
+                    .forward_tokens_into_logits(
+                        &[tok],
+                        prompt.len() + j,
+                        &mut ref_kv,
+                        &mut ref_scratch,
+                        &mut tmp,
+                    )
+                    .expect("ref single token");
+            }
+            let got = &batch_logits[i * vocab..(i + 1) * vocab];
+            let max_diff = got
+                .iter()
+                .zip(tmp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.1,
+                "position {i} logits diverged: max_diff={max_diff}"
+            );
+            assert_eq!(
+                greedy_argmax(got).unwrap(),
+                greedy_argmax(&tmp).unwrap(),
+                "position {i} argmax diverged"
+            );
+        }
+
+        // Simulate rejection of batch[1..]: keep only prompt + batch[0] and overwrite stale slots.
+        let mut overwrite = vec![0.0f32; 2 * vocab];
+        model
+            .forward_tokens_all_logits(
+                &[8, 9],
+                prompt.len() + 1,
+                &mut batch_kv,
+                &mut scratch,
+                &mut overwrite,
+            )
+            .expect("overwrite after reject");
+
+        // Reference cache for prompt + [4, 8] then single-token 9.
+        let mut ref_kv = model.allocate_kv_cache().expect("kv ref2");
+        let mut ref_scratch = InferenceScratch::new();
+        let mut tmp = vec![0.0f32; vocab];
+        model
+            .forward_tokens_into_logits(&prompt, 0, &mut ref_kv, &mut ref_scratch, &mut tmp)
+            .expect("ref2 prefill");
+        model
+            .forward_tokens_into_logits(
+                &[batch[0]],
+                prompt.len(),
+                &mut ref_kv,
+                &mut ref_scratch,
+                &mut tmp,
+            )
+            .expect("ref2 accepted");
+        model
+            .forward_tokens_into_logits(
+                &[8],
+                prompt.len() + 1,
+                &mut ref_kv,
+                &mut ref_scratch,
+                &mut tmp,
+            )
+            .expect("ref2 overwrite token");
+        model
+            .forward_tokens_into_logits(
+                &[9],
+                prompt.len() + 2,
+                &mut ref_kv,
+                &mut ref_scratch,
+                &mut tmp,
+            )
+            .expect("ref2 final token");
+        let got = &overwrite[vocab..2 * vocab];
+        let max_diff = got
+            .iter()
+            .zip(tmp.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 0.1,
+            "post-rollback logits diverged: max_diff={max_diff}"
+        );
+        assert_eq!(greedy_argmax(got).unwrap(), greedy_argmax(&tmp).unwrap());
     }
 }
