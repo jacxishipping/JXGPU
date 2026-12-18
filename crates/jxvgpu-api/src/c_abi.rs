@@ -114,6 +114,7 @@ impl From<JxVgpuGenerationConfigC> for GenerationConfig {
                 Some(c.eos_token_id as u32)
             },
             stop_on_eos: c.stop_on_eos != 0,
+            speculative_draft_tokens: 0,
         }
     }
 }

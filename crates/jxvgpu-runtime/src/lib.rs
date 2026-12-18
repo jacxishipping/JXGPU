@@ -9,7 +9,7 @@ use jxvgpu_ai::{
     BatchExecutionMetrics, ContinuousBatchScheduler, InferenceEngine, InferenceRequest,
     ModelMemoryManager, TransformerConfig, TransformerModel, WeightFormat,
 };
-pub use jxvgpu_ai::{GenerationConfig, TextGenerationResult, ValidatedModelSpec};
+pub use jxvgpu_ai::{GenerationConfig, KvCacheFormat, TextGenerationResult, ValidatedModelSpec};
 use jxvgpu_core::{
     detect_cpu_capabilities, AbiInfo, CppKernelBridge, CpuCapabilities, JxError, JxResult,
     RuntimeConfig, SimdTier,
@@ -127,6 +127,7 @@ pub struct GgufInferenceReport {
     pub model_path: String,
     pub spec: ValidatedModelSpec,
     pub primary_weight_format: String,
+    pub kv_cache_format: KvCacheFormat,
     pub selected_isa: SimdTier,
     pub threads_used: usize,
     pub load_time_ms: f64,
@@ -958,6 +959,26 @@ impl JxVgpuRuntime {
         max_ctx: Option<usize>,
         threads_override: Option<usize>,
     ) -> JxResult<GgufInferenceReport> {
+        self.infer_gguf_with_kv_cache_format(
+            model_path,
+            prompt,
+            gen_cfg,
+            max_ctx,
+            threads_override,
+            KvCacheFormat::F32,
+        )
+    }
+
+    /// Same as `infer_gguf` but stores the KV cache in the requested format.
+    pub fn infer_gguf_with_kv_cache_format(
+        &self,
+        model_path: &Path,
+        prompt: &str,
+        gen_cfg: &GenerationConfig,
+        max_ctx: Option<usize>,
+        threads_override: Option<usize>,
+        kv_cache_format: KvCacheFormat,
+    ) -> JxResult<GgufInferenceReport> {
         let threads = threads_override
             .unwrap_or(self.host.logical_cores)
             .clamp(1, self.host.logical_cores.max(1));
@@ -972,9 +993,10 @@ impl JxVgpuRuntime {
         )));
 
         let t_load = Instant::now();
-        let model = Arc::new(TransformerModel::from_gguf_file(
-            model_path, max_ctx, mem_mgr, disp, exec,
-        )?);
+        let model = Arc::new(
+            TransformerModel::from_gguf_file(model_path, max_ctx, mem_mgr, disp, exec)?
+                .with_kv_cache_format(kv_cache_format),
+        );
         let load_time_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
         let spec = model
@@ -990,6 +1012,7 @@ impl JxVgpuRuntime {
             model_path: model_path.display().to_string(),
             spec,
             primary_weight_format,
+            kv_cache_format,
             selected_isa,
             threads_used: threads,
             load_time_ms,

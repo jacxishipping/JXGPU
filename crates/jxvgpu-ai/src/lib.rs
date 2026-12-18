@@ -4,12 +4,13 @@ pub mod inference;
 pub mod model_memory;
 pub mod quantized_matmul;
 pub mod silu;
+pub mod speculative;
 pub mod tokenizer;
 pub mod transformer;
 
 pub use attention::{
     apply_rope_inplace_f32, grouped_query_attention_f32, KvCache, KvCacheEvictionPolicy,
-    KvCachePool, RopeTable,
+    KvCacheFormat, KvCachePool, RopeTable,
 };
 pub use gguf::{
     build_synthetic_gguf_v3, GgmlType, GgufBacking, GgufFile, GgufMetadataValue, GgufTensorInfo,

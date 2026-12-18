@@ -7,7 +7,7 @@ use jxvgpu_core::{JxError, JxResult};
 use jxvgpu_kernels::SimdDispatcher;
 use jxvgpu_scheduler::ParallelExecutor;
 
-use crate::attention::{grouped_query_attention_f32, KvCache, RopeTable};
+use crate::attention::{KvCache, KvCacheFormat, RopeTable};
 use crate::gguf::{GgufFile, ValidatedModelSpec};
 use crate::model_memory::{ModelMemoryManager, WeightMemoryGuard};
 use crate::quantized_matmul::{dequantize_row_bytes, QuantizedWeightMatrix, WeightFormat};
@@ -134,6 +134,7 @@ pub struct TransformerModel {
     spec: Option<ValidatedModelSpec>,
     _norm_mem_guard: Option<WeightMemoryGuard>,
     memory_mgr: Arc<ModelMemoryManager>,
+    kv_cache_format: KvCacheFormat,
     dispatcher: SimdDispatcher,
     executor: Arc<ParallelExecutor>,
 }
@@ -341,6 +342,7 @@ impl TransformerModel {
             spec: Some(spec),
             _norm_mem_guard: Some(norm_guard),
             memory_mgr,
+            kv_cache_format: KvCacheFormat::F32,
             dispatcher,
             executor,
         })
@@ -425,6 +427,7 @@ impl TransformerModel {
             spec: None,
             _norm_mem_guard: Some(norm_guard),
             memory_mgr,
+            kv_cache_format: KvCacheFormat::F32,
             dispatcher,
             executor,
         })
@@ -450,13 +453,24 @@ impl TransformerModel {
         &self.memory_mgr
     }
 
+    pub fn kv_cache_format(&self) -> KvCacheFormat {
+        self.kv_cache_format
+    }
+
+    /// Selects the storage format used by subsequent `allocate_kv_cache` calls.
+    pub fn with_kv_cache_format(mut self, format: KvCacheFormat) -> Self {
+        self.kv_cache_format = format;
+        self
+    }
+
     pub fn allocate_kv_cache(&self) -> JxResult<KvCache> {
-        KvCache::allocate(
+        KvCache::allocate_with_format(
             &self.memory_mgr,
             self.config.num_layers,
             self.config.max_seq_len,
             self.config.num_kv_heads,
             self.config.head_dim(),
+            self.kv_cache_format,
         )
     }
 
@@ -627,21 +641,15 @@ impl TransformerModel {
 
             // Append K, V to single-copy DeviceBuffer KV cache and compute causal GQA
             kv_cache.write_layer(layer_idx, start_pos, seq_len, &scratch.k, &scratch.v)?;
-            let total_seq = start_pos + seq_len;
-            kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
-                crate::attention::grouped_query_attention_f32_parallel(
-                    &scratch.q,
-                    k_hist,
-                    v_hist,
-                    &mut scratch.attn_out,
-                    seq_len,
-                    start_pos,
-                    self.config.num_q_heads,
-                    self.config.num_kv_heads,
-                    head_dim,
-                    Some(&self.executor),
-                )
-            })?;
+            kv_cache.grouped_query_attention_f32_parallel(
+                layer_idx,
+                &scratch.q,
+                &mut scratch.attn_out,
+                seq_len,
+                start_pos,
+                self.config.num_q_heads,
+                Some(&self.executor),
+            )?;
 
             // Output projection + residual connection
             layer.wo.linear_forward(
@@ -722,6 +730,245 @@ impl TransformerModel {
         self.lm_head.linear_forward(
             &scratch.final_normed[..h],
             1,
+            logits_out,
+            &self.dispatcher,
+            Some(&self.executor),
+        )?;
+        Ok(())
+    }
+
+    /// Runs a multi-token forward pass and writes per-position logits (`[seq_len, vocab_size]`)
+    /// into `logits_out`. Used by greedy speculative verification, which needs the prediction of
+    /// every position in the batch rather than only the final one.
+    ///
+    /// Mirrors `forward_tokens_into_logits` layer-for-layer, with the final norm and LM head
+    /// applied to all positions as a batched projection.
+    pub fn forward_tokens_all_logits(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv_cache: &mut KvCache,
+        scratch: &mut InferenceScratch,
+        logits_out: &mut [f32],
+    ) -> JxResult<()> {
+        if tokens.is_empty() {
+            return Err(JxError::InvalidArgument(
+                "forward_tokens_all_logits requires at least 1 token".into(),
+            ));
+        }
+        let seq_len = tokens.len();
+        let vocab = self.config.vocab_size;
+        if logits_out.len() != seq_len * vocab {
+            return Err(JxError::InvalidArgument(format!(
+                "logits_out length ({}) != seq_len * vocab_size ({})",
+                logits_out.len(),
+                seq_len * vocab
+            )));
+        }
+        if start_pos + seq_len > self.config.max_seq_len {
+            return Err(JxError::ResourceLimitExceeded(format!(
+                "sequence length {} exceeds model max_seq_len {}",
+                start_pos + seq_len,
+                self.config.max_seq_len
+            )));
+        }
+
+        let h = self.config.hidden_dim;
+        let kv_dim = self.config.kv_dim();
+        let inter = self.config.intermediate_dim;
+        let head_dim = self.config.head_dim();
+        let eps = self.config.rms_norm_eps;
+
+        scratch.prepare(seq_len, h, kv_dim, inter);
+
+        for (s, &tok) in tokens.iter().enumerate() {
+            let idx = tok as usize;
+            if idx >= vocab {
+                return Err(JxError::InvalidArgument(format!(
+                    "token id {idx} exceeds vocab_size {vocab}"
+                )));
+            }
+            self.token_embeddings
+                .dequantize_row_to_f32(idx, &mut scratch.hidden[s * h..(s + 1) * h])?;
+        }
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            for s in 0..seq_len {
+                self.dispatcher.dispatch_rms_norm(
+                    &scratch.hidden[s * h..(s + 1) * h],
+                    &layer.attn_norm,
+                    &mut scratch.normed[s * h..(s + 1) * h],
+                    eps,
+                )?;
+            }
+
+            if seq_len == 1 {
+                QuantizedWeightMatrix::linear_forward_triple_vec(
+                    &layer.wq,
+                    &layer.wk,
+                    &layer.wv,
+                    &scratch.normed,
+                    &mut scratch.q,
+                    &mut scratch.k,
+                    &mut scratch.v,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            } else {
+                layer.wq.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.q,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.wk.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.k,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.wv.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.v,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            }
+            if let Some(bq) = &layer.bq {
+                for s in 0..seq_len {
+                    let row = &mut scratch.q[s * h..(s + 1) * h];
+                    for (dst, &b) in row.iter_mut().zip(bq.iter()) {
+                        *dst += b;
+                    }
+                }
+            }
+            if let Some(bk) = &layer.bk {
+                for s in 0..seq_len {
+                    let row = &mut scratch.k[s * kv_dim..(s + 1) * kv_dim];
+                    for (dst, &b) in row.iter_mut().zip(bk.iter()) {
+                        *dst += b;
+                    }
+                }
+            }
+            if let Some(bv) = &layer.bv {
+                for s in 0..seq_len {
+                    let row = &mut scratch.v[s * kv_dim..(s + 1) * kv_dim];
+                    for (dst, &b) in row.iter_mut().zip(bv.iter()) {
+                        *dst += b;
+                    }
+                }
+            }
+
+            self.rope_table.apply_inplace_f32(
+                &mut scratch.q,
+                seq_len,
+                self.config.num_q_heads,
+                head_dim,
+                start_pos,
+            )?;
+            self.rope_table.apply_inplace_f32(
+                &mut scratch.k,
+                seq_len,
+                self.config.num_kv_heads,
+                head_dim,
+                start_pos,
+            )?;
+
+            kv_cache.write_layer(layer_idx, start_pos, seq_len, &scratch.k, &scratch.v)?;
+            let total_seq = start_pos + seq_len;
+            kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
+                crate::attention::grouped_query_attention_f32_parallel(
+                    &scratch.q,
+                    k_hist,
+                    v_hist,
+                    &mut scratch.attn_out,
+                    seq_len,
+                    start_pos,
+                    self.config.num_q_heads,
+                    self.config.num_kv_heads,
+                    head_dim,
+                    Some(&self.executor),
+                )
+            })?;
+
+            layer.wo.linear_forward(
+                &scratch.attn_out,
+                seq_len,
+                &mut scratch.proj_out,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            for i in 0..(seq_len * h) {
+                scratch.hidden[i] += scratch.proj_out[i];
+            }
+
+            for s in 0..seq_len {
+                self.dispatcher.dispatch_rms_norm(
+                    &scratch.hidden[s * h..(s + 1) * h],
+                    &layer.ffn_norm,
+                    &mut scratch.normed[s * h..(s + 1) * h],
+                    eps,
+                )?;
+            }
+
+            if seq_len == 1 {
+                QuantizedWeightMatrix::linear_forward_swiglu_vec(
+                    &layer.w_gate,
+                    &layer.w_up,
+                    &scratch.normed,
+                    &mut scratch.gate_buf,
+                    &mut scratch.up_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+            } else {
+                layer.w_gate.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.gate_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+                layer.w_up.linear_forward(
+                    &scratch.normed,
+                    seq_len,
+                    &mut scratch.up_buf,
+                    &self.dispatcher,
+                    Some(&self.executor),
+                )?;
+
+                crate::silu::silu_mul_inplace(
+                    &mut scratch.gate_buf[..seq_len * inter],
+                    &scratch.up_buf[..seq_len * inter],
+                );
+            }
+
+            layer.w_down.linear_forward(
+                &scratch.gate_buf,
+                seq_len,
+                &mut scratch.proj_out,
+                &self.dispatcher,
+                Some(&self.executor),
+            )?;
+            for i in 0..(seq_len * h) {
+                scratch.hidden[i] += scratch.proj_out[i];
+            }
+        }
+
+        for s in 0..seq_len {
+            self.dispatcher.dispatch_rms_norm(
+                &scratch.hidden[s * h..(s + 1) * h],
+                &self.final_norm,
+                &mut scratch.final_normed[s * h..(s + 1) * h],
+                eps,
+            )?;
+        }
+        self.lm_head.linear_forward(
+            &scratch.final_normed[..seq_len * h],
+            seq_len,
             logits_out,
             &self.dispatcher,
             Some(&self.executor),
@@ -881,20 +1128,14 @@ impl TransformerModel {
                 )?;
 
                 kv_cache.write_layer(layer_idx, pos, 1, k_b, v_b)?;
-                let total_seq = pos + 1;
-                kv_cache.with_layer_kv(layer_idx, total_seq, |k_hist, v_hist| {
-                    grouped_query_attention_f32(
-                        q_b,
-                        k_hist,
-                        v_hist,
-                        attn_b,
-                        1,
-                        pos,
-                        self.config.num_q_heads,
-                        self.config.num_kv_heads,
-                        head_dim,
-                    )
-                })?;
+                kv_cache.grouped_query_attention_f32(
+                    layer_idx,
+                    q_b,
+                    attn_b,
+                    1,
+                    pos,
+                    self.config.num_q_heads,
+                )?;
             }
 
             // Batched output projection + residual add
