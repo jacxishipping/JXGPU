@@ -516,9 +516,8 @@ pub fn grouped_query_attention_f32_parallel(
             let kvh = qh / gqa_group;
             let valid_kv_len = start_pos + sq + 1;
             let q_vec = &q_ref[task * head_dim..(task + 1) * head_dim];
-            let out_vec = unsafe {
-                std::slice::from_raw_parts_mut(po.get().add(task * head_dim), head_dim)
-            };
+            let out_vec =
+                unsafe { std::slice::from_raw_parts_mut(po.get().add(task * head_dim), head_dim) };
             attention_head(
                 q_vec,
                 k_ref,
@@ -666,7 +665,6 @@ impl KvCachePool {
         self.cached.len()
     }
 }
-
 
 /// Computes attention for one query head over the cached keys/values.
 ///
@@ -816,21 +814,21 @@ mod x86_attn {
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn exp_ps(x: __m256) -> __m256 {
-        let x = _mm256_min_ps(x, _mm256_set1_ps(88.376_262_664_794));
-        let x = _mm256_max_ps(x, _mm256_set1_ps(-88.376_262_664_794));
+        let x = _mm256_min_ps(x, _mm256_set1_ps(88.37626));
+        let x = _mm256_max_ps(x, _mm256_set1_ps(-88.37626));
         let fx = _mm256_floor_ps(_mm256_fmadd_ps(
             x,
-            _mm256_set1_ps(1.442_695_040_888_963_4),
+            _mm256_set1_ps(std::f32::consts::LOG2_E),
             _mm256_set1_ps(0.5),
         ));
-        let mut t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.693_359_375), x);
-        t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-2.121_944_4e-4), t);
-        let mut y = _mm256_set1_ps(1.987_569_2e-4);
-        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(1.398_199_9e-3));
-        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(8.333_452e-3));
-        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(4.166_579_6e-2));
-        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(1.666_665_4e-1));
-        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(5.000_000_1e-1));
+        let mut t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.6933594), x);
+        t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-0.00021219444), t);
+        let mut y = _mm256_set1_ps(0.00019875693);
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.0013981999));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.008333452));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.041665796));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.16666654));
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.5));
         y = _mm256_fmadd_ps(y, _mm256_mul_ps(t, t), t);
         y = _mm256_add_ps(y, _mm256_set1_ps(1.0));
         let e = _mm256_max_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(-127));
@@ -849,6 +847,7 @@ mod x86_attn {
     /// Requires AVX2 + FMA on the calling CPU. `q` must hold `head_dim` floats, `scores` at least
     /// `valid_kv_len`, `out` at least `head_dim`, and both caches must cover
     /// `(valid_kv_len - 1) * num_kv_heads + kvh + 1` rows of `head_dim` floats.
+    #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn head_attention_avx2(
         q: *const f32,
@@ -893,10 +892,7 @@ mod x86_attn {
                 a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), _mm256_loadu_ps(k.add(i)), a0);
                 i += 8;
             }
-            let mut dot = reduce_add(_mm256_add_ps(
-                _mm256_add_ps(a0, a1),
-                _mm256_add_ps(a2, a3),
-            ));
+            let mut dot = reduce_add(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
             while i < head_dim {
                 dot += *q.add(i) * *k.add(i);
                 i += 1;

@@ -24,10 +24,10 @@ pub use model_memory::{
     ModelMemoryBreakdown, ModelMemoryManager, TrackedActivationBuffer, TrackedKvBuffer,
     WeightMemoryGuard,
 };
-pub use silu::silu_mul_inplace;
 pub use quantized_matmul::{
     BlockQ4_0, BlockQ8_0, QuantizedWeightMatrix, WeightFormat, QK4_0, QK8_0, QK_K,
 };
+pub use silu::silu_mul_inplace;
 pub use tokenizer::{ChatMessage, ChatTemplateFormat, GgufTokenizer, TokenizerKind};
 pub use transformer::{
     InferenceScratch, TransformerConfig, TransformerLayerWeights, TransformerModel,

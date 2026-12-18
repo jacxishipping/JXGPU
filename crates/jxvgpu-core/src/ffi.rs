@@ -3536,12 +3536,12 @@ impl CppKernelBridge {
             18,
             "matmul_q4_0_q8_0_avx512_vnni_packed",
         )?;
-        let expected_qx = seq_len
-            .checked_mul(bpr)
-            .ok_or_else(|| JxError::InvalidArgument("matmul vnni packed: qx size overflow".into()))?;
-        let expected_out = seq_len
-            .checked_mul(out_rows)
-            .ok_or_else(|| JxError::InvalidArgument("matmul vnni packed: out size overflow".into()))?;
+        let expected_qx = seq_len.checked_mul(bpr).ok_or_else(|| {
+            JxError::InvalidArgument("matmul vnni packed: qx size overflow".into())
+        })?;
+        let expected_out = seq_len.checked_mul(out_rows).ok_or_else(|| {
+            JxError::InvalidArgument("matmul vnni packed: out size overflow".into())
+        })?;
         if qx.len() != expected_qx || out.len() != expected_out {
             return Err(JxError::InvalidArgument(format!(
                 "matmul vnni packed: slice length mismatch (qx={}/{expected_qx}, out={}/{expected_out})",

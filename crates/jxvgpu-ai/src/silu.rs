@@ -8,7 +8,8 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
     debug_assert_eq!(gate.len(), up.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
             // SAFETY: AVX2 + FMA were detected at runtime and the slice lengths match.
             unsafe { silu_mul_avx2(gate, up) };
             return;
@@ -24,21 +25,21 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn exp_ps(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
-    let x = _mm256_min_ps(x, _mm256_set1_ps(88.376_262_664_794));
-    let x = _mm256_max_ps(x, _mm256_set1_ps(-88.376_262_664_794));
+    let x = _mm256_min_ps(x, _mm256_set1_ps(88.37626));
+    let x = _mm256_max_ps(x, _mm256_set1_ps(-88.37626));
     let fx = _mm256_floor_ps(_mm256_fmadd_ps(
         x,
-        _mm256_set1_ps(1.442_695_040_888_963_4),
+        _mm256_set1_ps(std::f32::consts::LOG2_E),
         _mm256_set1_ps(0.5),
     ));
-    let mut t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.693_359_375), x);
-    t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-2.121_944_4e-4), t);
-    let mut y = _mm256_set1_ps(1.987_569_2e-4);
-    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(1.398_199_9e-3));
-    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(8.333_452e-3));
-    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(4.166_579_6e-2));
-    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(1.666_665_4e-1));
-    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(5.000_000_1e-1));
+    let mut t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.6933594), x);
+    t = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-0.00021219444), t);
+    let mut y = _mm256_set1_ps(0.00019875693);
+    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.0013981999));
+    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.008333452));
+    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.041665796));
+    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.16666654));
+    y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(0.5));
     y = _mm256_fmadd_ps(y, _mm256_mul_ps(t, t), t);
     y = _mm256_add_ps(y, _mm256_set1_ps(1.0));
     let e = _mm256_max_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(-127));
@@ -70,7 +71,6 @@ unsafe fn silu_mul_avx2(gate: &mut [f32], up: &[f32]) {
         i += 1;
     }
 }
-
 
 #[cfg(test)]
 mod tests {

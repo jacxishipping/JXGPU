@@ -600,10 +600,24 @@ impl QuantizedWeightMatrix {
                         let out_chunk = unsafe {
                             std::slice::from_raw_parts_mut(pout.get().add(o_start), rows)
                         };
-                        matvec_weight_chunk_q8_0(fmt, w_chunk, qx_ref, out_chunk, &disp, vnni_packed)
+                        matvec_weight_chunk_q8_0(
+                            fmt,
+                            w_chunk,
+                            qx_ref,
+                            out_chunk,
+                            &disp,
+                            vnni_packed,
+                        )
                     });
                 } else {
-                    return matvec_weight_chunk_q8_0(fmt, all_bytes, qx_slice, out, dispatcher, vnni_packed);
+                    return matvec_weight_chunk_q8_0(
+                        fmt,
+                        all_bytes,
+                        qx_slice,
+                        out,
+                        dispatcher,
+                        vnni_packed,
+                    );
                 }
             } else if let (true, Some(exec)) = (use_parallel, executor) {
                 let chunk = row_chunk(out_f, exec.num_workers(), vnni_packed);
@@ -647,7 +661,15 @@ impl QuantizedWeightMatrix {
                 });
             } else {
                 return matmul_weight_chunk_q8_0(
-                    fmt, all_bytes, qx_slice, out, seq_len, out_f, in_f, dispatcher, vnni_packed,
+                    fmt,
+                    all_bytes,
+                    qx_slice,
+                    out,
+                    seq_len,
+                    out_f,
+                    in_f,
+                    dispatcher,
+                    vnni_packed,
                 );
             }
         }
@@ -931,9 +953,30 @@ impl QuantizedWeightMatrix {
                 Ok(())
             })
         } else {
-            matvec_weight_chunk_q8_0(wq.format, wq.bytes.as_bytes(), qx_slice, out_q, dispatcher, wq.vnni_packed)?;
-            matvec_weight_chunk_q8_0(wk.format, wk.bytes.as_bytes(), qx_slice, out_k, dispatcher, wk.vnni_packed)?;
-            matvec_weight_chunk_q8_0(wv.format, wv.bytes.as_bytes(), qx_slice, out_v, dispatcher, wv.vnni_packed)
+            matvec_weight_chunk_q8_0(
+                wq.format,
+                wq.bytes.as_bytes(),
+                qx_slice,
+                out_q,
+                dispatcher,
+                wq.vnni_packed,
+            )?;
+            matvec_weight_chunk_q8_0(
+                wk.format,
+                wk.bytes.as_bytes(),
+                qx_slice,
+                out_k,
+                dispatcher,
+                wk.vnni_packed,
+            )?;
+            matvec_weight_chunk_q8_0(
+                wv.format,
+                wv.bytes.as_bytes(),
+                qx_slice,
+                out_v,
+                dispatcher,
+                wv.vnni_packed,
+            )
         }
     }
 
@@ -1284,7 +1327,10 @@ fn dequantize_row_vnni_packed_q4(
         .expect("lane order is a permutation");
     for b in 0..blocks_per_row {
         let blk = &raw[(rg * blocks_per_row + b) * 288..(rg * blocks_per_row + b + 1) * 288];
-        let d = f16_to_f32(u16::from_le_bytes([blk[256 + lane * 2], blk[256 + lane * 2 + 1]]));
+        let d = f16_to_f32(u16::from_le_bytes([
+            blk[256 + lane * 2],
+            blk[256 + lane * 2 + 1],
+        ]));
         for c in 0..8usize {
             let chunk = &blk[c * 32..(c + 1) * 32];
             let p0 = chunk[r * 2];
@@ -1906,17 +1952,27 @@ mod tests {
             assert_eq!(a, b, "row {r} dequantization mismatch");
         }
 
-        let executor = ParallelExecutor::new(
-            jxvgpu_scheduler::SchedulerConfig::for_workers(2, jxvgpu_scheduler::SchedulingPolicy::Balanced),
-        );
+        let executor = ParallelExecutor::new(jxvgpu_scheduler::SchedulerConfig::for_workers(
+            2,
+            jxvgpu_scheduler::SchedulingPolicy::Balanced,
+        ));
         // Decode (seq_len == 1) path.
-        let x: Vec<f32> = (0..in_f).map(|i| ((i * 13 % 97) as f32 - 48.0) * 0.01).collect();
+        let x: Vec<f32> = (0..in_f)
+            .map(|i| ((i * 13 % 97) as f32 - 48.0) * 0.01)
+            .collect();
         let mut out_plain = vec![0.0f32; out_f];
         let mut out_packed = vec![0.0f32; out_f];
-        plain.linear_forward(&x, 1, &mut out_plain, &disp, Some(&executor)).expect("plain fwd");
-        packed.linear_forward(&x, 1, &mut out_packed, &disp, Some(&executor)).expect("packed fwd");
+        plain
+            .linear_forward(&x, 1, &mut out_plain, &disp, Some(&executor))
+            .expect("plain fwd");
+        packed
+            .linear_forward(&x, 1, &mut out_packed, &disp, Some(&executor))
+            .expect("packed fwd");
         for (p, q) in out_plain.iter().zip(&out_packed) {
-            assert!((p - q).abs() < 5e-3, "decode mismatch: plain={p} packed={q}");
+            assert!(
+                (p - q).abs() < 5e-3,
+                "decode mismatch: plain={p} packed={q}"
+            );
         }
 
         // Batched prefill path (seq_len == 5 exercises the BS=4 + BS=1 fallback split).
@@ -1926,8 +1982,12 @@ mod tests {
             .collect();
         let mut ob_plain = vec![0.0f32; seq * out_f];
         let mut ob_packed = vec![0.0f32; seq * out_f];
-        plain.linear_forward(&xb, seq, &mut ob_plain, &disp, Some(&executor)).expect("plain batch");
-        packed.linear_forward(&xb, seq, &mut ob_packed, &disp, Some(&executor)).expect("packed batch");
+        plain
+            .linear_forward(&xb, seq, &mut ob_plain, &disp, Some(&executor))
+            .expect("plain batch");
+        packed
+            .linear_forward(&xb, seq, &mut ob_packed, &disp, Some(&executor))
+            .expect("packed batch");
         for (p, q) in ob_plain.iter().zip(&ob_packed) {
             assert!((p - q).abs() < 5e-2, "batch mismatch: plain={p} packed={q}");
         }

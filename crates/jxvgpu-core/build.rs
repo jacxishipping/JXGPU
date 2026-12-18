@@ -47,10 +47,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", cpp_scalar_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx2_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx512_src.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_avx512_vnni_src.display()
-    );
+    println!("cargo:rerun-if-changed={}", cpp_avx512_vnni_src.display());
     println!("cargo:rerun-if-changed={}", cpp_neon_src.display());
 
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
