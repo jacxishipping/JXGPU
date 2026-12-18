@@ -46,12 +46,12 @@ constexpr size_t kQ4KMetaOffset = 2048;
 constexpr size_t kQ6KSuperBytes = 3360;
 constexpr size_t kQ6KGroupBytes = 416;
 constexpr size_t kQ6KDOffset = 3328;
-constexpr size_t kQ5KSuperBytes = 3392;
+constexpr size_t kQ5KSuperBytes = 2880;
 constexpr size_t kQ5KQhOffset = 2048;
-constexpr size_t kQ5KDOffset = 3072;
-constexpr size_t kQ5KDminOffset = 3104;
-constexpr size_t kQ5KScaleOffset = 3136;
-constexpr size_t kQ5KMinOffset = 3264;
+constexpr size_t kQ5KDOffset = 2560;
+constexpr size_t kQ5KDminOffset = 2592;
+constexpr size_t kQ5KScaleOffset = 2624;
+constexpr size_t kQ5KMinOffset = 2752;
 
 // Reverses the Q4_0-style nibble shuffle: 32 bytes (16 rows x 2 packed-nibble bytes, 4 weights
 // per row) -> 64 bytes (16 dwords, one row per dword, weights 0..15 in order).
@@ -797,23 +797,18 @@ inline void gemm_q6_k_impl(
 
 // ---------------------------------------------------------------------------------------------
 // Q5_K: 256-weight super-blocks, 8 sub-blocks of 32 weights (scale + min per sub-block).
-// Packed super-block (2880 B): 2048 B nibble chunks (same as Q4_K), then 512 B high-bit masks
-// (8 sub-blocks x 16 lane-ordered 32-bit masks: bit l = high bit of weight l in that sub-block),
+// Packed super-block (2880 B): 2048 B nibble chunks (same as Q4_K), then 512 B raw high-bit masks
+// (8 chunks x 16 lane-ordered 4-byte words: the raw qh bytes for weights 4c..4c+3),
 // then 16 f16 d, 16 f16 dmin, 8x16 u8 scales, 8x16 u8 mins.
 // ---------------------------------------------------------------------------------------------
 
-inline __m512i q5k_high_byte_mask(const uint8_t* mask16) noexcept {
-    const __m512i m = _mm512_cvtepu8_epi32(
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(mask16)));
-    // Spread each 4-bit lane mask into 4 bytes of 0x00/0x10 (bit4 of each byte).
-    return _mm512_and_si512(
-        _mm512_mullo_epi32(m, _mm512_set1_epi32(0x02040810)),
-        _mm512_set1_epi32(0x10101010));
-}
-
-inline __m512i q5k_weight_chunk(const uint8_t* chunks, const uint8_t* masks, int c) noexcept {
-    return _mm512_or_si512(
-        unpack_q4_chunk(chunks + c * 32), q5k_high_byte_mask(masks + c * 16));
+inline __m512i q5k_weight_chunk(
+    const uint8_t* chunks, const __m512i* qh4, int c, size_t sub
+) noexcept {
+    const __m512i q4 = unpack_q4_chunk(chunks + c * 32);
+    const __mmask64 hi = _mm512_test_epi8_mask(
+        qh4[c], _mm512_set1_epi8(static_cast<char>(1u << sub)));
+    return _mm512_mask_add_epi8(q4, hi, q4, _mm512_set1_epi8(16));
 }
 
 inline __m512 q5k_byte16_f32(const uint8_t* p) noexcept {
@@ -845,9 +840,12 @@ inline void gemv_q5_k_impl(
             }
             const __m512 dvec = f16x16_to_f32(blk + kQ5KDOffset);
             const __m512 dminvec = f16x16_to_f32(blk + kQ5KDminOffset);
+            __m512i qh4[8];
+            for (int c = 0; c < 8; ++c) {
+                qh4[c] = _mm512_loadu_si512(reinterpret_cast<const void*>(
+                    blk + kQ5KQhOffset + c * 64));
+            }
             for (size_t s = 0; s < 8; s += 2) {
-                const uint8_t* masks0 = blk + kQ5KQhOffset + s * 128;
-                const uint8_t* masks1 = masks0 + 128;
                 const uint8_t* chunks0 = blk + s * 256;
                 const uint8_t* chunks1 = chunks0 + 256;
                 const jxvgpu_act_q8_0_block_t* a0 = &qx[sb * 8 + s];
@@ -858,15 +856,15 @@ inline void gemv_q5_k_impl(
                 __m512i d11 = zero;
                 for (int c = 0; c < 4; ++c) {
                     d00 = _mm512_dpbusd_epi32(
-                        d00, q5k_weight_chunk(chunks0, masks0, c), act_chunk(a0, c));
+                        d00, q5k_weight_chunk(chunks0, qh4, c, s), act_chunk(a0, c));
                     d10 = _mm512_dpbusd_epi32(
-                        d10, q5k_weight_chunk(chunks1, masks1, c), act_chunk(a1, c));
+                        d10, q5k_weight_chunk(chunks1, qh4, c, s + 1), act_chunk(a1, c));
                 }
                 for (int c = 4; c < 8; ++c) {
                     d01 = _mm512_dpbusd_epi32(
-                        d01, q5k_weight_chunk(chunks0, masks0, c), act_chunk(a0, c));
+                        d01, q5k_weight_chunk(chunks0, qh4, c, s), act_chunk(a0, c));
                     d11 = _mm512_dpbusd_epi32(
-                        d11, q5k_weight_chunk(chunks1, masks1, c), act_chunk(a1, c));
+                        d11, q5k_weight_chunk(chunks1, qh4, c, s + 1), act_chunk(a1, c));
                 }
                 const __m512 sc0 = q5k_byte16_f32(blk + kQ5KScaleOffset + s * 16);
                 const __m512 mn0 = q5k_byte16_f32(blk + kQ5KMinOffset + s * 16);
@@ -912,13 +910,17 @@ inline void gemm_q5_k_impl(
             const uint8_t* blk = grp + sb * kQ5KSuperBytes;
             const __m512 dvec = f16x16_to_f32(blk + kQ5KDOffset);
             const __m512 dminvec = f16x16_to_f32(blk + kQ5KDminOffset);
+            __m512i qh4[8];
+            for (int c = 0; c < 8; ++c) {
+                qh4[c] = _mm512_loadu_si512(reinterpret_cast<const void*>(
+                    blk + kQ5KQhOffset + c * 64));
+            }
             for (size_t s = 0; s < 8; ++s) {
-                const uint8_t* masks = blk + kQ5KQhOffset + s * 128;
                 const uint8_t* chunks = blk + s * 256;
                 __m512i idot[BS];
                 for (size_t j = 0; j < BS; ++j) idot[j] = zero;
                 for (int c = 0; c < 8; ++c) {
-                    const __m512i w = q5k_weight_chunk(chunks, masks, c);
+                    const __m512i w = q5k_weight_chunk(chunks, qh4, c, s);
                     for (size_t j = 0; j < BS; ++j) {
                         idot[j] = _mm512_dpbusd_epi32(
                             idot[j], w, act_chunk(&qx[j * act_per_row + sb * 8 + s], c));
@@ -1726,16 +1728,10 @@ jxvgpu_status_t jxvgpu_repack_vnni_q5_k(
                     out[kQ5KMinOffset + j * 16 + lane] = d_min;
                 }
             }
-            for (int sub = 0; sub < 8; ++sub) {
-                for (int c = 0; c < 8; ++c) {
-                    for (int lane = 0; lane < 16; ++lane) {
-                        const uint8_t* qh = rows[kLaneRow[lane]] + sb * 176 + 16;
-                        uint8_t nib = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            nib |= static_cast<uint8_t>(((qh[c * 4 + k] >> sub) & 1u) << k);
-                        }
-                        out[kQ5KQhOffset + sub * 128 + c * 16 + lane] = nib;
-                    }
+            for (int c = 0; c < 8; ++c) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    const uint8_t* qh = rows[kLaneRow[lane]] + sb * 176 + 16;
+                    std::memcpy(out + kQ5KQhOffset + c * 64 + lane * 4, qh + c * 4, 4);
                 }
             }
             for (int sub = 0; sub < 8; ++sub) {

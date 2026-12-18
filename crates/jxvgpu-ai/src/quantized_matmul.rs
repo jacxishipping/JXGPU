@@ -459,6 +459,8 @@ impl QuantizedWeightMatrix {
     /// - `Q8_0` (544 B per 32-weight block): 8x64 B sign-flipped byte chunks + scales.
     /// - `Q4_K` (2368 B per 256-weight super-block): 8x8x32 B nibble chunks + 16 f16 d/dmin
     ///   + 8x16 u8 scales + 8x16 u8 mins.
+    /// - `Q5_K` (2880 B per 256-weight super-block): 8x8x32 B nibble chunks + 8x64 B raw high-bit
+    ///   chunks + 16 f16 d/dmin + 8x16 u8 scales + 8x16 u8 mins.
     pub fn into_vnni_packed(mut self) -> Self {
         if self.vnni_packed || !self.out_features.is_multiple_of(16) {
             return self;
@@ -537,7 +539,7 @@ impl QuantizedWeightMatrix {
             }
             WeightFormat::Q5K => {
                 let sbpr = in_f / 256;
-                let mut out = vec![0u8; groups * sbpr * 3392];
+                let mut out = vec![0u8; groups * sbpr * 2880];
                 parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
                     if jxvgpu_core::ffi::CppKernelBridge::repack_vnni_q5_k(
                         src, part, row_bytes, sbpr, lo, hi,
@@ -1196,12 +1198,12 @@ impl QuantizedWeightMatrix {
 }
 
 /// Byte stride between consecutive rows of a packed matrix. Q4_0/Q5_0/Q8_0 keep the unpacked byte
-/// count; Q4_K grows by 64 bytes per 16-row group (2368 vs 2304 per super-block group).
+/// count; Q4_K and Q5_K grow by 64 bytes per 16-row group (2368 vs 2304 and 2880 vs 2816).
 #[inline]
 fn packed_row_stride(fmt: WeightFormat, row_bytes: usize) -> usize {
     match fmt {
         WeightFormat::Q4K if row_bytes.is_multiple_of(144) => (row_bytes / 144) * 148,
-        WeightFormat::Q5K if row_bytes.is_multiple_of(176) => (row_bytes / 176) * 212,
+        WeightFormat::Q5K if row_bytes.is_multiple_of(176) => (row_bytes / 176) * 180,
         _ => row_bytes,
     }
 }
@@ -1728,33 +1730,28 @@ fn repack_q5_k_range(
 ) {
     for rg in rg_lo..rg_hi {
         let row_base = rg * 16 * row_bytes;
-        let group_dst = (rg - rg_lo) * superblocks_per_row * 3392;
+        let group_dst = (rg - rg_lo) * superblocks_per_row * 2880;
         for sb in 0..superblocks_per_row {
             let sb_off = sb * 176;
-            let out = &mut dst[group_dst + sb * 3392..group_dst + (sb + 1) * 3392];
+            let out = &mut dst[group_dst + sb * 2880..group_dst + (sb + 1) * 2880];
             for lane in 0..16usize {
                 let r = PACKED_LANE_ROW[lane];
                 let rp = &src[row_base + r * row_bytes + sb_off..][..176];
-                out[3072 + lane * 2..3072 + lane * 2 + 2].copy_from_slice(&rp[0..2]);
-                out[3104 + lane * 2..3104 + lane * 2 + 2].copy_from_slice(&rp[2..4]);
+                out[2560 + lane * 2..2560 + lane * 2 + 2].copy_from_slice(&rp[0..2]);
+                out[2592 + lane * 2..2592 + lane * 2 + 2].copy_from_slice(&rp[2..4]);
                 let scales = &rp[4..16];
                 for j in 0..8usize {
                     let (sc, mn) = q4_k_scale_min(j, scales);
-                    out[3136 + j * 16 + lane] = sc;
-                    out[3264 + j * 16 + lane] = mn;
+                    out[2624 + j * 16 + lane] = sc;
+                    out[2752 + j * 16 + lane] = mn;
                 }
             }
-            for sub in 0..8usize {
-                for c in 0..8usize {
-                    for lane in 0..16usize {
-                        let r = PACKED_LANE_ROW[lane];
-                        let qh = &src[row_base + r * row_bytes + sb_off + 16..][..32];
-                        let mut nib = 0u8;
-                        for k in 0..4usize {
-                            nib |= ((qh[c * 4 + k] >> sub) & 1) << k;
-                        }
-                        out[2048 + sub * 128 + c * 16 + lane] = nib;
-                    }
+            for c in 0..8usize {
+                for lane in 0..16usize {
+                    let r = PACKED_LANE_ROW[lane];
+                    let qh = &src[row_base + r * row_bytes + sb_off + 16..][..32];
+                    out[2048 + c * 64 + lane * 4..2048 + c * 64 + lane * 4 + 4]
+                        .copy_from_slice(&qh[c * 4..c * 4 + 4]);
                 }
             }
             for sub in 0..8usize {
@@ -1885,27 +1882,24 @@ fn dequantize_row_vnni_packed(
         WeightFormat::Q5K => {
             let sbpr = in_features / 256;
             for sb in 0..sbpr {
-                let blk = &raw[(rg * sbpr + sb) * 3392..(rg * sbpr + sb + 1) * 3392];
+                let blk = &raw[(rg * sbpr + sb) * 2880..(rg * sbpr + sb + 1) * 2880];
                 let d = f16_to_f32(u16::from_le_bytes([
-                    blk[3072 + lane * 2],
-                    blk[3072 + lane * 2 + 1],
+                    blk[2560 + lane * 2],
+                    blk[2560 + lane * 2 + 1],
                 ]));
                 let dmin = f16_to_f32(u16::from_le_bytes([
-                    blk[3104 + lane * 2],
-                    blk[3104 + lane * 2 + 1],
+                    blk[2592 + lane * 2],
+                    blk[2592 + lane * 2 + 1],
                 ]));
                 for sub in 0..8usize {
-                    let sc = blk[3136 + sub * 16 + lane] as f32;
-                    let mn = blk[3264 + sub * 16 + lane] as f32;
+                    let sc = blk[2624 + sub * 16 + lane] as f32;
+                    let mn = blk[2752 + sub * 16 + lane] as f32;
                     for c in 0..8usize {
-                        let nib = blk[2048 + sub * 128 + c * 16 + lane];
                         let p0 = blk[sub * 256 + c * 32 + r * 2];
                         let p1 = blk[sub * 256 + c * 32 + r * 2 + 1];
-                        for (k, low) in [p0 & 0x0F, p0 >> 4, p1 & 0x0F, p1 >> 4]
-                            .iter()
-                            .enumerate()
+                        for (k, low) in [p0 & 0x0F, p0 >> 4, p1 & 0x0F, p1 >> 4].iter().enumerate()
                         {
-                            let high = ((nib >> k) & 1) as u32;
+                            let high = ((blk[2048 + c * 64 + lane * 4 + k] >> sub) & 1) as u32;
                             let q = (*low as u32) | (high << 4);
                             dst[sb * 256 + sub * 32 + c * 4 + k] = d * sc * q as f32 - dmin * mn;
                         }
@@ -2640,7 +2634,7 @@ mod tests {
             if fmt == WeightFormat::Q4K {
                 assert_eq!(packed.storage_bytes(), (out_f / 16) * (in_f / 256) * 2368);
             } else if fmt == WeightFormat::Q5K {
-                assert_eq!(packed.storage_bytes(), (out_f / 16) * (in_f / 256) * 3392);
+                assert_eq!(packed.storage_bytes(), (out_f / 16) * (in_f / 256) * 2880);
             } else {
                 assert_eq!(packed.storage_bytes(), plain.storage_bytes());
             }
