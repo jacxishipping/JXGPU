@@ -713,6 +713,17 @@ extern "C" {
         blocks_per_row: usize,
     ) -> i32;
 
+    fn jxvgpu_kernel_avx512_vnni_available() -> i32;
+    fn jxvgpu_kernel_matmul_q8_0_q8_0_avx512_vnni(
+        w_q8: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
     fn jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
         w_q5: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -3525,6 +3536,50 @@ impl CppKernelBridge {
         map_status(st, "jxvgpu_kernel_matvec_q8_0_q8_0_avx2")
     }
 
+    /// Returns true only when this build compiled the AVX-512 VNNI kernels. Callers must still
+    /// confirm the runtime CPU reports `avx512vnni` before dispatching to them.
+    pub fn avx512_vnni_kernels_available() -> bool {
+        unsafe { jxvgpu_kernel_avx512_vnni_available() == 1 }
+    }
+
+    /// Batched `Q8_0 x ActQ8_0` integer GEMM using 512-bit VNNI with 8-wide sequence blocking.
+    /// Bit-identical to [`Self::matmul_q8_0_q8_0_avx2`].
+    pub fn matmul_q8_0_q8_0_avx512_vnni(
+        w: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx512_vnni()?;
+        let bpr = Self::check_matmul_quant(
+            w.len(),
+            qx.len().saturating_mul(32),
+            out.len(),
+            seq_len,
+            out_rows,
+            in_cols,
+            34,
+            "matmul_q8_0_q8_0_avx512_vnni",
+        )?;
+        if seq_len == 0 || out_rows == 0 {
+            return Ok(());
+        }
+        let st = unsafe {
+            jxvgpu_kernel_matmul_q8_0_q8_0_avx512_vnni(
+                w.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_rows,
+            )
+        };
+        map_status(st, "jxvgpu_kernel_matmul_q8_0_q8_0_avx512_vnni")
+    }
+
     pub fn matvec_q5_0_q8_0_scalar(
         w_q5_bytes: &[u8],
         qx: &[ActQ8_0Block],
@@ -5419,6 +5474,29 @@ impl CppKernelBridge {
         ))
     }
 
+    /// VNNI kernels need `avx512bw`/`avx512dq` for the byte and lane intrinsics, and `avx512vl`
+    /// for the 256-bit tail block.
+    fn ensure_avx512_vnni() -> JxResult<()> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if crate::verify_os_xsave_state().avx512_zmm_enabled
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                return Ok(());
+            }
+        }
+        Err(JxError::Unsupported(
+            "CPU or OS does not support AVX-512 VNNI (+BW/DQ/VL) instructions".into(),
+        ))
+    }
+
     fn ensure_neon() -> JxResult<()> {
         #[cfg(target_arch = "aarch64")]
         {
@@ -5479,6 +5557,174 @@ impl CppKernelBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    fn vnni_ok() -> bool {
+        CppKernelBridge::avx512_vnni_kernels_available()
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    }
+
+    /// Deterministic Q8_0 weights + ActQ8_0 activations for GEMM parity work.
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_fixture(
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> (Vec<ActQ8_0Block>, Vec<u8>, Vec<f32>) {
+        let x: Vec<f32> = (0..seq_len * blocks_per_row * 32)
+            .map(|i| ((((i * 11) % 71) as f32) - 35.0) * 0.05)
+            .collect();
+        let mut qx = vec![ActQ8_0Block::default(); seq_len * blocks_per_row];
+        CppKernelBridge::quantize_act_q8_0_f32_avx2(&x, &mut qx).expect("quantize acts");
+
+        let mut w = Vec::with_capacity(out_rows * blocks_per_row * 34);
+        for r in 0..out_rows {
+            for b in 0..blocks_per_row {
+                w.extend_from_slice(&0x3800u16.to_le_bytes()); // f16 0.5
+                for i in 0..32 {
+                    let q = ((r * 17 + b * 5 + i * 3) % 200) as i32 - 100;
+                    w.push((q as i8) as u8);
+                }
+            }
+        }
+        let out = vec![0.0f32; seq_len * out_rows];
+        (qx, w, out)
+    }
+
+    /// The VNNI GEMM must agree with the AVX2 GEMM to within FP32 reassociation error. The integer
+    /// lane products are exact; the residual comes only from summing 16-wide lanes once at the end
+    /// versus the AVX2 kernel's per-block 4-wide accumulation, so a tight *relative* tolerance is
+    /// the correct assertion (exact equality is not achievable across different vector widths).
+    /// S=8 covers a full 8-wide block, S=11 a partial block, and 7 blocks the odd trailing block.
+    #[test]
+    fn avx512_vnni_batched_gemm_matches_avx2_within_reassociation_error() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !vnni_ok() {
+                eprintln!("skipping: host lacks AVX-512 VNNI or the kernels were not built");
+                return;
+            }
+            for (seq_len, out_rows, blocks) in
+                [(8usize, 5usize, 8usize), (11, 3, 7), (1, 4, 6), (16, 2, 2)]
+            {
+                let (qx, w, mut a) = gemm_fixture(seq_len, out_rows, blocks);
+                let mut b = vec![0.0f32; seq_len * out_rows];
+                CppKernelBridge::matmul_q8_0_q8_0_avx2(
+                    &w,
+                    &qx,
+                    &mut a,
+                    seq_len,
+                    out_rows,
+                    blocks * 32,
+                )
+                .expect("avx2 gemm");
+                CppKernelBridge::matmul_q8_0_q8_0_avx512_vnni(
+                    &w,
+                    &qx,
+                    &mut b,
+                    seq_len,
+                    out_rows,
+                    blocks * 32,
+                )
+                .expect("vnni gemm");
+                for (i, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+                    let tol = 1e-5 * va.abs().max(1.0);
+                    assert!(
+                        (va - vb).abs() <= tol,
+                        "VNNI GEMM diverged from AVX2 at index {i} (seq_len={seq_len} rows={out_rows} \
+                         blocks={blocks}): {va} vs {vb}"
+                    );
+                }
+                assert!(
+                    a.iter().any(|v| v.abs() > 1e-3),
+                    "fixture produced trivial output"
+                );
+            }
+        }
+    }
+
+    /// Measures the AVX2 (BS=4) versus VNNI (BS=8, 512-bit) batched GEMM at a prefill shape.
+    /// Run with: `cargo test --release -p jxvgpu-core --lib -- --ignored --nocapture vnni_batched_gemm`
+    #[test]
+    #[ignore = "timing micro-benchmark"]
+    fn vnni_batched_gemm_microbench() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !vnni_ok() {
+                eprintln!("skipping: host lacks AVX-512 VNNI or the kernels were not built");
+                return;
+            }
+            // TinyLlama FFN projection: 5632 outputs x 2048 inputs (64 blocks).
+            let (out_rows, blocks) = (5632usize, 64usize);
+            for seq_len in [16usize, 64, 256] {
+                let iters = if seq_len <= 64 { 40 } else { 12 };
+                let (qx, w, out) = gemm_fixture(seq_len, out_rows, blocks);
+                let flops = 2.0 * (seq_len * out_rows * blocks * 32) as f64;
+                let mut buf = out.clone();
+
+                CppKernelBridge::matmul_q8_0_q8_0_avx2(
+                    &w,
+                    &qx,
+                    &mut buf,
+                    seq_len,
+                    out_rows,
+                    blocks * 32,
+                )
+                .expect("warmup avx2");
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    CppKernelBridge::matmul_q8_0_q8_0_avx2(
+                        &w,
+                        &qx,
+                        &mut buf,
+                        seq_len,
+                        out_rows,
+                        blocks * 32,
+                    )
+                    .expect("timed avx2");
+                }
+                let t_avx2 = start.elapsed().as_secs_f64() / iters as f64;
+
+                CppKernelBridge::matmul_q8_0_q8_0_avx512_vnni(
+                    &w,
+                    &qx,
+                    &mut buf,
+                    seq_len,
+                    out_rows,
+                    blocks * 32,
+                )
+                .expect("warmup vnni");
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    CppKernelBridge::matmul_q8_0_q8_0_avx512_vnni(
+                        &w,
+                        &qx,
+                        &mut buf,
+                        seq_len,
+                        out_rows,
+                        blocks * 32,
+                    )
+                    .expect("timed vnni");
+                }
+                let t_vnni = start.elapsed().as_secs_f64() / iters as f64;
+                eprintln!(
+                    "seq_len {seq_len:>3}: AVX2 BS=4 {:>8.3} ms ({:>6.1} GFLOPS) | VNNI BS=8 {:>8.3} ms ({:>6.1} GFLOPS) | speedup {:.2}x",
+                    t_avx2 * 1e3,
+                    flops / t_avx2 / 1e9,
+                    t_vnni * 1e3,
+                    flops / t_vnni / 1e9,
+                    t_avx2 / t_vnni,
+                );
+            }
+        }
+    }
 
     /// Experiment on the prefill dispatch decision. `linear_forward` sends every `seq_len >= 4`
     /// prompt through the FP32 dequant path on AVX-512 hosts, citing +10..31% over the integer

@@ -26,6 +26,10 @@ fn main() {
         .join("cpp")
         .join("kernels")
         .join("kernels_neon.cpp");
+    let cpp_vnni_src = repo_root
+        .join("cpp")
+        .join("kernels")
+        .join("kernels_avx512_vnni.cpp");
 
     println!(
         "cargo:rerun-if-changed={}",
@@ -44,6 +48,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", cpp_avx2_src.display());
     println!("cargo:rerun-if-changed={}", cpp_avx512_src.display());
     println!("cargo:rerun-if-changed={}", cpp_neon_src.display());
+    println!("cargo:rerun-if-changed={}", cpp_vnni_src.display());
 
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
@@ -130,4 +135,37 @@ fn main() {
         }
     }
     avx512.compile("jxvgpu_kernels_avx512");
+
+    // 4. Isolated AVX-512 VNNI translation unit. Kept separate so `-mavx512vnni` cannot leak VNNI
+    //    encodings into kernels that must also run on VNNI-less AVX-512 hosts.
+    let mut vnni = cc::Build::new();
+    vnni.cpp(true).include(&cpp_include).file(&cpp_vnni_src);
+    if is_release {
+        vnni.define("NDEBUG", None);
+    }
+    if is_msvc {
+        vnni.flag("/std:c++20")
+            .flag("/EHsc")
+            .flag("/W4")
+            .flag("/permissive-");
+        if target_arch == "x86_64" {
+            vnni.flag("/arch:AVX512");
+        }
+    } else {
+        vnni.flag("-std=c++20")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .flag("-Wpedantic");
+        if target_arch == "x86_64" {
+            vnni.flag("-mavx2")
+                .flag("-mfma")
+                .flag("-mavx512f")
+                .flag("-mavx512bw")
+                .flag("-mavx512dq")
+                .flag("-mavx512vl")
+                .flag("-mavx512vnni")
+                .flag("-mf16c");
+        }
+    }
+    vnni.compile("jxvgpu_kernels_avx512_vnni");
 }

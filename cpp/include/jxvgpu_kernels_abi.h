@@ -302,6 +302,18 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_q8_0_avx2(
     const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
 
+/* --- AVX-512 VNNI batched integer GEMM (experimental, NOT dispatched by the runtime) ---
+ * Optional 512-bit VNNI fast path for the sequence-batched prefill GEMM, 8-wide sequence blocking.
+ * `jxvgpu_kernel_avx512_vnni_available()` returns 1 only when this build compiled the VNNI
+ * kernels; callers must also verify the runtime CPU reports `avx512vnni`. Integer lane products
+ * are exact; output matches the AVX2 GEMM to within FP32 reassociation error.
+ * Measured 0.93x the AVX2 GEMM at seq_len 16/64/256, so it is deliberately left un-dispatched;
+ * see `vnni_batched_gemm_microbench` for the reproduction. */
+int32_t jxvgpu_kernel_avx512_vnni_available(void);
+jxvgpu_status_t jxvgpu_kernel_matmul_q8_0_q8_0_avx512_vnni(
+    const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+
 jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
     const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
