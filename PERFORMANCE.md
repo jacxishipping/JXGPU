@@ -278,7 +278,7 @@ Tested on `stories15M-q4_0.gguf` (SentencePiece 32K vocabulary) across 6 diverse
 
 ## AVX-512 VNNI rows-in-lanes kernels (R11)
 
-Q4_0, Q5_0, Q8_0 and Q4_K weights are repacked at model load
+Q4_0, Q5_0, Q8_0, Q4_K and Q6_K weights are repacked at model load
 (`QuantizedWeightMatrix::into_vnni_packed`, selected when the host reports AVX-512F + BW + VNNI +
 F16C; other hosts keep the previous kernels) into a rows-in-lanes layout consumed by AVX-512 VNNI
 (`vpdpbusd`) kernels (`cpp/kernels/kernels_avx512_vnni.cpp`):
@@ -289,6 +289,8 @@ F16C; other hosts keep the previous kernels) into a rows-in-lanes layout consume
   - `Q8_0` (544 B, same as GGUF): 8x64 B sign-flipped byte chunks + 16 f16 scales.
   - `Q4_K` (2368 B per 256-weight super-block, +2.8%): 8 sub-blocks x 8x32 B nibble chunks
     + 16 f16 `d`/`dmin` + 8x16 u8 scales + 8x16 u8 mins.
+  - `Q6_K` (3360 B per 256-weight super-block, same as GGUF): 8 groups of 8x32 B nibble chunks
+    + 8x16 B high-2-bit masks + 2x16 B i8 scales + 16 f16 `d`.
 - **Decode GEMV:** 16 rows share the zmm lanes; one `vpdpbusd` per 64 weights. Two blocks per
   iteration with independent accumulator chains hide `vpdpbusd` latency.
 - **Prefill GEMM:** one unpacked weight block serves 8 tokens before advancing (BS=8/4/1 split),
@@ -308,8 +310,8 @@ F16C; other hosts keep the previous kernels) into a rows-in-lanes layout consume
 |---|---|---:|---:|---:|
 | TinyLlama-1.1B-Chat Q4_0 (608 MB) | Prompt prefill | 185–193 tok/s | 131–137 tok/s | **1.4–1.5×** |
 | TinyLlama-1.1B-Chat Q4_0 (608 MB) | Decode | 33 tok/s | 36 tok/s | 0.92× |
-| Qwen2.5-0.5B-Instruct Q5_0/Q8_0/Q4_K (491 MB) | Prompt prefill | 302–305 tok/s | 178–183 tok/s | **1.7×** |
-| Qwen2.5-0.5B-Instruct Q5_0/Q8_0/Q4_K (491 MB) | Decode | 44 tok/s | 42 tok/s | **1.05×** |
+| Qwen2.5-0.5B-Instruct Q5_0/Q8_0/Q4_K/Q6_K (491 MB) | Prompt prefill | 325–330 tok/s | 175–183 tok/s | **1.8×** |
+| Qwen2.5-0.5B-Instruct Q5_0/Q8_0/Q4_K/Q6_K (491 MB) | Decode | 50 tok/s | 41 tok/s | **1.2×** |
 
 Load time: TinyLlama Q4_0 ~490 ms (was ~1.2 s with the scalar repack; the packed layout is an
 owned copy of the weights, so page faults on the new buffer dominate). Greedy output text is

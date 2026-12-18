@@ -463,7 +463,9 @@ impl QuantizedWeightMatrix {
         if self.vnni_packed || !self.out_features.is_multiple_of(16) {
             return self;
         }
-        if self.format == WeightFormat::Q4K && !self.in_features.is_multiple_of(256) {
+        if matches!(self.format, WeightFormat::Q4K | WeightFormat::Q6K)
+            && !self.in_features.is_multiple_of(256)
+        {
             return self;
         }
         if !self.in_features.is_multiple_of(32) {
@@ -527,6 +529,20 @@ impl QuantizedWeightMatrix {
                     .is_err()
                     {
                         repack_q4_k_range(src, part, row_bytes, sbpr, lo, hi);
+                    }
+                });
+                out
+            }
+            WeightFormat::Q6K => {
+                let sbpr = in_f / 256;
+                let mut out = vec![0u8; groups * sbpr * 3360];
+                parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
+                    if jxvgpu_core::ffi::CppKernelBridge::repack_vnni_q6_k(
+                        src, part, row_bytes, sbpr, lo, hi,
+                    )
+                    .is_err()
+                    {
+                        repack_q6_k_range(src, part, row_bytes, sbpr, lo, hi);
                     }
                 });
                 out
@@ -1207,6 +1223,9 @@ fn matvec_weight_chunk_q8_0(
         WeightFormat::Q4K if vnni_packed => {
             dispatcher.dispatch_matvec_q4_k_q8_0_vnni_packed(w_chunk, qx, out)
         }
+        WeightFormat::Q6K if vnni_packed => {
+            dispatcher.dispatch_matvec_q6_k_q8_0_vnni_packed(w_chunk, qx, out)
+        }
         WeightFormat::Q4_0 => dispatcher.dispatch_matvec_q4_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q8_0 => dispatcher.dispatch_matvec_q8_0_q8_0(w_chunk, qx, out),
         WeightFormat::Q5_0 => dispatcher.dispatch_matvec_q5_0_q8_0(w_chunk, qx, out),
@@ -1243,6 +1262,8 @@ fn matmul_weight_chunk_q8_0(
             .dispatch_matmul_q8_0_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q4K if vnni_packed => dispatcher
             .dispatch_matmul_q4_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
+        WeightFormat::Q6K if vnni_packed => dispatcher
+            .dispatch_matmul_q6_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q4_0 => {
             dispatcher.dispatch_matmul_q4_0_q8_0(w_chunk, qx, out, seq_len, out_rows, in_cols)
         }
@@ -1615,6 +1636,66 @@ fn repack_q4_k_range(
     }
 }
 
+/// Repacks `rg_lo..rg_hi` 16-row groups of Q6_K super-blocks into the packed layout.
+fn repack_q6_k_range(
+    src: &[u8],
+    dst: &mut [u8],
+    row_bytes: usize,
+    superblocks_per_row: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+) {
+    for rg in rg_lo..rg_hi {
+        let row_base = rg * 16 * row_bytes;
+        let group_dst = (rg - rg_lo) * superblocks_per_row * 3360;
+        for sb in 0..superblocks_per_row {
+            let sb_off = sb * 210;
+            let out = &mut dst[group_dst + sb * 3360..group_dst + (sb + 1) * 3360];
+            for (lane, &r) in PACKED_LANE_ROW.iter().enumerate() {
+                let rp = &src[row_base + r * row_bytes + sb_off..][..210];
+                out[3328 + lane * 2..3328 + lane * 2 + 2].copy_from_slice(&rp[208..210]);
+                for g in 0..8usize {
+                    let n_half = g / 4;
+                    let blk32 = g % 4;
+                    let sc_base = 192 + n_half * 8 + blk32 * 2;
+                    let gp = &mut out[g * 416..(g + 1) * 416];
+                    gp[384 + lane] = rp[sc_base];
+                    gp[400 + lane] = rp[sc_base + 1];
+                    let qh = &rp[128 + n_half * 32..][..32];
+                    let shift = blk32 * 2;
+                    for c in 0..8usize {
+                        let mut mask = 0u8;
+                        for k in 0..4usize {
+                            let l = c * 4 + k;
+                            mask |= ((qh[l] >> shift) & 3) << (k * 2);
+                        }
+                        gp[256 + c * 16 + lane] = mask;
+                    }
+                }
+            }
+            for g in 0..8usize {
+                let n_half = g / 4;
+                let blk32 = g % 4;
+                let ql_off = n_half * 64 + if (blk32 & 1) == 0 { 0 } else { 32 };
+                let high = blk32 >= 2;
+                let gp = &mut out[g * 416..(g + 1) * 416];
+                for r in 0..16usize {
+                    let ql = &src[row_base + r * row_bytes + sb_off + ql_off..][..32];
+                    for c in 0..8usize {
+                        let mut w = [0u8; 4];
+                        for (k, slot) in w.iter_mut().enumerate() {
+                            let b = ql[4 * c + k];
+                            *slot = if high { b >> 4 } else { b & 0x0F };
+                        }
+                        gp[c * 32 + r * 2] = w[0] | (w[1] << 4);
+                        gp[c * 32 + r * 2 + 1] = w[2] | (w[3] << 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn q4_k_scale_min(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
@@ -1714,6 +1795,39 @@ fn dequantize_row_vnni_packed(
                         let p1 = blk[(sub * 8 + c) * 32 + r * 2 + 1];
                         for (k, v) in [p0 & 0x0F, p0 >> 4, p1 & 0x0F, p1 >> 4].iter().enumerate() {
                             dst[sb * 256 + sub * 32 + c * 4 + k] = d * sc * (*v as f32) - dmin * mn;
+                        }
+                    }
+                }
+            }
+        }
+        WeightFormat::Q6K => {
+            let sbpr = in_features / 256;
+            for sb in 0..sbpr {
+                let blk = &raw[(rg * sbpr + sb) * 3360..(rg * sbpr + sb + 1) * 3360];
+                let d = f16_to_f32(u16::from_le_bytes([
+                    blk[3328 + lane * 2],
+                    blk[3328 + lane * 2 + 1],
+                ]));
+                for g in 0..8usize {
+                    let gp = &blk[g * 416..(g + 1) * 416];
+                    for sub in 0..2usize {
+                        let sc = gp[384 + sub * 16 + lane] as i8 as f32;
+                        for idx in 0..16usize {
+                            let l = sub * 16 + idx;
+                            let c = l / 4;
+                            let k = l % 4;
+                            let p0 = gp[c * 32 + r * 2];
+                            let p1 = gp[c * 32 + r * 2 + 1];
+                            let low = match k {
+                                0 => p0 & 0x0F,
+                                1 => p0 >> 4,
+                                2 => p1 & 0x0F,
+                                _ => p1 >> 4,
+                            };
+                            let mask = gp[256 + c * 16 + lane];
+                            let high2 = (mask >> (2 * k)) & 3;
+                            let q = (low | (high2 << 4)) as i32 - 32;
+                            dst[sb * 256 + g * 32 + l] = d * sc * q as f32;
                         }
                     }
                 }
@@ -2303,7 +2417,7 @@ mod tests {
     }
 
     #[test]
-    fn vnni_packed_q5_0_q8_0_q4_k_match_plain_layout_and_dequantize() {
+    fn vnni_packed_q5_0_q8_0_q4_k_q6_k_match_plain_layout_and_dequantize() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
         let executor = ParallelExecutor::new(jxvgpu_scheduler::SchedulerConfig::for_workers(
@@ -2346,6 +2460,23 @@ mod tests {
             }
         }
         let sbpr = in_f / 256;
+        let mut q6 = Vec::with_capacity(out_f * sbpr * 210);
+        for r in 0..out_f {
+            for b in 0..sbpr {
+                let seed = r * 61 + b * 19;
+                for i in 0..128 {
+                    q6.push(((seed + i * 13 + 7) % 256) as u8);
+                }
+                for i in 0..64 {
+                    q6.push(((seed + i * 29 + 3) % 256) as u8);
+                }
+                for j in 0..16 {
+                    // Small signed scales in [-8, 7].
+                    q6.push((((seed + j * 5) % 16) as i32 - 8) as i8 as u8);
+                }
+                q6.extend_from_slice(&f32_to_f16(0.004 + 0.001 * (r % 4) as f32).to_le_bytes());
+            }
+        }
         let mut q4k = Vec::with_capacity(out_f * sbpr * 144);
         for r in 0..out_f {
             for b in 0..sbpr {
@@ -2370,6 +2501,7 @@ mod tests {
             (WeightFormat::Q8_0, q8_plain),
             (WeightFormat::Q5_0, mk(WeightFormat::Q5_0, q5, bpr * 22)),
             (WeightFormat::Q4K, mk(WeightFormat::Q4K, q4k, sbpr * 144)),
+            (WeightFormat::Q6K, mk(WeightFormat::Q6K, q6, sbpr * 210)),
         ];
         for (fmt, plain) in cases {
             let packed = plain.clone().into_vnni_packed();

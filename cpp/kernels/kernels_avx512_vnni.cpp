@@ -43,6 +43,9 @@ constexpr size_t kQ8_0BlockBytes = 544;
 constexpr size_t kQ4KSuperBytes = 2368;
 constexpr size_t kQ4KChunkBytes = 2048;
 constexpr size_t kQ4KMetaOffset = 2048;
+constexpr size_t kQ6KSuperBytes = 3360;
+constexpr size_t kQ6KGroupBytes = 416;
+constexpr size_t kQ6KDOffset = 3328;
 
 // Reverses the Q4_0-style nibble shuffle: 32 bytes (16 rows x 2 packed-nibble bytes, 4 weights
 // per row) -> 64 bytes (16 dwords, one row per dword, weights 0..15 in order).
@@ -637,6 +640,154 @@ inline uint32_t load_u32(const uint8_t* p) noexcept {
     return v;
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Q6_K: 256-weight super-blocks, 8 groups of 32 weights (two 16-weight sub-blocks each).
+// Packed group (416 B): 8x32 B nibble chunks + 8x16 B high-2-bit masks (lane order, byte =
+// h0 | h1<<2 | h2<<4 | h3<<6 for the chunk's four weights per row) + 2x16 B i8 scales.
+// The 256-weight super-block ends with 16 f16 d values in lane order (offset 3328).
+// ---------------------------------------------------------------------------------------------
+
+inline __m512i expand_high2_16(const uint8_t* mask16) noexcept {
+    const __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mask16));
+    const __m128i a = _mm_unpacklo_epi8(m, m);
+    const __m128i b = _mm_unpackhi_epi8(m, m);
+    const __m512i base = load4_lanes(
+        _mm_unpacklo_epi16(a, a), _mm_unpackhi_epi16(a, a),
+        _mm_unpacklo_epi16(b, b), _mm_unpackhi_epi16(b, b));
+    const __m512i mask2 = _mm512_set1_epi8(0x03);
+    const __m512i v0 = _mm512_and_si512(base, mask2);
+    const __m512i v1 = _mm512_and_si512(_mm512_srli_epi16(base, 2), mask2);
+    const __m512i v2 = _mm512_and_si512(_mm512_srli_epi16(base, 4), mask2);
+    const __m512i v3 = _mm512_and_si512(_mm512_srli_epi16(base, 6), mask2);
+    constexpr __mmask64 k0 = 0x1111111111111111ULL;
+    __m512i res = _mm512_mask_mov_epi8(v0, k0 << 1, v1);
+    res = _mm512_mask_mov_epi8(res, k0 << 2, v2);
+    res = _mm512_mask_mov_epi8(res, k0 << 3, v3);
+    return res;
+}
+
+inline __m512i q6_weight_chunk(const uint8_t* grp, int c) noexcept {
+    const __m512i nib = unpack_q4_chunk(grp + c * 32);
+    const __m512i hi = expand_high2_16(grp + 256 + c * 16);
+    return _mm512_or_si512(nib, _mm512_slli_epi16(hi, 4));
+}
+
+inline __m512 q6_scale16(const uint8_t* p) noexcept {
+    return _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p))));
+}
+
+inline void gemv_q6_k_impl(
+    const uint8_t* base,
+    const jxvgpu_act_q8_0_block_t* qx,
+    float* out,
+    size_t out_rows,
+    size_t superblocks_per_row
+) noexcept {
+    const size_t row_groups = out_rows / kRowGroup;
+    const __m512i zero = _mm512_setzero_si512();
+    for (size_t rg = 0; rg < row_groups; ++rg) {
+        __m512 acc = _mm512_setzero_ps();
+        const uint8_t* grp = base + rg * superblocks_per_row * kQ6KSuperBytes;
+        for (size_t sb = 0; sb < superblocks_per_row; ++sb) {
+            const uint8_t* blk = grp + sb * kQ6KSuperBytes;
+            const __m512 dvec = f16x16_to_f32(blk + kQ6KDOffset);
+            for (size_t g = 0; g < 8; ++g) {
+                const uint8_t* gp = blk + g * kQ6KGroupBytes;
+                const jxvgpu_act_q8_0_block_t* a = &qx[sb * 8 + g];
+                __m512i id0 = zero;
+                __m512i id1 = zero;
+                for (int c = 0; c < 4; ++c) {
+                    id0 = _mm512_dpbusd_epi32(id0, q6_weight_chunk(gp, c), act_chunk(a, c));
+                }
+                for (int c = 4; c < 8; ++c) {
+                    id1 = _mm512_dpbusd_epi32(id1, q6_weight_chunk(gp, c), act_chunk(a, c));
+                }
+                id0 = _mm512_sub_epi32(id0, _mm512_set1_epi32(32 * static_cast<int>(a->sum_q_lo)));
+                id1 = _mm512_sub_epi32(id1, _mm512_set1_epi32(32 * static_cast<int>(a->sum_q_hi)));
+                const float dx = a->d;
+                const __m512 sc0 = q6_scale16(gp + 384);
+                const __m512 sc1 = q6_scale16(gp + 400);
+                acc = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(id0),
+                    _mm512_mul_ps(_mm512_mul_ps(dvec, sc0), _mm512_set1_ps(dx)), acc);
+                acc = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(id1),
+                    _mm512_mul_ps(_mm512_mul_ps(dvec, sc1), _mm512_set1_ps(dx)), acc);
+            }
+        }
+        store_lane_row(out, rg, acc);
+    }
+}
+
+template <size_t BS>
+inline void gemm_q6_k_impl(
+    const uint8_t* base,
+    const jxvgpu_act_q8_0_block_t* qx,
+    float* out,
+    size_t out_rows,
+    size_t superblocks_per_row,
+    size_t out_stride
+) noexcept {
+    const size_t row_groups = out_rows / kRowGroup;
+    const size_t act_per_row = superblocks_per_row * 8;
+    const __m512i zero = _mm512_setzero_si512();
+    for (size_t rg = 0; rg < row_groups; ++rg) {
+        const uint8_t* grp = base + rg * superblocks_per_row * kQ6KSuperBytes;
+        __m512 acc[BS];
+        for (size_t j = 0; j < BS; ++j) acc[j] = _mm512_setzero_ps();
+        for (size_t sb = 0; sb < superblocks_per_row; ++sb) {
+            const uint8_t* blk = grp + sb * kQ6KSuperBytes;
+            const __m512 dvec = f16x16_to_f32(blk + kQ6KDOffset);
+            for (size_t g = 0; g < 8; ++g) {
+                const uint8_t* gp = blk + g * kQ6KGroupBytes;
+                __m512i id0[BS];
+                __m512i id1[BS];
+                for (size_t j = 0; j < BS; ++j) {
+                    id0[j] = zero;
+                    id1[j] = zero;
+                }
+                for (int c = 0; c < 4; ++c) {
+                    const __m512i w = q6_weight_chunk(gp, c);
+                    for (size_t j = 0; j < BS; ++j) {
+                        id0[j] = _mm512_dpbusd_epi32(
+                            id0[j], w, act_chunk(&qx[j * act_per_row + sb * 8 + g], c));
+                    }
+                }
+                for (int c = 4; c < 8; ++c) {
+                    const __m512i w = q6_weight_chunk(gp, c);
+                    for (size_t j = 0; j < BS; ++j) {
+                        id1[j] = _mm512_dpbusd_epi32(
+                            id1[j], w, act_chunk(&qx[j * act_per_row + sb * 8 + g], c));
+                    }
+                }
+                const __m512 sc0 = q6_scale16(gp + 384);
+                const __m512 sc1 = q6_scale16(gp + 400);
+                const __m512 dsc0 = _mm512_mul_ps(dvec, sc0);
+                const __m512 dsc1 = _mm512_mul_ps(dvec, sc1);
+                for (size_t j = 0; j < BS; ++j) {
+                    const jxvgpu_act_q8_0_block_t* a = &qx[j * act_per_row + sb * 8 + g];
+                    const __m512i d0 = _mm512_sub_epi32(
+                        id0[j], _mm512_set1_epi32(32 * static_cast<int>(a->sum_q_lo)));
+                    const __m512i d1 = _mm512_sub_epi32(
+                        id1[j], _mm512_set1_epi32(32 * static_cast<int>(a->sum_q_hi)));
+                    const __m512 dxv = _mm512_set1_ps(a->d);
+                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(dsc0, dxv), acc[j]);
+                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(dsc1, dxv), acc[j]);
+                }
+            }
+        }
+        alignas(64) float lanes[16];
+        for (size_t j = 0; j < BS; ++j) {
+            _mm512_store_ps(lanes, acc[j]);
+            for (int l = 0; l < 16; ++l) {
+                out[j * out_stride + rg * kRowGroup + kLaneRow[l]] = lanes[l];
+            }
+        }
+    }
+}
+
 #endif // JXVGPU_HAS_X86_AVX512VNNI_TU
 
 } // namespace
@@ -1153,6 +1304,145 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_q8_0_avx512_vnni_packed(
 #else
     (void)w_packed; (void)qx; (void)out; (void)seq_len; (void)out_rows;
     (void)superblocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+// ------------------------------- Q6_K ---------------------------------------------
+jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_q8_0_avx512_vnni_packed(
+    const void* w_packed,
+    const jxvgpu_act_q8_0_block_t* qx,
+    float* out,
+    size_t out_rows,
+    size_t superblocks_per_row
+) {
+#if JXVGPU_HAS_X86_AVX512VNNI_TU
+    if (out_rows == 0) return JXVGPU_STATUS_OK;
+    if (out_rows % kRowGroup != 0) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows / kRowGroup, superblocks_per_row, kQ6KSuperBytes)) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (w_packed == nullptr || (superblocks_per_row > 0 && qx == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    gemv_q6_k_impl(static_cast<const uint8_t*>(w_packed), qx, out, out_rows, superblocks_per_row);
+    return JXVGPU_STATUS_OK;
+#else
+    (void)w_packed; (void)qx; (void)out; (void)out_rows; (void)superblocks_per_row;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_q8_0_avx512_vnni_packed(
+    const void* w_packed,
+    const jxvgpu_act_q8_0_block_t* qx,
+    float* out,
+    size_t seq_len,
+    size_t out_rows,
+    size_t superblocks_per_row,
+    size_t out_stride
+) {
+#if JXVGPU_HAS_X86_AVX512VNNI_TU
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (out_rows % kRowGroup != 0 || out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows / kRowGroup, superblocks_per_row, kQ6KSuperBytes) ||
+        jxvgpu_abi::mul3_overflows(seq_len, superblocks_per_row * 8,
+                                   sizeof(jxvgpu_act_q8_0_block_t)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (w_packed == nullptr || (superblocks_per_row > 0 && qx == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    const auto* base = static_cast<const uint8_t*>(w_packed);
+    const size_t act_per_row = superblocks_per_row * 8;
+    if (seq_len == 1) {
+        gemv_q6_k_impl(base, qx, out, out_rows, superblocks_per_row);
+        return JXVGPU_STATUS_OK;
+    }
+    size_t s = 0;
+    for (; s + 8 <= seq_len; s += 8) {
+        gemm_q6_k_impl<8>(base, qx + s * act_per_row, out + s * out_stride, out_rows,
+                          superblocks_per_row, out_stride);
+    }
+    for (; s + 4 <= seq_len; s += 4) {
+        gemm_q6_k_impl<4>(base, qx + s * act_per_row, out + s * out_stride, out_rows,
+                          superblocks_per_row, out_stride);
+    }
+    for (; s < seq_len; ++s) {
+        gemv_q6_k_impl(base, qx + s * act_per_row, out + s * out_stride, out_rows,
+                       superblocks_per_row);
+    }
+    return JXVGPU_STATUS_OK;
+#else
+    (void)w_packed; (void)qx; (void)out; (void)seq_len; (void)out_rows;
+    (void)superblocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_repack_vnni_q6_k(
+    const void* src,
+    void* dst,
+    size_t row_bytes,
+    size_t superblocks_per_row,
+    size_t rg_begin,
+    size_t rg_end
+) {
+#if JXVGPU_HAS_X86_AVX512VNNI_TU
+    if (src == nullptr || dst == nullptr || superblocks_per_row == 0) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    if (rg_end < rg_begin) return JXVGPU_STATUS_INVALID_ARG;
+    const auto* s = static_cast<const uint8_t*>(src);
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t rg = rg_begin; rg < rg_end; ++rg) {
+        const uint8_t* rows[16];
+        for (int r = 0; r < 16; ++r) {
+            rows[r] = s + (rg * 16 + r) * row_bytes;
+        }
+        uint8_t* grp = d + (rg - rg_begin) * superblocks_per_row * kQ6KSuperBytes;
+        for (size_t sb = 0; sb < superblocks_per_row; ++sb) {
+            uint8_t* out = grp + sb * kQ6KSuperBytes;
+            for (int lane = 0; lane < 16; ++lane) {
+                const uint8_t* rp = rows[kLaneRow[lane]] + sb * 210;
+                out[kQ6KDOffset + lane * 2] = rp[208];
+                out[kQ6KDOffset + lane * 2 + 1] = rp[209];
+                for (int g = 0; g < 8; ++g) {
+                    const int n_half = g / 4;
+                    const int blk32 = g % 4;
+                    const int sc_base = n_half * 8 + blk32 * 2;
+                    const uint8_t* sc = rp + 192 + sc_base;
+                    uint8_t* gp = out + g * kQ6KGroupBytes;
+                    gp[384 + lane] = sc[0];
+                    gp[400 + lane] = sc[1];
+                    const uint8_t* qh = rp + 128 + n_half * 32;
+                    const int shift = blk32 * 2;
+                    for (int c = 0; c < 8; ++c) {
+                        uint8_t mask = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const int l = c * 4 + k;
+                            mask |= static_cast<uint8_t>(((qh[l] >> shift) & 3) << (k * 2));
+                        }
+                        gp[256 + c * 16 + lane] = mask;
+                    }
+                }
+            }
+            for (int g = 0; g < 8; ++g) {
+                const int n_half = g / 4;
+                const int blk32 = g % 4;
+                const size_t ql_off = static_cast<size_t>(n_half * 64 + ((blk32 & 1) ? 32 : 0));
+                const uint8_t* qrows[16];
+                for (int r = 0; r < 16; ++r) {
+                    qrows[r] = rows[r] + sb * 210 + ql_off;
+                }
+                pack_nibble_block_16(qrows, out + g * kQ6KGroupBytes, (blk32 >= 2) ? 2 : 1);
+            }
+        }
+    }
+    return JXVGPU_STATUS_OK;
+#else
+    (void)src; (void)dst; (void)row_bytes; (void)superblocks_per_row; (void)rg_begin; (void)rg_end;
     return JXVGPU_STATUS_UNSUPPORTED_ISA;
 #endif
 }

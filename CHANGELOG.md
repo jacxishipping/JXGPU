@@ -7,11 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Performance — AVX-512 VNNI rows-in-lanes kernels, SIMD attention & SwiGLU
-- Added `cpp/kernels/kernels_avx512_vnni.cpp`: 16-rows-in-lanes packed kernels using `vpdpbusd` (runtime-gated on AVX-512F+BW+VNNI+F16C) for **Q4_0, Q5_0, Q8_0 and Q4_K**, fed by `QuantizedWeightMatrix::into_vnni_packed` at model load. New tests cover packed-vs-plain dequantization, decode GEMV and batched prefill GEMM per format.
+- Added `cpp/kernels/kernels_avx512_vnni.cpp`: 16-rows-in-lanes packed kernels using `vpdpbusd` (runtime-gated on AVX-512F+BW+VNNI+F16C) for **Q4_0, Q5_0, Q8_0, Q4_K and Q6_K**, fed by `QuantizedWeightMatrix::into_vnni_packed` at model load. New tests cover packed-vs-plain dequantization, decode GEMV and batched prefill GEMM per format.
 - Repack runs through AVX-512 intrinsics (`jxvgpu_repack_vnni_*`) with a 16x16 byte transpose and thread-parallel row groups; model load time on TinyLlama Q4_0 dropped from ~1.2 s to ~0.49 s.
 - Rewrote decode/prefill attention around a shared AVX2+FMA single-head kernel with a vectorised Cephes `exp` softmax; prefill attention now parallelises over `(query, head)` tasks.
 - Vectorised SwiGLU via `silu_mul_inplace` (AVX2+FMA), and greedy sampling now avoids the full-vocabulary logits copy when no repetition penalty is active.
-- Measured on a 2-vCPU AMD EPYC 9654 host (2 threads, greedy): TinyLlama-1.1B Q4_0 prefill 185–193 vs llama.cpp b13435 131–137 tok/s (1.4–1.5×), decode 33 vs 36 tok/s (0.92×); Qwen2.5-0.5B Q5_0/Q8_0/Q4_K prefill 302–305 vs 178–183 tok/s (1.7×), decode 44 vs 42 tok/s (1.05×). Greedy output text unchanged.
+- Measured on a 2-vCPU AMD EPYC 9654 host (2 threads, greedy): TinyLlama-1.1B Q4_0 prefill 185–193 vs llama.cpp b13435 131–137 tok/s (1.4–1.5×), decode 33 vs 36 tok/s (0.92×); Qwen2.5-0.5B Q5_0/Q8_0/Q4_K/Q6_K prefill 325–330 vs 175–183 tok/s (1.8×), decode 50 vs 41 tok/s (1.2×). Greedy output text unchanged.
 
 ## [0.2.0-rc.8] - 2026-12-16
 

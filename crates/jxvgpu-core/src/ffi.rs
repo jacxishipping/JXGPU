@@ -778,6 +778,22 @@ extern "C" {
         superblocks_per_row: usize,
         out_stride: usize,
     ) -> i32;
+    fn jxvgpu_kernel_matvec_q6_k_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        superblocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q6_k_q8_0_avx512_vnni_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        superblocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
 
     fn jxvgpu_repack_vnni_q4_0(
         src: *const core::ffi::c_void,
@@ -804,6 +820,14 @@ extern "C" {
         rg_end: usize,
     ) -> i32;
     fn jxvgpu_repack_vnni_q4_k(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
+    fn jxvgpu_repack_vnni_q6_k(
         src: *const core::ffi::c_void,
         dst: *mut core::ffi::c_void,
         row_bytes: usize,
@@ -5837,6 +5861,7 @@ impl CppKernelBridge {
         row_bytes: usize,
         blocks_per_row: usize,
         block_elems: usize,
+        block_bytes_per_block: usize,
         packed_group_bytes: usize,
         rg_begin: usize,
         rg_end: usize,
@@ -5864,10 +5889,11 @@ impl CppKernelBridge {
                 "{name}: invalid row-group range {rg_begin}..{rg_end} for {out_rows} rows"
             )));
         }
-        let superblock = block_elems == 256;
-        if superblock && blocks_per_row * 256 != row_bytes / 144 * 256 {
+        if !row_bytes.is_multiple_of(block_bytes_per_block)
+            || row_bytes / block_bytes_per_block != blocks_per_row
+        {
             return Err(JxError::InvalidArgument(format!(
-                "{name}: superblock count {blocks_per_row} does not match row bytes {row_bytes}"
+                "{name}: block count {blocks_per_row} x {block_bytes_per_block} B does not match row bytes {row_bytes}"
             )));
         }
         let group_bytes = blocks_per_row
@@ -5895,6 +5921,70 @@ impl CppKernelBridge {
         map_status(st, name)
     }
 
+    /// `Q6_K × ActQ8_0` GEMV over VNNI-packed weights (256-weight super-blocks).
+    pub fn matvec_q6_k_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed(
+            w_packed,
+            qx,
+            out,
+            3360,
+            true,
+            "matvec_q6_k_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matvec_q6_k_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    /// `Q6_K × ActQ8_0` batched GEMM over VNNI-packed weights (256-weight super-blocks).
+    pub fn matmul_q6_k_q8_0_avx512_vnni_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            3360,
+            true,
+            "matmul_q6_k_q8_0_avx512_vnni_packed",
+            jxvgpu_kernel_matmul_q6_k_q8_0_avx512_vnni_packed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_vnni_q6_k(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            superblocks_per_row,
+            256,
+            210,
+            3360,
+            rg_begin,
+            rg_end,
+            "repack_vnni_q6_k",
+            jxvgpu_repack_vnni_q6_k,
+        )
+    }
+
     /// Repacks row groups `rg_begin..rg_end` of a Q4_0 matrix into the VNNI packed layout.
     #[allow(clippy::too_many_arguments)]
     pub fn repack_vnni_q4_0(
@@ -5911,6 +6001,7 @@ impl CppKernelBridge {
             row_bytes,
             blocks_per_row,
             32,
+            18,
             288,
             rg_begin,
             rg_end,
@@ -5934,6 +6025,7 @@ impl CppKernelBridge {
             row_bytes,
             blocks_per_row,
             32,
+            22,
             352,
             rg_begin,
             rg_end,
@@ -5957,6 +6049,7 @@ impl CppKernelBridge {
             row_bytes,
             blocks_per_row,
             32,
+            34,
             544,
             rg_begin,
             rg_end,
@@ -5980,6 +6073,7 @@ impl CppKernelBridge {
             row_bytes,
             superblocks_per_row,
             256,
+            144,
             2368,
             rg_begin,
             rg_end,
